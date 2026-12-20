@@ -177,6 +177,8 @@ export function App(): React.JSX.Element {
   const [quickOpen, setQuickOpen] = useState(false)
   /** Requested focus file per review pane id, when opened from Activity Git/Files. */
   const [reviewFocusFiles, setReviewFocusFiles] = useState<Record<string, string>>({})
+  /** Live terminal OSC 0/2 titles by pane id (ephemeral; never triggers layoutSave). */
+  const [terminalTitles, setTerminalTitles] = useState<ReadonlyMap<string, string>>(() => new Map())
   /** The Settings dialog is up. */
   const [settingsOpen, setSettingsOpen] = useState(false)
   /** A quick command picked from the command palette that needs an input. */
@@ -1542,6 +1544,17 @@ export function App(): React.JSX.Element {
     setReloads((r) => ({ ...r, [id]: (r[id] ?? 0) + 1 }))
   }, [])
 
+  const handleTerminalTitle = useCallback((paneId: string, title: string | null) => {
+    setTerminalTitles((prev) => {
+      const cur = prev.get(paneId) ?? null
+      if (cur === title) return prev
+      const next = new Map(prev)
+      if (title === null) next.delete(paneId)
+      else next.set(paneId, title)
+      return next
+    })
+  }, [])
+
   // The theme and the config arrive together before anything shows; after
   // that neither goes back to null, so the terminals are never unmounted.
   if (!config || !terminalTheme || !tree || !view || !windowInfo || !resolved) {
@@ -1569,6 +1582,7 @@ export function App(): React.JSX.Element {
             repoOf={repoOf}
             presets={config.presets}
             statuses={statuses}
+            terminalTitles={terminalTitles}
             kids={
               kids
                 ? {
@@ -1780,6 +1794,7 @@ export function App(): React.JSX.Element {
                             theme={terminalTheme}
                             labels={labels}
                             reviewFocusFiles={reviewFocusFiles}
+                            onTerminalTitle={handleTerminalTitle}
                             dispatch={dispatch}
                           />
                         </AgentHandoffContext.Provider>

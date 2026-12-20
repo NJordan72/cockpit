@@ -11,6 +11,7 @@ import type { PaneLabel } from '@shared/widgets'
 import { AgentHandoffContext } from '../handoff/context'
 import { handoffChoices, handoffMenuItems, selectionPrompt } from '../handoff/model'
 import type { TerminalGridSize } from '../layout/model'
+import { normalizeTerminalTitle } from '../layout/tabs'
 import { OutputAcks } from './acks'
 import { classifyKey } from './keys'
 import { LabelStrip } from './LabelStrip'
@@ -44,6 +45,8 @@ interface Props {
   initialRows?: number
   /** On-demand estimator for initial mount before Workspace state settles. */
   estimateInitialSize?: () => TerminalGridSize | null
+  /** Terminal OSC 0/2 title updates (normalized, or null when cleared). */
+  onTitleChange?: (title: string | null) => void
   onFocus: () => void
   onStarted: (cwd: string) => void
 }
@@ -59,6 +62,7 @@ export function TerminalPane({
   initialCols,
   initialRows,
   estimateInitialSize,
+  onTitleChange,
   onFocus,
   onStarted
 }: Props): React.JSX.Element {
@@ -99,6 +103,7 @@ export function TerminalPane({
     initialCols,
     initialRows,
     estimateInitialSize,
+    onTitleChange,
     onFocus,
     onStarted
   })
@@ -122,6 +127,7 @@ export function TerminalPane({
       initialCols,
       initialRows,
       estimateInitialSize,
+      onTitleChange,
       onFocus,
       onStarted
     }
@@ -248,6 +254,16 @@ export function TerminalPane({
     const openFinder = (): void => openFindRef.current()
     terminalFinders.set(id, openFinder)
 
+    let lastTitle: string | null = null
+    const reportTitle = (next: string | null): void => {
+      if (next === lastTitle) return
+      lastTitle = next
+      spawnArgs.current.onTitleChange?.(next)
+    }
+    const onTitle = term.onTitleChange((raw) => {
+      if (!disposed) reportTitle(normalizeTerminalTitle(raw))
+    })
+
     // A command from the Activity log, for the first start only.
     let pending = takeRun(id)
     let typing: { dispose: () => void } | null = null
@@ -295,6 +311,7 @@ export function TerminalPane({
         })
     }
     startRef.current = () => {
+      reportTitle(null)
       term.reset()
       start()
       term.focus()
@@ -422,8 +439,10 @@ export function TerminalPane({
       onInput.dispose()
       onBinary.dispose()
       onResize.dispose()
+      onTitle.dispose()
       onSearchResults.dispose()
       pathLinks.dispose()
+      if (lastTitle !== null) spawnArgs.current.onTitleChange?.(null)
       offData()
       offExit()
       document.removeEventListener('visibilitychange', onVisibility)

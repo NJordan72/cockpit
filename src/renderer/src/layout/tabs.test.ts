@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'bun:test'
 import type { Layout, LayoutNode, PaneNode, Tab } from '@shared/config'
 import {
+  activeTerminalTitle,
   dropIndex,
   folderHidden,
+  MAX_TERMINAL_TITLE,
   normalizePath,
+  normalizeTerminalTitle,
   projectDir,
   shownTabs,
+  tabAutoTitle,
   tabDirs,
+  tabDisplayTitle,
   tabFolders
 } from './tabs'
 
@@ -218,5 +223,121 @@ describe('dropIndex', () => {
     const tabs = ids('a', 'b', 'p1', 'p2')
     expect(dropIndex(tabs, ['p1', 'p2'], 'p2', 0)).toBe(2)
     expect(dropIndex(tabs, ['p1', 'p2'], 'p1', 1)).toBe(3)
+  })
+})
+
+describe('normalizeTerminalTitle', () => {
+  it('trims and collapses whitespace', () => {
+    expect(normalizeTerminalTitle('  vim   README.md\t\n ')).toBe('vim README.md')
+  })
+
+  it('strips control characters and stray ANSI escapes', () => {
+    expect(normalizeTerminalTitle('\x1b[32mbuild\x1b[0m\x07\x00 ok')).toBe('build ok')
+    expect(normalizeTerminalTitle('\x1b]0;nested\x07actual title')).toBe('actual title')
+  })
+
+  it('strips leading animated braille spinner glyphs while keeping static symbols', () => {
+    expect(normalizeTerminalTitle('⠋ Fix login bug')).toBe('Fix login bug')
+    expect(normalizeTerminalTitle('⠐⠂  Running tests')).toBe('Running tests')
+    expect(normalizeTerminalTitle('✳ Claude Code')).toBe('✳ Claude Code')
+  })
+
+  it('returns null for blank, control-only, or spinner-only titles', () => {
+    expect(normalizeTerminalTitle('')).toBeNull()
+    expect(normalizeTerminalTitle('   \t\n ')).toBeNull()
+    expect(normalizeTerminalTitle('\x07\x1b[0m')).toBeNull()
+    expect(normalizeTerminalTitle('⠋⠙  ')).toBeNull()
+  })
+
+  it('caps overly long titles at MAX_TERMINAL_TITLE', () => {
+    const long = 'a'.repeat(MAX_TERMINAL_TITLE + 40)
+    expect(normalizeTerminalTitle(long)).toHaveLength(MAX_TERMINAL_TITLE)
+  })
+})
+
+describe('tabAutoTitle and tabDisplayTitle', () => {
+  const presets = [
+    { id: 'shell', name: 'Shell' },
+    { id: 'claude', name: 'Claude Code' }
+  ]
+
+  it('shows the active terminal pane OSC title when tab has no explicit name', () => {
+    const t = tab('t1', { type: 'pane', id: 'p1', presetId: 'claude', cwd: '~/dev/cockpit' })
+    const titles = new Map([['p1', '⠋ Fix OSC titles']])
+    expect(activeTerminalTitle(t, titles)).toBe('Fix OSC titles')
+    expect(tabAutoTitle(t, { presets, terminalTitles: titles })).toBe('Fix OSC titles')
+    expect(tabDisplayTitle(t, { presets, terminalTitles: titles })).toBe('Fix OSC titles')
+  })
+
+  it('always prefers an explicit user tab.name over OSC terminal titles', () => {
+    const t = tab(
+      't1',
+      { type: 'pane', id: 'p1', presetId: 'claude', cwd: '~/dev/cockpit' },
+      { name: 'Auth refactor' }
+    )
+    const titles = new Map([['p1', 'Claude Code']])
+    expect(tabAutoTitle(t, { presets, terminalTitles: titles })).toBe('Claude Code')
+    expect(tabDisplayTitle(t, { presets, terminalTitles: titles })).toBe('Auth refactor')
+  })
+
+  it('falls back to preset and folder when OSC title is missing or blank', () => {
+    const t = tab('t1', { type: 'pane', id: 'p1', presetId: 'claude', cwd: '~/dev/cockpit' })
+    expect(tabDisplayTitle(t, { presets })).toBe('Claude Code · cockpit')
+    expect(tabDisplayTitle(t, { presets, terminalTitles: new Map([['p1', '   ']]) })).toBe(
+      'Claude Code · cockpit'
+    )
+    expect(tabDisplayTitle(t, { presets, terminalTitles: new Map([['p1', '⠋ ']]) })).toBe(
+      'Claude Code · cockpit'
+    )
+  })
+
+  it('follows the active pane in a split tab', () => {
+    const root = split(
+      { type: 'pane', id: 'p1', presetId: 'claude', cwd: '~/dev/a' },
+      { type: 'pane', id: 'p2', presetId: 'shell', cwd: '~/dev/b' }
+    )
+    const titles = new Map([
+      ['p1', 'Plan review'],
+      ['p2', 'npm run dev']
+    ])
+    const t1 = tab('t', root, { activePaneId: 'p1' })
+    const t2 = tab('t', root, { activePaneId: 'p2' })
+    expect(tabDisplayTitle(t1, { presets, terminalTitles: titles })).toBe('Plan review')
+    expect(tabDisplayTitle(t2, { presets, terminalTitles: titles })).toBe('npm run dev')
+  })
+
+  it('keeps existing title logic for web, PR, and review panes', () => {
+    const titles = new Map([
+      ['w', 'ignored'],
+      ['pr', 'ignored'],
+      ['rev', 'ignored']
+    ])
+    const webTab = tab('tw', {
+      type: 'pane',
+      id: 'w',
+      presetId: 'shell',
+      cwd: '~',
+      url: 'https://example.com/docs',
+      title: 'Docs'
+    })
+    const prTab = tab('tp', {
+      type: 'pane',
+      id: 'pr',
+      presetId: 'shell',
+      cwd: '~',
+      pr: { repo: 'o/r', number: 36 },
+      title: 'OSC titles'
+    })
+    const reviewTab = tab('tr', {
+      type: 'pane',
+      id: 'rev',
+      presetId: 'shell',
+      cwd: '~/dev/cockpit',
+      review: { dir: '~/dev/cockpit', branch: 'feat/osc' }
+    })
+    expect(activeTerminalTitle(webTab, titles)).toBeNull()
+    expect(tabDisplayTitle(webTab, { presets, terminalTitles: titles })).toBe('Docs')
+    expect(tabDisplayTitle(prTab, { presets, terminalTitles: titles })).toBe('#36 OSC titles')
+    expect(tabDisplayTitle(reviewTab, { presets, terminalTitles: titles })).toBe('Diff · feat/osc')
   })
 })

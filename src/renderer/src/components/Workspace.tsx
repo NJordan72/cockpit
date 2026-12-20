@@ -29,6 +29,8 @@ interface Props {
   labels: ReadonlyMap<string, PaneLabel[]>
   /** Optional file path to scroll to in a review pane, by pane id. */
   reviewFocusFiles?: Readonly<Record<string, string>>
+  /** Reports live terminal OSC 0/2 title updates without mutating saved layout. */
+  onTerminalTitle?: (paneId: string, title: string | null) => void
   dispatch: (a: LayoutAction) => void
 }
 
@@ -59,6 +61,7 @@ export function Workspace({
   theme,
   labels,
   reviewFocusFiles,
+  onTerminalTitle,
   dispatch
 }: Props): React.JSX.Element {
   const ref = useRef<HTMLDivElement>(null)
@@ -228,6 +231,7 @@ export function Workspace({
                 initialCols={initialGrid?.cols}
                 initialRows={initialGrid?.rows}
                 estimateInitialSize={estimateInitialSize}
+                onTitleChange={(title) => onTerminalTitle?.(pane.id, title)}
                 onFocus={() => dispatch({ type: 'focusPane', paneId: pane.id })}
                 onStarted={(cwd) => dispatch({ type: 'setCwd', paneId: pane.id, cwd })}
               />
