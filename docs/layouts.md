@@ -1,10 +1,12 @@
 # Layouts
 
 A layout says where the window's panels go: the terminals, the tab bar, the
-session list, Activity, widgets, and the clock, image, and System panels. Pick
-one from View > Layout. Dragging the line between two panels, folding a panel,
-or switching a group between stacked and tabs saves your own copy of that
-layout in `config.json`. View > Layout > Reset Layout deletes the copy.
+session list, Activity, Pull requests, Tasks, Runs, Commands, widgets, and the
+clock, image, and System panels. Pick one from View > Layout or from
+**Settings > Appearance** (`Cmd+,`). Moving a panel, dragging the line between
+two panels, folding a panel, or switching a group between stacked and tabs
+saves your own copy of that layout in `config.json`. View > Layout > Reset
+Layout (or **Reset layout** in Settings) deletes the copy.
 
 Each window picks its own layout, so View > Layout changes the window in
 front.
@@ -46,19 +48,23 @@ stacked (`"direction": "column"`).
 
 **`panel`** is a leaf. `panel` names which:
 
-| `panel`     | Shows                                                                                     | Options                                                           |
-| ----------- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `workspace` | The terminals, or the start screen when no tab is open. Exactly one, or none (see below). | –                                                                 |
-| `tabbar`    | The terminal tabs. Exactly one, or none.                                                  | –                                                                 |
-| `sessions`  | Every pane with its status.                                                               | –                                                                 |
-| `activity`  | What the focused pane's agent did. Absent when no pane has focus.                         | `tab`: `log`, `files`, `agents`, or `git`                         |
-| `widget`    | One widget. Each widget can appear once.                                                  | `widget`: the widget's id                                         |
-| `clock`     | The time and date, in the theme's accent.                                                 | `seconds`, `date` (both default true), `hour12` (default: locale) |
-| `image`     | An image or animated GIF, or the built-in head-up display.                                | `src`, `fit` (`cover` or `contain`), `position`, `pixelated`      |
-| `monitor`   | CPU, memory, load averages, and uptime, read every 2 seconds while it's on screen.        | –                                                                 |
-| `prs`       | Open pull requests of the focused pane's repository, through `gh`.                        | –                                                                 |
-| `tasks`     | Tasks: branches in worktrees of their own, with their pull requests.                      | –                                                                 |
-| `commands`  | Claude Code slash commands for the focused pane's repository and everywhere.              | –                                                                 |
+| `panel`     | Shows                                                                                                                                            | Options                                                           |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
+| `workspace` | The terminals, web pages, pull request panes, and diff review panes (or the start screen when no tab is open). Exactly one, or none (see below). | –                                                                 |
+| `tabbar`    | The terminal tabs. Exactly one, or none.                                                                                                         | –                                                                 |
+| `sessions`  | Every pane with its status.                                                                                                                      | –                                                                 |
+| `activity`  | What the focused pane's agent did. Absent when no pane has focus.                                                                                | `tab`: `log`, `files`, `agents`, or `git`                         |
+| `widget`    | One widget. Each widget can appear once.                                                                                                         | `widget`: the widget's id                                         |
+| `clock`     | The time and date, in the theme's accent.                                                                                                        | `seconds`, `date` (both default true), `hour12` (default: locale) |
+| `image`     | An image or animated GIF, or the built-in head-up display.                                                                                       | `src`, `fit` (`cover` or `contain`), `position`, `pixelated`      |
+| `monitor`   | CPU, memory, load averages, disk space, and uptime, read every 2 seconds while it's on screen.                                                   | –                                                                 |
+| `prs`       | Open pull requests of the focused pane's repository, through `gh`.                                                                               | –                                                                 |
+| `tasks`     | Tasks: branches in worktrees of their own, with their pull requests.                                                                             | –                                                                 |
+| `runs`      | Runs: sets of tasks started in dependency order.                                                                                                 | –                                                                 |
+| `commands`  | Claude Code slash commands for the focused pane's repository and everywhere.                                                                     | –                                                                 |
+
+Web pages, pull request panes, and diff review panes (`review`) open as tabs or
+splits inside `workspace` rather than as separate layout panels.
 
 An image's `src` is a file in `~/.cockpit/images/`, or `theme:<file>` for one
 in the current theme's folder. Without an extension, Cockpit tries `.gif`,
@@ -75,13 +81,20 @@ banner. It's drawn in the theme's colors:
 
 - A heading tape across the top and a horizon with a pitch ladder, drifting
   through a calm flight around the flight path marker in the middle.
-- A traffic blip for each agent pane, in tab order from left to right: a
-  diamond, pulsing while it works, filled green when it's done, and hollow
-  when it's idle, or a blinking circle when it needs you. Its folder is below
-  it, its context size above, and the focused pane has brackets around it.
-  When they don't all fit, the rightmost slot says how many more there are.
-- Lights along the bottom edge that count panes working, needing input, and
-  done, and in the bottom right, the context of every agent added up.
+- A traffic blip for each agent pane, in tab order from left to right. A blip
+  is a diamond that pulses while the agent works, fills green when it's done,
+  and turns hollow when it's idle, or a blinking circle when it needs input.
+  Its label below shows the renamed tab (or background quick command label),
+  falling back to the folder name. Its context size sits above, and the
+  focused pane has brackets around it. Hover a blip to read its full name,
+  status, context percentage, and waiting message. Click a blip to focus that
+  session. When the blips don't all fit, the rightmost slot says how many more
+  there are.
+- Lights along the bottom edge (`WORK`, `INPUT`, `DONE`) count panes working,
+  needing input, and done, and the bottom right adds up the context of every
+  agent. When `INPUT` is lit, click it to jump to the next pane waiting for
+  input (the same as `Cmd+Shift+U`). Empty space on the HUD still drags the
+  window when the panel touches the top edge.
 
 It holds still when Reduce motion is on in macOS, and stops moving while it's
 off screen.
@@ -130,6 +143,26 @@ up height.
 `"collapsed": true` folds a panel to its title row. Folding only works in a
 column.
 
+### Moving panels and resizing
+
+Any panel other than `workspace` or `tabbar` can be dragged to another place
+in the window. Drag a panel by its title row, its tab pill, or its drag grip
+(shown on `clock`, `image`, and `sessions` panels sitting at the top edge).
+
+- Drop near an edge of another panel to split that panel left, right, above,
+  or below.
+- Drop on the center of another panel, or onto a tab group's tab strip, to put
+  both panels into tabs together. Dropping onto `workspace` or `tabbar` always
+  splits rather than creating a tab group.
+- Drag a tab pill along its own tab strip to reorder the tabs in that group.
+- Press `Esc` while dragging to cancel the move.
+
+Drag any divider between two panels to resize them, or double-click a split
+divider to reset that split's panels to equal shares. Split dividers inside
+`workspace` also equalize on double-click. Moving panels or resizing saves a
+copy of the layout to `config.json` without restarting terminals or reloading
+widgets.
+
 ### Groups and widgets
 
 A `split` or `tabs` node with a `title` gets a title row, with a button that
@@ -150,7 +183,7 @@ split's size.
 
 The window drags by whatever touches its top edge: the tab bar, a title row,
 or an image or clock panel. Whatever sits in the top left corner leaves room
-for the traffic lights.
+for the traffic lights while the window is not full screen.
 
 ## Example
 

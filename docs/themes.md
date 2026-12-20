@@ -2,7 +2,8 @@
 
 A theme sets Cockpit's colors, fonts, corner radius, spacing, and effects, and
 the terminal's palette. The chrome, the terminals, and widgets all follow it.
-Pick one from View > Theme, or set it in `config.json`:
+Pick one from View > Theme, from **Settings > Appearance** (`Cmd+,`), or in
+`config.json`:
 
 ```jsonc
 "appearance": {
@@ -11,8 +12,10 @@ Pick one from View > Theme, or set it in `config.json`:
 }
 ```
 
-`overrides` changes single tokens on top of whichever theme is in use. Edits
-to `config.json` and to theme files apply while Cockpit runs.
+`overrides` changes single tokens on top of whichever theme is in use. You can
+also change corner radius, panel spacing, scanlines, glow, and vignette live
+in **Settings > Appearance**. Edits to `config.json` and to theme files apply
+while Cockpit runs.
 
 ## Built-in themes
 

@@ -86,9 +86,13 @@ Each row says which agent ran last and how long ago.
 
 The switch at the top picks the agent (`Tab` flips it), and `Enter` or a click
 opens the selected project in a new tab with that agent. The switch remembers
-the agent you launched last. Type to filter, or type a path starting with `~`
-or `/`. The switch lists every preset with a command (Claude Code, Codex, and
-Antigravity CLI by default).
+the agent you launched last. Type to filter, type a path starting with `~`
+or `/`, or type `host:~/path` to open a remote directory directly. Click
+**SSH remote…** (or switch between **Remote path** and **Copy local dir** when
+a remote preset is chosen) to pick a host from `~/.ssh/config` (including
+`Include` files) or enter any `user@host` and remote directory. The switch
+lists every preset with a command (Claude Code, Codex, and Antigravity CLI by
+default).
 
 If the last session left tabs open, **Restore last session** brings them back
 fresh, and when any of those tabs ran an agent, **Restore & resume** brings
@@ -102,54 +106,73 @@ screen.
 ## Tabs, splits, presets
 
 `Cmd+T` opens a picker: choose a preset with `Tab` (Shell, Claude Code, Codex,
-Antigravity CLI by default), pick a directory (the current pane's, then the start screen's
-list), and press `Enter`. Type to filter, or type a path starting with `~` or
-`/`. Split keys open the same picker, starting in the focused pane's directory
-and preset. Drag a tab along the tab bar to move it.
+Antigravity CLI by default), pick a directory (the current pane's, then the
+start screen's list), and press `Enter`. Type to filter, type a path starting
+with `~` or `/`, type `host:~/path`, or click **SSH remote…** to pick an SSH
+host and remote directory. Split keys open the same picker, starting in the
+focused pane's directory and preset. Drag a tab along the tab bar to move it.
+When tabs overflow, dragging near the left or right edge scrolls the tab bar,
+and switching tabs scrolls the active tab into view. Double-click any split
+divider between panes to reset them to equal sizes.
 
 Right-click a tab to rename it, give it a color strip, or pin it to the right
 end of the tab bar (double-click also renames; an empty name goes back to the
-automatic one). Pinned tabs stay together on the right, have no close button,
-and are numbered after the others for Cmd+1 … Cmd+9. Use them for tabs that
-run one job for a long time, named for that job.
+automatic one). When a tab has no custom name, it displays the active
+terminal's OSC 0/2 title (with spinner prefixes stripped) instead of its folder
+name. Renaming a tab names its pane in the Sessions list, macOS notifications,
+the toolbar, plan dialogs, the HUD, and the command palette. Pinned tabs stay
+together on the right, have no close button, and are numbered after the others
+for Cmd+1 … Cmd+9. Use them for tabs that run one job for a long time, named
+for that job.
 
 When tabs come from more than one project, the funnel after `+` filters them by
 folder: uncheck a folder, or pick **Show only**, to hide its tabs. A tab's
 folder is the one under `projectsDir` it started in (`~/dev/cockpit` for a
 shell opened in `~/dev/cockpit/src`), or its directory outside `projectsDir`.
-Pinned tabs always show, and so does the active tab, in italics, while its
-folder is hidden. The tab shortcuts skip hidden tabs, the button counts them,
-and opening a new tab in a hidden folder shows that folder again. Each window
-keeps its own filter.
+Paths using `~` and full home paths (such as `/Users/me/dev`) normalize to the
+same folder, so the filter groups tabs consistently regardless of how
+`projectsDir` is written. Pinned tabs always show, and so does the active tab,
+in italics, while its folder is hidden. The tab shortcuts skip hidden tabs, the
+button counts them, and opening a new tab in a hidden folder shows that folder
+again. Each window keeps its own filter. In macOS full screen, the top bar
+reclaims the space left for the window traffic lights.
 
 The layout (tabs, splits, sizes, each pane's preset, directory, and last Claude
 Code session id) is saved to `~/.cockpit/config.json` for each window, and the
 start screen offers to restore it fresh or with **Restore & resume** on
 relaunch. Processes and scrollback are not restored; each pane starts its
-preset in the directory it was last in. When a pane's process exits, the
-pane shows the exit status; press `Enter` to restart it.
+preset in the directory it was last in. Panes created in background tabs (such
+as during Restore last session or Runs) calculate their initial terminal
+dimensions from the workspace and split geometry before starting, avoiding an
+80×24 reflow when you switch to them. When a pane's process exits, the pane
+shows the exit status; press `Enter` to restart it.
 
 A pane can also show a web page: Cmd+L (or Web in the toolbar) takes a URL, a
 bare host (`example.com`, `localhost:5173`), or a file path
 (`/Users/me/deck/dist/index.html`). The pane has back, forward, reload, an
 address field, and ↗ to open the page in your browser. Pages run sandboxed
-with no access to Cockpit, keep their cookies in their own partition, open
-new windows in the browser, and are reopened on restore at the page they were
-on. Cmd+R reloads the focused page. The Cmd+T picker's Web option lists the 20
-pages most recently loaded in web panes; type to filter them, or type a new
-address.
+with no access to Cockpit. Browser permissions (camera, microphone,
+notifications, and device access) are denied, `http(s)` pages cannot navigate
+or redirect to `file:` URLs, cookies stay in their own partition, new windows
+open in your browser, and pages reopen on restore where you left them. Cmd+R
+reloads the focused page, and Cmd+L focuses the address field when a web pane
+is active. The Cmd+T picker's Web option lists the 20 pages most recently
+loaded in web panes; type to filter them, or type a new address.
 
 A pane can also review a branch's diff: `Cmd+Shift+G` (or **± Diff** in the
 toolbar), the **Tasks** panel's right-click menu (**Review diff** / **Review
 diff in split**), or the **Activity** panel's **Git** and **Files** tabs open a
 `review` pane. It shows changes since the branch's merge-base with the remote's
 default branch plus uncommitted and untracked files, collapses large or binary
-files, and refreshes as files change (`Cmd+R` refreshes on demand). Click any
-line (or `Shift+click` a range) to add a draft comment, then click **Send to
-agent** (or **▾** to choose another agent pane) to format all draft comments
-with their file, line range, and code excerpt into one prompt. If the target
-agent is working, the prompt queues and sends automatically once it becomes
-idle.
+files, and refreshes as files change (`Cmd+R` refreshes on demand). When the
+pane is narrower than 680 px, the file sidebar collapses automatically (toggle
+it with **▾ Files** / **▸ Files**). Press `j` and `k` to move between files,
+`n` and `p` to step through hunks, and `Cmd+F` or `/` to filter by file name or
+diff content. Click any line (or `Shift+click` a range) to add a draft comment,
+then click **Send to agent** (or **▾** to choose another agent pane) to format
+all draft comments with their file, line range, and code excerpt into one
+prompt. If the target agent is working, the prompt queues and sends
+automatically once it becomes idle.
 
 When a terminal pane prints a local dev-server URL (`http(s)://localhost:<port>`,
 `127.0.0.1:<port>`, or `[::1]:<port>`), Cockpit shows a clickable `:port` pill in
@@ -184,13 +207,21 @@ the pane exits or is cleared.
 | Cmd+,               | Open Settings                              |
 
 The toolbar along the bottom of the window shows the focused pane: its status,
-preset (or Claude Code's name for the conversation), directory, git branch
-with commits ahead and behind and the number of changed files, context-window
-pressure bar (with token count and percentage, shifting amber at 70% and red at
-85%, plus one-click **Compact** and **Fresh** actions when elevated), and a Plan
-button once its agent has proposed a plan (see [Plans](#plans)). Its buttons open
-a new tab, a plain shell tab (no agent) in the focused pane's directory, a new [task](#tasks), a [quick command](#quick-commands), the command palette (`Cmd+P`, which fuzzy-searches open sessions, tasks, runs, quick commands, slash commands, layouts, themes, and app actions, with optional `>` commands and `@` sessions prefixes), split right or down, clear the pane, and hide or show the panels, and its menu
-switches layouts. Clear ends the pane's process and starts its preset again in
+preset (or renamed tab or Claude Code conversation title), directory, git
+branch with commits ahead and behind and the number of changed files,
+context-window pressure bar (with token count and percentage, shifting amber at
+70% and red at 85%, plus one-click **Compact** and **Fresh** actions when
+elevated), and a Plan button once its agent has proposed a plan (see
+[Plans](#plans)). Its buttons open a new tab, a plain shell tab (no agent) in
+the focused pane's directory, a new [task](#tasks), a [quick
+command](#quick-commands), the command palette (`Cmd+P`, which fuzzy-searches
+open sessions, tasks, runs, quick commands, slash commands, layouts, themes,
+and app actions including **Open settings**, **Review diff**, **Find in pane**,
+**Next attention**, **Reload page**, and **Compare agents**, with optional `>`
+commands and `@` sessions prefixes), split right or down, clear the pane,
+settings (`Cmd+,`), and hide or show the panels, and its menu switches layouts.
+When the window narrows, secondary toolbar buttons collapse into a **⋯**
+overflow menu. Clear ends the pane's process and starts its preset again in
 the same directory, with a new terminal and an empty status, activity log, and
 file list; the old conversation stays in the agent's own history. Resume
 does the same, but starts the agent at its own list of past sessions in that
@@ -236,17 +267,20 @@ How each kind of pane is followed:
   sequences in any terminal when it's working, waiting for you, or back at
   its prompt, and Cockpit reads them from the pane's output. Cockpit passes
   no `-c` settings, so Codex keeps its shared background server and its
-  sessions show up in `codex agents`. Codex doesn't say when a turn is done, or what it's
-  asking, so a turn counts as done when Codex goes back to its prompt after a
-  prompt you sent (or the first prompt of a new task), and its notifications
-  say only that it's waiting or done. The few seconds Codex spends loading
-  when it starts don't count as a turn.
+  sessions show up in `codex agents`. For local Codex panes, Cockpit also tails
+  the session's JSONL log in `~/.codex/sessions/` (without editing
+  `~/.codex/config.toml`) to fill the Activity **Log** and **Files** tabs.
+  Codex doesn't say when a turn is done, or what it's asking, so a turn counts
+  as done when Codex goes back to its prompt after a prompt you sent (or the
+  first prompt of a new task), and its notifications say only that it's waiting
+  or done. The few seconds Codex spends loading when it starts don't count as a
+  turn.
 - **Antigravity CLI** (a command starting with `agy`, 1.4.0 or later): Cockpit
-  sets `AGY_CLI_OSC7501=on` in the pane's environment, so agy reports in
+  sets `AGY_CLI_OSC7501=on` in every pane's environment, so agy reports in
   [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status)
   sequences when it's working, waiting for you (with the command it wants to
   run or the question it's asking), done (with its last message), or failed,
-  and reads them from the pane's output. agy reads hooks only from
+  and Cockpit reads them from the pane's output. agy reads hooks only from
   `~/.gemini/config/hooks.json`, a trusted folder's `.agents/hooks.json`, and
   plugins, none of which Cockpit edits, so those reports are all it gets.
 - **Anything else**: a pane that keeps printing for a second is working, and
@@ -258,12 +292,23 @@ picks that option in Claude Code's and agy's dialogs), or when the tool call it 
 about finishes, and a reminder Claude sends after you answered doesn't bring
 needs input back.
 
-Agent awareness needs the preset's command to start with `claude`, `codex`,
-or `agy` (optionally after `VAR=value` settings). Running `claude` by hand in a Shell
-pane gets the output heuristic only, and so does running it by hand after `ssh` (use a
-preset with a `host`; see [Remote machines](#remote-machines)). Interrupting a turn with Esc sends no
-hook, so an interrupted Claude turn turns idle once its spinner has been still
-for 10 seconds.
+Local Shell panes also detect `claude`, `codex`, and `agy` started by hand.
+Cockpit prepends a small shim (`~/.cockpit/agents/bin/claude`) to `PATH` in
+local Shell panes so interactive `claude` runs pass Cockpit's `--settings`
+hooks without editing `~/.claude/settings.json`. Non-interactive calls,
+subcommands such as `claude mcp`, and invocations with an explicit `--settings`
+flag pass through untouched. Cockpit also watches Shell panes for OSC 7501
+status reports from `codex` and `agy`. When the agent exits, the pane returns
+to plain Shell tracking. Running an agent by hand after typing `ssh` in a Shell
+pane still gets the output heuristic only; pick a remote host in the launcher
+or use a preset with a `host` instead (see [Remote machines](#remote-machines)).
+
+Pressing `Esc` to interrupt a turn clears working state after about a second of
+quiet output, and local Claude Code panes also listen to OSC 7501 status so
+interrupted turns settle promptly. When you deny a permission prompt or turn
+down a proposed plan, Cockpit infers the denial or rejection on the next
+prompt, failure, or idle turn, logs `<tool> denied` in Activity, and marks the
+plan **Rejected**.
 
 ### Remote machines
 
@@ -273,6 +318,13 @@ preset's `cwd` there:
 ```jsonc
 { "id": "box", "name": "Claude on box", "command": "claude", "cwd": "~/src", "host": "me@box" }
 ```
+
+You can also connect to any SSH host without writing a preset first. In the
+start screen or `Cmd+T` picker, click **SSH remote…** (or type `host:~/path`
+directly in the filter box) to choose a `Host` parsed from `~/.ssh/config`
+(including `Include` files) or type any `user@host` along with a remote
+directory (`~/dev/repo` or `/srv/app`). Reopening or restoring a layout
+reconnects to the same `host:dir` automatically.
 
 `host` is anything `ssh` takes as a destination, including a `Host` from
 `~/.ssh/config`, so keys, ports, and jump hosts are set there. Cockpit runs
@@ -297,23 +349,28 @@ in that shell but not `~/.zshrc`, so if `claude` is only on the PATH from
   environment. `TERM` crosses with ssh; `COLORTERM` and `TERM_PROGRAM` don't.
 
 A remote pane has no branch, PR pane, tasks, commands list, or file links,
-since its directory is on the other machine, and no title or token count from
-Claude's transcript. When the connection drops, ssh exits and the pane shows
-that it ended, like any other process; Clear starts it again.
+since its directory is on the other machine. Remote Claude Code panes do show
+conversation titles and context-window token counts in Sessions, the toolbar,
+and the HUD by reading the tail of Claude's remote transcript over
+non-interactive SSH (`BatchMode=yes` with SSH connection sharing, backing off
+if the host cannot be reached). When the connection drops, ssh exits and the
+pane shows that it ended, like any other process; Clear starts it again.
 
-A directory picked in the launcher (Cmd+T) for a remote preset is copied into
-`~/.cockpit/remote/<this Mac's name>` on the remote machine, away from your
-files there and from other machines' copies, then the agent starts in the
-copy: on a Mac named `studio`, `~/dev/app` goes to
+When a remote preset is selected in the start screen or `Cmd+T` picker, switch
+between **Remote path** (open a directory already on that host) and **Copy
+local dir** (copy a local directory over first). Picking a local directory in
+**Copy local dir** copies it into `~/.cockpit/remote/<this Mac's name>` on the
+remote machine, away from your files there and from other machines' copies,
+then the agent starts in the copy: on a Mac named `studio`, `~/dev/app` goes to
 `~/.cockpit/remote/studio/dev/app` there, and `/srv/app`, outside your home
 folder, to `~/.cockpit/remote/studio/root/srv/app`. The name is the hostname
-up to its first dot. The copy
-uses rsync over ssh and shows in the pane. It leaves out what each `.gitignore` ignores (so `node_modules` stays
-behind) and files that are newer on the remote machine, and it never deletes
-anything there. It only goes one way: changes the agent makes stay on the
-remote machine. Restarting the pane or restoring the layout reopens the same
-remote directory without copying again. Picking your home folder opens the
-preset's `cwd` instead, without copying. The remote machine needs rsync.
+up to its first dot. The copy uses rsync over ssh and shows in the pane. It
+leaves out what each `.gitignore` ignores (so `node_modules` stays behind) and
+files that are newer on the remote machine, and it never deletes anything
+there. It only goes one way: changes the agent makes stay on the remote
+machine. Restarting the pane or restoring the layout reopens the same remote
+directory without copying again. Picking your home folder opens the preset's
+`cwd` instead, without copying. The remote machine needs rsync.
 
 Notifications need macOS to allow them for the app. The unsigned development
 build (`bun run dev`, `bun run start`) runs as "Electron", which macOS 27
@@ -337,9 +394,10 @@ tabs, each with a count:
   ↳. Click a line to read all of it, such as a multi-line command or Claude's
   whole reply. **Events** and **Tools** filter the list, and the filter box
   narrows entries by tool name, command, file path, or text.
-- **Files**: the files Claude read or changed, most recent first, with lines
+- **Files**: the files the agent read or changed, most recent first, with lines
   added and removed. `A` marks a new file, `M` an edited one, and `R` one that
-  was only read.
+  was only read. Click a changed file in the repository to open its diff, or a
+  read-only or external file to open it in your editor.
 - **Agents**: the subagents Claude started, with the description Claude gave
   each one, its tool calls, how long it ran, and the first line of its result.
   `bg` marks a subagent that ran in the background.
@@ -349,15 +407,17 @@ tabs, each with a count:
   a second after the agent does something, every 10 seconds while the panel
   shows, and when the window comes forward.
 
-Claude Code panes fill every tab, from the same hooks that drive their status
-plus SubagentStart and SubagentStop. Codex and Antigravity CLI panes log the
-start and end of each turn and each time it waits for you (agy says whether
-it wants an approval or an answer; Codex doesn't), which is all they report
-through the terminal, so their Files and
-Agents tabs stay empty. Shell panes only have
-Git. The log is kept in memory, never written to disk, and never shown to
-widgets. Each pane keeps its newest 1,000 entries until the pane closes or
-Cockpit quits.
+Claude Code panes fill every tab from the hooks that drive their status plus
+SubagentStart and SubagentStop. Local Codex panes (both presets and
+hand-started in a Shell pane) combine OSC 7501 status with
+`~/.codex/sessions/` JSONL logs to fill **Log** (shell commands, file reads,
+edits, writes, deletes, and failed commands) and **Files** (with added and
+removed line counts from patches), leaving only **Agents** empty. Antigravity
+CLI panes log turn starts, turn ends, and waiting prompts from OSC 7501, so
+their **Files** and **Agents** tabs stay empty. Shell panes only have Git until
+an agent starts in them. The log is kept in memory, never written to disk, and
+never shown to widgets. Each pane keeps its newest 1,000 entries until the pane
+closes or Cockpit quits.
 
 Drag the line under the panel to resize it, or fold it with ▾. Its size, tab,
 and folded state are saved with the layout (see [Themes and
@@ -366,13 +426,13 @@ panel fills its column.
 
 Right-click a line in the Log for what you can do with it:
 
-- A Bash call: **Copy command** copies the whole command. **Run in a new
-  terminal** opens a Shell tab in the directory Claude ran it in and runs it
-  there, as if you had pasted it at the prompt. If that directory is gone, the
-  tab says so and runs nothing.
-- A Read, Edit, or Write call: **Open in editor** or **Copy path**. Files in the
-  Files tab have the same menu, plus the prompts in `itemActions.file` (see
-  [Right-click prompts](#right-click-prompts)).
+- A Bash or Shell call: **Copy command** copies the whole command. **Run in a
+  new terminal** opens a Shell tab in the directory the agent ran it in and
+  runs it there, as if you had pasted it at the prompt. If that directory is
+  gone, the tab says so and runs nothing.
+- A Read, Edit, Write, or Delete call: **Open in editor** or **Copy path**.
+  Files in the Files and Git tabs have the same menu, plus the prompts in
+  `itemActions.file` (see [Right-click prompts](#right-click-prompts)).
 - An ExitPlanMode call: **Show plan** opens that plan (see [Plans](#plans)),
   and **Open in editor** and **Copy path** act on the plan file.
 - One of your prompts: save it as a slash command (see below), or copy it.
@@ -381,9 +441,10 @@ Right-click a line in the Log for what you can do with it:
 
 When Claude Code finishes planning and asks you to approve its plan, Cockpit
 keeps a copy for the rest of the session. A **▤ Plan** button appears in the
-toolbar for that pane. Its mark is yellow while the plan waits for your answer
-and green once you approve it. Click it, or press Cmd+Shift+P, to read the plan
-over the window as formatted Markdown. Esc or a click outside closes it.
+toolbar for that pane. Its mark is yellow while the plan waits for your answer,
+green once you approve it, and muted red if you reject it. Click it, or press
+Cmd+Shift+P, to read the plan over the window as formatted Markdown. Esc or a
+click outside closes it.
 
 The plan view shows when Claude proposed the plan, whether you approved it,
 and how many rounds it took if you asked for changes. **Ask another agent…**
@@ -409,9 +470,10 @@ another.
 Plans stay through `/clear`, so a plan is still there while Claude carries it
 out in a fresh conversation. Toolbar Clear and closing the pane drop them, as
 does quitting Cockpit, though the plan files stay in `~/.claude/plans/`.
-Claude Code sends no hook when you turn a plan down, so a plan you didn't
-approve stays marked as proposed. Raw HTML in a plan shows as text, images show
-as their alt text, and only http(s) links open, in your browser.
+Claude Code sends no dedicated hook when you turn a plan down, so Cockpit marks
+a proposed plan **Rejected** once you send another prompt or the turn finishes
+without approving it. Raw HTML in a plan shows as text, images show as their
+alt text, and only http(s) links open, in your browser.
 
 ## Pull requests and commands
 
@@ -553,6 +615,16 @@ newer on the branch. Squash merges count, because Cockpit compares the branch
 with the pull request's head commit rather than with `main`. **Clean up
 merged** removes every such task after one question.
 
+**Clean up…** opens a guided review panel grouped by repository. It scans your
+task repositories and `projectsDir` for finished Cockpit worktrees, external or
+`.claude/worktrees/` worktrees, missing worktree folders whose git metadata can
+be pruned, and merged local branches (both branches already in the default
+branch and branches whose pull request squash-merged). Review the safety
+badges, check the items to remove, and clean them in one step. Dirty worktrees,
+unpushed commits, active Cockpit panes, non-Cockpit worktrees with an active OS
+process or recent changes, and default branches are skipped and never
+force-deleted.
+
 A layout you changed before Tasks existed gets the panel once, next to Pull
 requests, when Cockpit first reads it.
 
@@ -672,9 +744,14 @@ review, Cockpit keeps reading their pull requests with no window on screen, so
 a run left going overnight still sees its merges. Nothing starts while kids
 mode is on.
 
-Cockpit doesn't rebase a stack. When the pull request under a stacked item
-merges, the item's row says its branch needs a rebase, which is yours to do
-or `gh stack`'s.
+When the pull request under a stacked item merges, Cockpit fetches the remote
+and rebases the stacked branch onto the default branch (`git rebase --onto`)
+once the worktree is clean and its agent is not actively writing, then
+retargets any open pull request on that branch to the default branch. The Runs
+panel and dependency graph show **Rebasing…**, **Rebased**, or **Rebase
+conflict**. If the rebase hits a conflict, Cockpit runs `git rebase --abort`
+right away so the worktree stays clean, and the item's right-click menu offers
+**Ask agent to resolve rebase**.
 
 `cockpit-run` lives in `~/.cockpit/agents/`, which Cockpit puts on the PATH
 of every pane. A shell profile that sets `PATH` outright, rather than adding
@@ -712,17 +789,29 @@ them. The button at the right of the group's title switches it to one widget
 per tab. All of that is saved with the layout, and a layout can put any
 widget somewhere else.
 
+Widgets can subscribe to live updates for the runs they submitted with
+`cockpit.runs.subscribe`. On cross-origin redirects or `https:` to `http:`
+downgrades, `cockpit.fetch` strips `Authorization`, `Cookie`, and
+`Proxy-Authorization` headers. If a widget fails to load or does not send its
+`hello` handshake within 5 seconds, Cockpit shows a diagnostic banner with a
+**Reload** button. **Settings > Widgets** (`Cmd+,`) lists every installed
+widget, its manifest errors, and its permissions, with **Reload Widgets** and
+**Open Widgets Folder** actions.
+
 Writing a widget, the manifest, and the full API: [docs/widgets.md](docs/widgets.md).
 
 ## Themes and layouts
 
-View > Theme switches between themes: Midnight (the default), Amber (cream
-and amber on black, with CRT scanlines), Paper (light), and any in
-`~/.cockpit/themes/`. A theme sets colors, fonts, corners, panel spacing, and
-the terminal's palette, and can bring a stylesheet, images, and fonts of its
-own. [docs/themes.md](docs/themes.md) explains how to make one.
+View > Theme or **Settings > Appearance** (`Cmd+,`) switches between themes:
+Midnight (the default), Amber (cream and amber on black, with CRT scanlines),
+Paper (light), and any in `~/.cockpit/themes/`. A theme sets colors, fonts,
+corners, panel spacing, and the terminal's palette, and can bring a stylesheet,
+images, and fonts of its own. **Settings > Appearance** also previews themes
+with color swatches and lets you adjust corner radius, panel spacing,
+scanlines, glow, and vignette live. [docs/themes.md](docs/themes.md) explains
+how to make one.
 
-View > Layout arranges the window:
+View > Layout or **Settings > Appearance** arranges the window:
 
 - **Classic**: the tab bar across the top, the terminals, and on the right
   Sessions, Activity, and widgets.
@@ -730,19 +819,25 @@ View > Layout arranges the window:
   Sessions, a System monitor, and widgets on the right. The banner is
   `~/.cockpit/images/banner` (a GIF, PNG, or other image) if you have one,
   and otherwise a head-up display whose traffic is your agent sessions, with
-  lights for the ones working, waiting for you, and done:
+  lights for the ones working, waiting for you, and done. Click any traffic
+  blip to focus that session, and click a lit `INPUT` light along the bottom
+  edge to jump to the next pane waiting for input:
 
   ![The built-in banner: a head-up display with five agent sessions as traffic](docs/images/hud.png)
 
 - **Panels (no terminals)**: for a second or third window (see [Windows and
   displays](#windows-and-displays)).
 
-Every line between two panels drags, and panels in a column fold from their
-title. Changes are saved as your own copy of that layout; View > Layout >
-Reset Layout goes back to the built-in one. Layouts can also be written in
-`config.json`, from these panels: the terminals, the tab bar, Sessions,
-Activity, any widget, a clock, an image or GIF from `~/.cockpit/images/`, and
-a System monitor (CPU, memory, load, disk, uptime). Hand edits apply while Cockpit
+Drag any panel (other than the terminals and tab bar) by its title row, tab
+pill, or hover drag grip to split it beside another panel or combine it into
+tabs. Every line between two panels drags to resize, and double-clicking a
+split divider resets its panels to equal shares. Panels in a column fold from
+their title. Changes are saved as your own copy of that layout; View > Layout >
+Reset Layout (or **Reset layout** in Settings) goes back to the built-in one.
+Layouts can also be written in `config.json`, from these panels: the terminals,
+the tab bar, Sessions, Activity, Pull requests, Tasks, Runs, Commands, any
+widget, a clock, an image or GIF from `~/.cockpit/images/`, and a System
+monitor (CPU, memory, load, disk, uptime). Hand edits apply while Cockpit
 runs, and terminals and widgets keep running when the layout changes.
 [docs/layouts.md](docs/layouts.md) has the format.
 
@@ -836,8 +931,10 @@ Your panes keep running behind it. While kids mode is on:
   meanwhile still has its badge when you leave.
 
 Keys that macOS handles itself still work in kiosk mode, such as the volume
-and brightness keys, Spotlight, and the power button. Kiosk mode covers only
-the display the window is on.
+and brightness keys, Spotlight, and the power button. When more than one
+display is connected, Cockpit opens blank themed cover windows over the other
+displays while kids mode is on, updates them if displays are plugged in or
+unplugged, and closes them when you leave kids mode.
 
 ### Settings
 
@@ -855,11 +952,17 @@ The `kidsMode` keybinding changes the shortcut.
 
 ## Config
 
-Press `Cmd+,` (or choose **Cockpit > Settings…**) to edit General settings
-(editor, projects directory, terminal font/size/scrollback/copy-on-select),
-Presets, Quick Commands, Item Actions, per-repository Tasks setup, and
-Keybindings in-app. Changes are validated and written to `~/.cockpit/config.json`
-and take effect immediately.
+Press `Cmd+,` (or choose **Cockpit > Settings…**, or click the toolbar gear
+icon) to open the tabbed Settings dialog: **General** (editor, projects
+directory, terminal font, size, scrollback, copy on select, Option as Meta),
+**Appearance** (live theme cards, layout switcher and reset, corner radius,
+panel spacing, scanlines, glow, and vignette overrides, and a live terminal
+preview), **Presets**, **Quick Commands**, **Item Actions**, **Tasks**,
+**Widgets** (installed widgets, manifest errors, permission badges, **Reload
+Widgets**, and **Open Widgets Folder**), and **Keybindings** (click a shortcut
+to record a new chord, clear or reset bindings, and check for duplicate
+shortcuts before saving). Changes are validated and written to
+`~/.cockpit/config.json` and take effect immediately.
 
 `~/.cockpit/config.json` is created on first launch with every option filled
 in. Edits are picked up while the app runs (keybindings, presets, font).
@@ -875,7 +978,13 @@ to `config.json.broken-<time>` before being replaced.
     { "id": "agy", "name": "Antigravity CLI", "command": "agy", "cwd": "~/dev" }
   ],
   "keybindings": { "newTab": "Cmd+T", "splitRight": "Cmd+D" /* ... */ },
-  "terminal": { "fontFamily": "...", "fontSize": 13, "scrollback": 5000, "copyOnSelect": true },
+  "terminal": {
+    "fontFamily": "...",
+    "fontSize": 13,
+    "scrollback": 5000,
+    "copyOnSelect": true,
+    "macOptionIsMeta": true
+  },
   "appearance": {
     "theme": "midnight",
     "overrides": { "accent": "#ff9e64" },
@@ -903,7 +1012,9 @@ the Dock. Keybindings take `Cmd`, `Ctrl`, `Alt`/`Option`, `Shift` plus a key
 `terminal.fontFamily` is a CSS font stack. 0xProto Nerd Font Mono ships with
 the app and is the default, and Symbols Nerd Font Mono is added to the end of
 every stack, so Nerd Font prompt icons (Starship, Powerlevel10k) show up in
-whatever font you pick.
+whatever font you pick. `terminal.macOptionIsMeta` (default `true`) makes the
+macOS Option key send Meta escapes (`Alt+b`, `Alt+f`); set it to `false` to
+type accented characters with Option instead.
 `appearance.theme` picks a theme (also in View > Theme), and
 `appearance.overrides` changes single tokens of it (`bg`, `fg`, `accent`,
 `radius`, ...); see [docs/themes.md](docs/themes.md). `appearance.layout`
@@ -1048,19 +1159,23 @@ can't use. The first 20 entries are kept.
 
 ## Terminal keys
 
-| Key           | Does                                                      |
-| ------------- | --------------------------------------------------------- |
-| Shift+Enter   | Newline without submitting (sends ESC CR, like Opt+Enter) |
-| Option        | Acts as Meta (Alt+b, Alt+f, ...)                          |
-| Cmd+C / Cmd+V | Copy selection / paste (bracketed paste when enabled)     |
-| Cmd+K         | Clear the screen and scrollback                           |
-| Cmd+F         | Find in terminal (Enter/Cmd+G next, Shift+Enter/⇧⌘G prev) |
+| Key           | Does                                                                          |
+| ------------- | ----------------------------------------------------------------------------- |
+| Shift+Enter   | Newline without submitting (sends ESC CR, like Opt+Enter)                     |
+| Option        | Acts as Meta (`Alt+b`, `Alt+f`, ...) while `terminal.macOptionIsMeta` is true |
+| Cmd+C / Cmd+V | Copy selection / paste (bracketed paste when enabled)                         |
+| Cmd+K         | Clear the screen and scrollback                                               |
+| Cmd+F         | Find in terminal (Enter/Cmd+G next, Shift+Enter/⇧⌘G prev)                     |
 
 Selecting text with the mouse copies it, as in iTerm2. Set
 `terminal.copyOnSelect` to `false` to copy only with Cmd+C. Claude Code,
 Codex and other full-screen programs read the mouse themselves, so hold
-Option while dragging to select text in their panes.
+Option while dragging to select text in their panes. Right-clicking anywhere in
+a terminal opens a context menu with **Copy** (when text is selected),
+**Paste**, **Send selection to agent…**, **Find…**, **Clear terminal**,
+**Split right**, **Split down**, and **Open folder in editor**.
 
+Hover a URL, file path, or OSC 8 hyperlink to see a tooltip with its target.
 Click a URL to open it in the browser. Click a file path (`~/deck/index.html`,
 `/etc/hosts`, `src/app.ts:12`, `slides/`) to open it in its default app, or a
 folder in Finder. Relative paths resolve against the pane's current directory,
