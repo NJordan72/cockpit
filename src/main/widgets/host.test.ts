@@ -151,7 +151,12 @@ afterEach(() => {
   fs.rmSync(home, { recursive: true, force: true })
 })
 
-const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0))
+const waitFor = async (cond: () => boolean, timeoutMs = 1000): Promise<void> => {
+  const deadline = Date.now() + timeoutMs
+  while (!cond() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5))
+  }
+}
 
 describe('WidgetHost.detach secret prompt ownership', () => {
   it('cancels and cleans up a prompt when its owning window detaches while another window stays open', async () => {
@@ -161,7 +166,7 @@ describe('WidgetHost.detach secret prompt ownership', () => {
     host.attach(win2.wc)
 
     const call1 = invokeWidgetCall(win1.wc, 'alpha', 'secrets.get', { name: 'token' })
-    await flush()
+    await waitFor(() => win1.prompts().length === 1 && win2.prompts().length === 1)
 
     expect(win1.prompts()).toHaveLength(1)
     const prompt1 = win1.prompts()[0]
@@ -175,7 +180,7 @@ describe('WidgetHost.detach secret prompt ownership', () => {
 
     // openPrompts was cleaned up and no dismiss cooldown was set, so win2 can immediately prompt fresh.
     const call2 = invokeWidgetCall(win2.wc, 'alpha', 'secrets.get', { name: 'token' })
-    await flush()
+    await waitFor(() => win2.prompts().length === 2)
     expect(win2.prompts()).toHaveLength(2)
     const prompt2 = win2.prompts()[1]
     if (!prompt2) throw new Error('expected prompt2')
@@ -191,7 +196,7 @@ describe('WidgetHost.detach secret prompt ownership', () => {
     host.attach(win1.wc)
 
     const call1 = invokeWidgetCall(win1.wc, 'alpha', 'secrets.get', { name: 'token' })
-    await flush()
+    await waitFor(() => win1.prompts().length === 1)
     expect(win1.prompts()).toHaveLength(1)
 
     // win2 opens after secretPrompt was already sent, so it never saw prompt1.
@@ -203,7 +208,7 @@ describe('WidgetHost.detach secret prompt ownership', () => {
 
     // win2 can now request the same secret without hitting a leaked hung openPrompts promise.
     const call2 = invokeWidgetCall(win2.wc, 'alpha', 'secrets.get', { name: 'token' })
-    await flush()
+    await waitFor(() => win2.prompts().length === 1)
     expect(win2.prompts()).toHaveLength(1)
     const prompt2 = win2.prompts()[0]
     emitSecretAnswer(win2.wc, prompt2?.promptId ?? '', 'from-win2')
@@ -217,7 +222,7 @@ describe('WidgetHost.detach secret prompt ownership', () => {
     host.attach(win2.wc)
 
     const beforeReload = invokeWidgetCall(win1.wc, 'alpha', 'secrets.get', { name: 'token' })
-    await flush()
+    await waitFor(() => win1.prompts().length === 1)
     const firstId = win1.prompts()[0]?.promptId
 
     // Main's did-start-navigation reloads by detaching then re-attaching the same WebContents.
@@ -226,7 +231,7 @@ describe('WidgetHost.detach secret prompt ownership', () => {
     expect(await beforeReload).toMatchObject({ ok: false, error: { code: 'cancelled' } })
 
     const afterReload = invokeWidgetCall(win1.wc, 'alpha', 'secrets.get', { name: 'token' })
-    await flush()
+    await waitFor(() => win1.prompts().length === 2)
     expect(win1.prompts()).toHaveLength(2)
     const secondId = win1.prompts()[1]?.promptId
     expect(secondId).not.toBe(firstId)
@@ -241,13 +246,13 @@ describe('WidgetHost.detach secret prompt ownership', () => {
     host.attach(win1.wc)
 
     const call1 = invokeWidgetCall(win1.wc, 'alpha', 'secrets.get', { name: 'token' })
-    await flush()
+    await waitFor(() => win1.prompts().length === 1)
     const promptId = win1.prompts()[0]?.promptId ?? ''
 
     // win2 opens later and joins the same secret request; it must also receive the prompt.
     host.attach(win2.wc)
     const call2 = invokeWidgetCall(win2.wc, 'alpha', 'secrets.get', { name: 'token' })
-    await flush()
+    await waitFor(() => win2.prompts().length === 1)
     expect(win2.prompts().map((p) => p.promptId)).toEqual([promptId])
 
     // Detaching win1 leaves win2 as an owner, so the prompt stays open.
@@ -268,7 +273,7 @@ describe('WidgetHost.detach secret prompt ownership', () => {
 
     const alphaCall = invokeWidgetCall(win1.wc, 'alpha', 'secrets.get', { name: 'token' })
     const betaCall = invokeWidgetCall(win2.wc, 'beta', 'secrets.get', { name: 'token' })
-    await flush()
+    await waitFor(() => win1.prompts().length === 2 && win2.prompts().length === 2)
 
     const alphaPrompt = win1.prompts().find((p) => p.widgetId === 'alpha')
     const betaPrompt = win2.prompts().find((p) => p.widgetId === 'beta')
@@ -291,7 +296,7 @@ describe('WidgetHost.detach secret prompt ownership', () => {
 
     // Dismissing triggers cooldown.
     const dismissed = invokeWidgetCall(win1.wc, 'alpha', 'secrets.get', { name: 'token' })
-    await flush()
+    await waitFor(() => win1.prompts().length === 1)
     const p1 = win1.prompts()[0]?.promptId ?? ''
     emitSecretAnswer(win1.wc, p1, null)
     expect(await dismissed).toMatchObject({ ok: false, error: { code: 'cancelled' } })
@@ -315,7 +320,7 @@ describe('WidgetHost.detach secret prompt ownership', () => {
     const win1 = makeWindow()
     host.attach(win1.wc)
     const pending = invokeWidgetCall(win1.wc, 'alpha', 'secrets.get', { name: 'token' })
-    await flush()
+    await waitFor(() => win1.prompts().length === 1)
     expect(win1.prompts()).toHaveLength(1)
 
     host.close()
