@@ -3,6 +3,7 @@
 import {
   isShown,
   sizeOf,
+  type DropZone,
   type FrameContainer,
   type FrameNode,
   type FramePanel,
@@ -123,3 +124,127 @@ export function panelLabel(p: FramePanel, widgets: ReadonlyMap<string, WidgetInf
 
 /** The CSS anchor name of a widget's or the workspace's placeholder. */
 export const slotName = (key: string): string => `--slot-${key.replace(/[^a-z0-9-]/gi, '-')}`
+
+/** Pointer travel in pixels before a press on a panel header or tab becomes a drag. */
+export const DRAG_THRESHOLD_PX = 5
+
+export interface BoxRect {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+/** Whether a panel can be dragged to another place in the frame. */
+export function isDraggablePanel(p: FramePanel): boolean {
+  return p.panel !== 'workspace' && p.panel !== 'tabbar'
+}
+
+/**
+ * Determine which drop zone of `rect` contains `(clientX, clientY)`: the
+ * center `'tab'` zone when `allowTab` is true, or the nearest edge strip
+ * (`'left' | 'right' | 'top' | 'bottom'`). Returns `null` outside `rect`.
+ */
+export function computeDropZone(
+  rect: BoxRect,
+  clientX: number,
+  clientY: number,
+  allowTab: boolean
+): DropZone | null {
+  if (rect.width <= 0 || rect.height <= 0) return null
+  const dLeft = clientX - rect.left
+  const dRight = rect.left + rect.width - clientX
+  const dTop = clientY - rect.top
+  const dBottom = rect.top + rect.height - clientY
+  if (dLeft < 0 || dRight < 0 || dTop < 0 || dBottom < 0) return null
+
+  if (allowTab) {
+    const edgeX = Math.min(rect.width * 0.3, Math.max(18, Math.min(72, rect.width * 0.25)))
+    const edgeY = Math.min(rect.height * 0.3, Math.max(18, Math.min(72, rect.height * 0.25)))
+    if (dLeft >= edgeX && dRight >= edgeX && dTop >= edgeY && dBottom >= edgeY) return 'tab'
+    const candidates: readonly [DropZone, number][] = [
+      ['left', dLeft / edgeX],
+      ['right', dRight / edgeX],
+      ['top', dTop / edgeY],
+      ['bottom', dBottom / edgeY]
+    ]
+    let best: [DropZone, number] = ['left', Number.POSITIVE_INFINITY]
+    for (const c of candidates) {
+      if (c[1] < best[1]) best = [c[0], c[1]]
+    }
+    return best[0]
+  }
+
+  const candidates: readonly [DropZone, number][] = [
+    ['left', dLeft / rect.width],
+    ['right', dRight / rect.width],
+    ['top', dTop / rect.height],
+    ['bottom', dBottom / rect.height]
+  ]
+  let best: [DropZone, number] = ['left', Number.POSITIVE_INFINITY]
+  for (const c of candidates) {
+    if (c[1] < best[1]) best = [c[0], c[1]]
+  }
+  return best[0]
+}
+
+/** Preview highlight rectangle for a drop zone inside a target panel's box. */
+export function dropOverlayRect(rect: BoxRect, zone: DropZone): BoxRect {
+  if (zone === 'tab') {
+    const inset = 3
+    return {
+      left: rect.left + inset,
+      top: rect.top + inset,
+      width: Math.max(0, rect.width - inset * 2),
+      height: Math.max(0, rect.height - inset * 2)
+    }
+  }
+  if (zone === 'left') {
+    return {
+      left: rect.left,
+      top: rect.top,
+      width: Math.round(rect.width * 0.5),
+      height: rect.height
+    }
+  }
+  if (zone === 'right') {
+    const half = Math.round(rect.width * 0.5)
+    return {
+      left: rect.left + half,
+      top: rect.top,
+      width: rect.width - half,
+      height: rect.height
+    }
+  }
+  if (zone === 'top') {
+    return {
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: Math.round(rect.height * 0.5)
+    }
+  }
+  const half = Math.round(rect.height * 0.5)
+  return {
+    left: rect.left,
+    top: rect.top + half,
+    width: rect.width,
+    height: rect.height - half
+  }
+}
+
+/** Short label shown inside the drop preview badge. */
+export function dropZoneLabel(zone: DropZone, targetLabel: string): string {
+  switch (zone) {
+    case 'tab':
+      return `Tab with ${targetLabel}`
+    case 'left':
+      return `Split left of ${targetLabel}`
+    case 'right':
+      return `Split right of ${targetLabel}`
+    case 'top':
+      return `Split above ${targetLabel}`
+    case 'bottom':
+      return `Split below ${targetLabel}`
+  }
+}

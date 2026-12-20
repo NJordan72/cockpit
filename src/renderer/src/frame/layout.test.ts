@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'bun:test'
 import { panel, type FrameSplit } from '@shared/frame'
 import { formatBytes, formatShare, formatUptime, meterLevel } from './format'
-import { cellSize, cellStyle, slotName } from './layout'
+import {
+  cellSize,
+  cellStyle,
+  computeDropZone,
+  dropOverlayRect,
+  dropZoneLabel,
+  isDraggablePanel,
+  slotName
+} from './layout'
 
 const ctx = {
   contentWidgets: new Set(['tiny']),
@@ -81,5 +89,55 @@ describe('format', () => {
     expect(formatUptime(600)).toBe('10m')
     expect(formatShare(0.1234)).toBe('12.3%')
     expect([0.5, 0.85, 0.95].map(meterLevel)).toEqual(['ok', 'high', 'full'])
+  })
+})
+
+describe('drag drop geometry', () => {
+  const rect = { left: 100, top: 50, width: 400, height: 200 }
+
+  it('returns null outside the panel rect or for degenerate rects', () => {
+    expect(computeDropZone(rect, 99, 100, true)).toBeNull()
+    expect(computeDropZone(rect, 501, 100, true)).toBeNull()
+    expect(computeDropZone(rect, 200, 49, true)).toBeNull()
+    expect(computeDropZone(rect, 200, 251, true)).toBeNull()
+    expect(computeDropZone({ left: 0, top: 0, width: 0, height: 100 }, 0, 50, true)).toBeNull()
+  })
+
+  it('picks the center tab zone and the four edge strips when tabbing is allowed', () => {
+    expect(computeDropZone(rect, 300, 150, true)).toBe('tab')
+    expect(computeDropZone(rect, 110, 150, true)).toBe('left')
+    expect(computeDropZone(rect, 490, 150, true)).toBe('right')
+    expect(computeDropZone(rect, 300, 60, true)).toBe('top')
+    expect(computeDropZone(rect, 300, 240, true)).toBe('bottom')
+  })
+
+  it('only picks directional edges when tabbing is disallowed (e.g. workspace)', () => {
+    expect(computeDropZone(rect, 180, 150, false)).toBe('left')
+    expect(computeDropZone(rect, 420, 150, false)).toBe('right')
+    expect(computeDropZone(rect, 300, 70, false)).toBe('top')
+    expect(computeDropZone(rect, 300, 230, false)).toBe('bottom')
+  })
+
+  it('computes accurate overlay rects and descriptive labels for each drop zone', () => {
+    expect(dropOverlayRect(rect, 'tab')).toEqual({ left: 103, top: 53, width: 394, height: 194 })
+    expect(dropOverlayRect(rect, 'left')).toEqual({ left: 100, top: 50, width: 200, height: 200 })
+    expect(dropOverlayRect(rect, 'right')).toEqual({ left: 300, top: 50, width: 200, height: 200 })
+    expect(dropOverlayRect(rect, 'top')).toEqual({ left: 100, top: 50, width: 400, height: 100 })
+    expect(dropOverlayRect(rect, 'bottom')).toEqual({
+      left: 100,
+      top: 150,
+      width: 400,
+      height: 100
+    })
+    expect(dropZoneLabel('tab', 'Activity')).toBe('Tab with Activity')
+    expect(dropZoneLabel('right', 'Terminals')).toBe('Split right of Terminals')
+  })
+
+  it('marks workspace and tabbar non-draggable and other panels draggable', () => {
+    expect(isDraggablePanel(panel('workspace'))).toBe(false)
+    expect(isDraggablePanel(panel('tabbar'))).toBe(false)
+    expect(isDraggablePanel(panel('sessions'))).toBe(true)
+    expect(isDraggablePanel(panel('clock'))).toBe(true)
+    expect(isDraggablePanel(panel('widget', { widget: 'hello' }))).toBe(true)
   })
 })
