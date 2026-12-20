@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
@@ -24,6 +25,7 @@ export class ConfigStore {
   private config: CockpitConfig
   private lastWritten = ''
   private watcher: fs.FSWatcher | null = null
+  private watching = false
   private debounce: NodeJS.Timeout | null = null
 
   constructor(private readonly onExternalChange: (c: CockpitConfig) => void) {
@@ -91,19 +93,52 @@ export class ConfigStore {
   }
 
   watch(): void {
-    // Watch the directory: an editor's atomic save replaces the file's inode.
-    this.watcher = fs.watch(path.dirname(this.file), (_event, name) => {
-      if (name !== path.basename(this.file)) return
-      if (this.debounce) clearTimeout(this.debounce)
-      this.debounce = setTimeout(() => {
-        this.reloadIfChanged()
-      }, 150)
-    })
+    this.watching = true
+    this.startWatch()
   }
 
   close(): void {
-    this.watcher?.close()
-    if (this.debounce) clearTimeout(this.debounce)
+    this.watching = false
+    if (this.watcher) {
+      try {
+        this.watcher.close()
+      } catch {
+        // already closed
+      }
+      this.watcher = null
+    }
+    if (this.debounce) {
+      clearTimeout(this.debounce)
+      this.debounce = null
+    }
+  }
+
+  private startWatch(): void {
+    if (this.watcher) return
+    const dir = path.dirname(this.file)
+    // Watch the directory: an editor's atomic save replaces the file's inode.
+    try {
+      const watcher = fs.watch(dir, (_event, name) => {
+        if (name !== null && name !== path.basename(this.file)) return
+        if (this.debounce) clearTimeout(this.debounce)
+        this.debounce = setTimeout(() => {
+          this.debounce = null
+          this.reloadIfChanged()
+        }, 150)
+      })
+      watcher.on('error', (err) => {
+        console.warn(`config watcher error (${dir}):`, err)
+        try {
+          watcher.close()
+        } catch {
+          // already closed
+        }
+        if (this.watcher === watcher) this.watcher = null
+      })
+      this.watcher = watcher
+    } catch (err) {
+      console.warn(`could not watch config folder ${dir}:`, err)
+    }
   }
 
   private reloadIfChanged(): void {
@@ -173,9 +208,20 @@ export class ConfigStore {
   private write(): void {
     const text = JSON.stringify(this.config, null, 2) + '\n'
     if (text === this.lastWritten) return
-    const tmp = `${this.file}.tmp`
-    fs.writeFileSync(tmp, text, { mode: 0o600 })
-    fs.renameSync(tmp, this.file)
+    fs.mkdirSync(path.dirname(this.file), { recursive: true })
+    const tmp = `${this.file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+    try {
+      fs.writeFileSync(tmp, text, { mode: 0o600 })
+      fs.renameSync(tmp, this.file)
+    } catch (err) {
+      try {
+        fs.rmSync(tmp, { force: true })
+      } catch {
+        // best-effort cleanup
+      }
+      throw err
+    }
     this.lastWritten = text
+    if (this.watching && !this.watcher) this.startWatch()
   }
 }
