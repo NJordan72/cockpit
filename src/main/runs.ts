@@ -314,6 +314,7 @@ export class RunStore {
         }
         case 'markDone': {
           if (!item) return { ok: false, error: 'Mark which item?' }
+          this.deferred.delete(`${run.id}/${item.id}`)
           run.records[item.id] = { ...run.records[item.id], doneAt: this.now() }
           break
         }
@@ -391,9 +392,15 @@ export class RunStore {
         continue
       }
       const key = `${run.id}/${item.id}`
+      const rec = run.records[item.id]
       const task = tasks.find((t) => t.repo === item.repo && t.branch === item.branch) ?? null
       const agent = task ? this.opts.agentIn(task.path) : null
-      const hideDeferred = this.deferred.has(key) && agent === null && task?.pr === null
+      const hideDeferred =
+        this.deferred.has(key) &&
+        rec?.startedAt === undefined &&
+        rec?.doneAt === undefined &&
+        agent === null &&
+        task?.pr === null
       out[item.id] = {
         task: task && !hideDeferred ? { path: task.path, pr: task.pr } : null,
         agent: hideDeferred ? null : agent,
@@ -412,22 +419,31 @@ export class RunStore {
       let facts = this.facts(run)
       let states = itemStates(run, facts)
       for (const item of run.items) {
+        const key = `${run.id}/${item.id}`
         const rec = run.records[item.id] ?? {}
         const s = states[item.id]
         // An item stays done after its worktree is removed.
         if (s?.phase === 'done' && rec.doneAt === undefined) {
+          this.deferred.delete(key)
           run.records[item.id] = { ...rec, doneAt: this.now() }
           changed = true
-        } else if (
-          !item.external &&
-          rec.doneAt === undefined &&
-          rec.startedAt === undefined &&
-          rec.error === undefined &&
-          facts[item.id]?.task
-        ) {
-          // Started by hand, or before Cockpit quit without saving.
-          run.records[item.id] = { ...rec, startedAt: this.now() }
-          changed = true
+        } else if (!item.external && rec.doneAt === undefined && facts[item.id]?.task) {
+          if (rec.startedAt === undefined && rec.error === undefined) {
+            // Started by hand, or before Cockpit quit without saving.
+            this.deferred.delete(key)
+            run.records[item.id] = { ...rec, startedAt: this.now() }
+            changed = true
+          } else if (
+            rec.error !== undefined &&
+            (facts[item.id]?.agent !== null || facts[item.id]?.task?.pr !== null)
+          ) {
+            // Started manually after an earlier open() failure.
+            this.deferred.delete(key)
+            const next = { ...rec, startedAt: rec.startedAt ?? this.now() }
+            delete next.error
+            run.records[item.id] = next
+            changed = true
+          }
         }
       }
       if (changed) {
@@ -516,6 +532,7 @@ export class RunStore {
           live?.phase !== 'review' ||
           live.path !== ctx.worktree ||
           live.pr?.state !== 'open' ||
+          live.pr.checks !== 'failing' ||
           live.pr.head !== ctx.prHead ||
           live.agent === 'working' ||
           live.agent === 'needs-input'
@@ -611,9 +628,14 @@ export class RunStore {
         if (
           run.cancelled ||
           run.records[item.id]?.doneAt !== undefined ||
-          (!manual && (run.paused || !this.opts.canStart()))
+          !this.opts.canStart() ||
+          (!manual && run.paused)
         ) {
-          if (run.records[item.id]?.doneAt === undefined && this.opts.agentIn(made.path) === null) {
+          if (
+            run.records[item.id]?.doneAt === undefined &&
+            run.records[item.id]?.startedAt === undefined &&
+            this.opts.agentIn(made.path) === null
+          ) {
             this.deferred.add(key)
           }
           return true

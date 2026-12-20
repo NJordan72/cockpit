@@ -385,9 +385,9 @@ describe('ghPath and gh', () => {
       [
         '#!/bin/sh',
         'if [ "$1" = "hang" ]; then',
+        '  printf "%s\\n" "$$" > "$2"',
         '  trap "" TERM',
-        '  sleep 5',
-        '  exit 0',
+        '  exec sleep 5',
         'fi',
         'stdin_data=$(cat)',
         'printf "prompt=%s stdin=%s\\n" "$GH_PROMPT_DISABLED" "$stdin_data"'
@@ -400,10 +400,29 @@ describe('ghPath and gh', () => {
       const ok = await gh(tmp, ['check'], 5000, env)
       expect(ok).toEqual({ out: 'prompt=1 stdin=\n' })
 
+      const pidFile = path.join(tmp, 'hang.pid')
       const start = Date.now()
-      const hung = await gh(tmp, ['hang'], 150, env)
+      const hung = await gh(tmp, ['hang', pidFile], 150, env)
       expect(hung).toEqual({ error: "gh didn't answer within 0 s" })
       expect(Date.now() - start).toBeLessThan(1500)
+
+      // Verify the SIGKILL fallback actually terminated the SIGTERM-ignoring process.
+      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim())
+      expect(Number.isInteger(pid) && pid > 0).toBe(true)
+      let alive = true
+      const deadline = Date.now() + 1500
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0)
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+            alive = false
+            break
+          }
+        }
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      expect(alive).toBe(false)
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }

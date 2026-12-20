@@ -9,6 +9,7 @@ import {
   listDirs,
   normalizeAbsolutePath,
   parseLsofCwds,
+  parseLsofError,
   processCwdsSync,
   processCwdSync,
   resolveCwd
@@ -212,5 +213,21 @@ describe('parseLsofCwds and processCwdsSync', () => {
     const single = processCwdSync(process.pid)
     expect(single).toBeDefined()
     if (single) expect(fs.realpathSync(single)).toBe(expected)
+  })
+
+  it('recovers partial lsof output only on clean status 1 exits, never on timeout or signal', () => {
+    const stdout = 'p101\nfcwd\nn/Users/nick/dev/app\n'
+    expect(parseLsofError({ status: 1, signal: null, stdout })).toEqual(
+      new Map([[101, '/Users/nick/dev/app']])
+    )
+    // Node execFileSync timeout error: status is null, signal is SIGTERM, code is ETIMEDOUT, killed is undefined.
+    expect(parseLsofError({ status: null, signal: 'SIGTERM', code: 'ETIMEDOUT', stdout })).toEqual(
+      new Map()
+    )
+    expect(parseLsofError({ status: 1, signal: 'SIGTERM', stdout })).toEqual(new Map())
+    expect(parseLsofError({ status: 1, code: 'ETIMEDOUT', stdout })).toEqual(new Map())
+    expect(parseLsofError({ status: 1, killed: true, stdout })).toEqual(new Map())
+    expect(parseLsofError({ status: 2, signal: null, stdout })).toEqual(new Map())
+    expect(parseLsofError(null)).toEqual(new Map())
   })
 })

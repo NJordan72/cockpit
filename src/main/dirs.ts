@@ -188,6 +188,32 @@ export function processCwd(pid: number): Promise<string | null> {
   })
 }
 
+/**
+ * Recover live PIDs from a non-zero `lsof` error only when `lsof` exited cleanly
+ * with status 1 (some PIDs in the batch had already exited), never on timeout or signal.
+ */
+export function parseLsofError(err: unknown): Map<number, string> {
+  if (typeof err !== 'object' || err === null) return new Map()
+  const e = err as {
+    status?: unknown
+    signal?: unknown
+    killed?: unknown
+    code?: unknown
+    stdout?: unknown
+  }
+  if (
+    e.status === 1 &&
+    (e.signal === null || e.signal === undefined) &&
+    e.killed !== true &&
+    e.code !== 'ETIMEDOUT' &&
+    typeof e.stdout === 'string' &&
+    e.stdout.length > 0
+  ) {
+    return parseLsofCwds(e.stdout)
+  }
+  return new Map()
+}
+
 /** Current working directories for multiple processes in a single `lsof` call. */
 export function processCwdsSync(pids: readonly number[]): Map<number, string> {
   const valid = [...new Set(pids.filter((p) => Number.isInteger(p) && p > 0))]
@@ -201,12 +227,7 @@ export function processCwdsSync(pids: readonly number[]): Map<number, string> {
       })
     )
   } catch (err) {
-    // lsof exits 1 if any PID in the batch exited while still writing live PIDs to stdout.
-    const e = err as { stdout?: unknown; killed?: boolean }
-    if (!e.killed && typeof e.stdout === 'string' && e.stdout.length > 0) {
-      return parseLsofCwds(e.stdout)
-    }
-    return new Map()
+    return parseLsofError(err)
   }
 }
 
