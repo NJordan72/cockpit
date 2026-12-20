@@ -1,17 +1,24 @@
-// Detects local dev-server URLs (localhost, 127.0.0.1, [::1]) in PTY output.
+// Detects local dev-server URLs (localhost, 127.0.0.1, 0.0.0.0, [::], [::1]) in PTY output.
 // Pure helpers plus a per-pane tracker that survives ANSI styling and chunk splits.
 import type { LocalServer } from '@shared/ports'
 
-// OSC (BEL or ST), CSI, DCS/SOS/PM/APC, and 2-byte ESC sequences.
+// OSC (BEL or ST), CSI, DCS/SOS/PM/APC, nF, and 2-byte ESC sequences.
+// Multi-byte introducers (P, X, [, ], ^, _) are excluded from the 2-byte fallback
+// so split sequences across chunks remain intact for pendingEsc.
 const ANSI_ESCAPE =
   // eslint-disable-next-line no-control-regex
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[@-Z\\-_]/g
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[ -/]+[0-~]|\x1b[@-OQ-WYZ\\]/g
+
+// Trailing incomplete escape sequence held across PTY chunks.
+const PARTIAL_ESCAPE =
+  // eslint-disable-next-line no-control-regex
+  /\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?|[PX^_][^\x1b]*\x1b?|[ -/]+)?$/
 
 const LOCAL_URL =
-  /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})(?:\/[^\s"'`<>)}\]]*)?/gi
+  /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{1,5})(?:\/[^\s"'`<>)}\]]*)?/gi
 
 /** Longest incomplete ANSI escape held across chunks. */
-const MAX_PARTIAL_ESC = 128
+const MAX_PARTIAL_ESC = 4096
 /** Longest trailing token held across chunks to catch split URLs. */
 const MAX_TAIL = 128
 /** Cap per pane so a noisy test runner cannot grow session state without bound. */
@@ -42,6 +49,9 @@ export function extractLocalServers(text: string): LocalServer[] {
       parsed = new URL(trimmed)
     } catch {
       continue
+    }
+    if (parsed.hostname === '0.0.0.0' || parsed.hostname === '[::]') {
+      parsed.hostname = 'localhost'
     }
     const url =
       parsed.pathname === '/' && !parsed.search && !parsed.hash ? parsed.origin : parsed.href
@@ -83,10 +93,12 @@ export class PortTracker {
     const combined = entry.pendingEsc + chunk
     entry.pendingEsc = ''
     let clean = stripAnsi(combined)
-    const esc = clean.lastIndexOf('\x1b')
-    if (esc !== -1 && clean.length - esc <= MAX_PARTIAL_ESC) {
-      entry.pendingEsc = clean.slice(esc)
-      clean = clean.slice(0, esc)
+    if (clean.includes('\x1b')) {
+      const partial = PARTIAL_ESCAPE.exec(clean)
+      if (partial && partial[0].length <= MAX_PARTIAL_ESC) {
+        entry.pendingEsc = partial[0]
+        clean = clean.slice(0, partial.index)
+      }
     }
     const scan = entry.tail + clean
     const ws = Math.max(
