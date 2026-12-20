@@ -39,14 +39,22 @@ export interface TrackerTimings {
    * spinner for as long as a turn runs, so this much quiet ends it.
    */
   hookedQuietMs: number
+  /**
+   * After a bare Esc on a hooked pane, wait this long for the turn to go quiet
+   * instead of the full hookedQuietMs.
+   */
+  interruptQuietMs?: number
 }
+
+const DEFAULT_INTERRUPT_QUIET_MS = 1000
 
 export const DEFAULT_TIMINGS: TrackerTimings = {
   echoMs: 250,
   streakMs: 1000,
   gapMs: 750,
   quietMs: 2500,
-  hookedQuietMs: 10_000
+  hookedQuietMs: 10_000,
+  interruptQuietMs: DEFAULT_INTERRUPT_QUIET_MS
 }
 
 interface Pane {
@@ -61,6 +69,8 @@ interface Pane {
   running: Map<string, string>
   /** The user answered a dialog since the agent last asked for something. */
   answered: boolean
+  /** The user pressed bare Esc while working or in a dialog, awaiting silence or a hook. */
+  interrupted: boolean
   lastInput: number
   lastOutput: number
   streakStart: number
@@ -95,7 +105,8 @@ export class StatusTracker {
 
   constructor(
     private readonly onChange: StatusListener,
-    private readonly t: TrackerTimings = DEFAULT_TIMINGS
+    private readonly t: TrackerTimings = DEFAULT_TIMINGS,
+    private readonly isFocused: (paneId: string) => boolean = () => false
   ) {}
 
   get(paneId: string): PaneStatus | null {
@@ -126,6 +137,7 @@ export class StatusTracker {
       pending: new Map(),
       running: new Map(),
       answered: false,
+      interrupted: false,
       lastInput: 0,
       lastOutput: 0,
       streakStart: 0,
@@ -160,9 +172,16 @@ export class StatusTracker {
     } else if (status === 'needs-input' && ANSWERS_DIALOG(data)) {
       // The user answered. If they allowed it, the agent carries on and its
       // next event confirms; if they refused, it goes quiet and times out.
+      // Bare Esc always cancels/refuses, so use the shorter interrupt window.
       pane.pending.clear()
       pane.answered = true
+      pane.interrupted = data === '\x1b'
       this.set(pane, 'working')
+    } else if (pane.hooked && status === 'working' && data === '\x1b') {
+      // Esc interrupts a turn without firing a hook; shorten the quiet window
+      // so stuck working state (including active tools) clears promptly.
+      pane.interrupted = true
+      this.armQuiet(pane, 'working')
     }
   }
 
@@ -210,6 +229,45 @@ export class StatusTracker {
     if (pane && pane.state.status !== 'exited') this.apply(pane, report)
   }
 
+  /**
+   * Promotes a Shell pane to an agent once hooks or OSC 7501 reports arrive
+   * from a hand-started Claude, Codex, or Antigravity CLI session.
+   */
+  promote(paneId: string, agent: AgentKind): void {
+    const pane = this.panes.get(paneId)
+    if (!pane || pane.state.status === 'exited' || pane.state.agent === agent) return
+    this.update(pane, { agent })
+  }
+
+  /**
+   * Reverts a Shell pane back to plain shell mode (output heuristic) when a
+   * hand-started agent exits back to the shell prompt.
+   */
+  demote(paneId: string): void {
+    const pane = this.panes.get(paneId)
+    if (!pane || pane.state.status === 'exited') return
+    this.endTurn(pane)
+    pane.hooked = false
+    pane.lastOutput = 0
+    pane.streakStart = 0
+    this.set(pane, 'idle', {
+      agent: null,
+      title: null,
+      tokens: null,
+      model: null,
+      sessionId: null,
+      activeMs: 0,
+      toolCalls: 0
+    })
+  }
+
+  /** Increments tool-call telemetry for agents whose tool calls arrive outside hooks (e.g. Codex JSONL). */
+  recordToolCall(paneId: string, count = 1): void {
+    const pane = this.panes.get(paneId)
+    if (!pane || pane.state.status === 'exited' || count <= 0) return
+    this.update(pane, { toolCalls: pane.state.toolCalls + count })
+  }
+
   private apply(pane: Pane, report: AgentReport): void {
     pane.hooked = true
     const extra: Partial<PaneStatus> = {}
@@ -237,6 +295,8 @@ export class StatusTracker {
         break
       case 'working':
         if (signal.clears) this.endTurn(pane)
+        pane.interrupted = false
+        if (signal.starts || signal.ends || signal.resolves) pane.answered = false
         if (signal.starts) pane.running.set(signal.starts.id, signal.starts.scope)
         if (signal.resolves) pane.pending.delete(signal.resolves)
         if (signal.ends) this.ended(pane, signal.ends)
@@ -245,6 +305,7 @@ export class StatusTracker {
         else this.update(pane, extra)
         break
       case 'waiting': {
+        pane.interrupted = false
         if (signal.starts) pane.running.set(signal.starts.id, signal.starts.scope)
         // A reminder that arrives after the user answered is about that
         // answered request, not a new one.
@@ -265,7 +326,10 @@ export class StatusTracker {
       }
       case 'done':
         this.endTurn(pane)
-        this.set(pane, 'done', { ...extra, doneMessage: signal.message })
+        // A turn that ends while the user is looking at it has been seen;
+        // go straight to idle without flashing "done" to listeners or the Dock.
+        if (this.isFocused(pane.id)) this.set(pane, 'idle', extra)
+        else this.set(pane, 'done', { ...extra, doneMessage: signal.message })
         break
       case 'none':
         this.update(pane, extra)
@@ -292,6 +356,8 @@ export class StatusTracker {
   private endTurn(pane: Pane): void {
     pane.pending.clear()
     pane.running.clear()
+    pane.interrupted = false
+    pane.answered = false
   }
 
   /** Title and token counts read from the agent's transcript. */
@@ -323,16 +389,29 @@ export class StatusTracker {
     if (this.byToken.get(pane.token) === pane) this.byToken.delete(pane.token)
   }
 
-  private set(pane: Pane, status: SessionStatus, extra: Partial<PaneStatus> = {}): void {
+  private armQuiet(pane: Pane, status: SessionStatus): void {
     if (pane.quiet) clearTimeout(pane.quiet)
     pane.quiet = null
-    if (status === 'working') {
-      const ms = pane.hooked ? this.t.hookedQuietMs : this.t.quietMs
-      pane.quiet = setTimeout(() => {
-        pane.quiet = null
-        if (pane.state.status === 'working') this.set(pane, 'idle')
-      }, ms)
-    }
+    if (status !== 'working') return
+    // Don't drop a hooked pane to idle while a tool call (PreToolUse with no
+    // PostToolUse yet) is still running, unless interrupted or awaiting an unconfirmed dialog answer.
+    if (pane.hooked && pane.running.size > 0 && !pane.interrupted && !pane.answered) return
+    const ms = !pane.hooked
+      ? this.t.quietMs
+      : pane.interrupted
+        ? (this.t.interruptQuietMs ?? DEFAULT_INTERRUPT_QUIET_MS)
+        : this.t.hookedQuietMs
+    pane.quiet = setTimeout(() => {
+      pane.quiet = null
+      if (pane.state.status === 'working') {
+        this.endTurn(pane)
+        this.set(pane, 'idle')
+      }
+    }, ms)
+  }
+
+  private set(pane: Pane, status: SessionStatus, extra: Partial<PaneStatus> = {}): void {
+    this.armQuiet(pane, status)
     const now = Date.now()
     const prev = pane.state
     const activeMs =

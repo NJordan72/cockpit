@@ -1,20 +1,25 @@
 // Ties agent awareness together: the event socket, the files Claude Code's
-// hooks use, terminal reports (Codex's, agy's, and Claude's in remote panes),
-// each pane's status and activity, notifications, and transcript details.
+// hooks use (plus the local Shell `claude` shim), terminal reports (Codex's,
+// agy's, Claude's, and passive OSC 7501 detection on Shell panes), Codex's
+// session JSONL tailer, each pane's status and activity, notifications, and
+// transcript details.
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import path from 'node:path'
 import type { ActivityUpdate } from '@shared/activity'
+import { validHost } from '@shared/config'
 import type { AgentKind } from '@shared/widgets'
-import { claudeHome } from '../paths'
-import { SYNC_OUTPUT_ENV } from '../ptyEnv'
+import { claudeHome, codexHome } from '../paths'
+import { AGY_OSC7501_ENV, prependPath, stripPathDir, SYNC_OUTPUT_ENV } from '../ptyEnv'
 import { ActivityLog } from './activity'
-import { CodexWatcher } from './codex'
+import { CodexSessionTailer, CodexWatcher } from './codex'
 import { parseClaudeHook, type AgentReport, type AgentSignal } from './events'
 import { installAgentFiles, type AgentFiles } from './files'
 import { agentEnv, agentLaunch, type AgentLaunch, type LaunchOptions } from './launch'
 import { Notifier, type NotifierDeps } from './notifier'
-import { ProgramStatusWatcher } from './programStatus'
+import { agentFromProgramApp, ProgramStatusReader, ProgramStatusWatcher } from './programStatus'
 import { remoteClaudeSettings, remoteCommand, remoteSocketPath } from './remote'
+import { RemoteTranscriptReader, type SshRunner } from './remoteTranscript'
 import { EventServer, socketPath, type IncomingEvent, type RunRequestHandler } from './server'
 import { StatusTracker, type PaneStatus } from './tracker'
 import { readTranscript } from './transcript'
@@ -50,6 +55,16 @@ export interface AgentMonitorOptions extends Omit<NotifierDeps, 'status'> {
   runRequests?: RunRequestHandler
   /** Writes to a pane's input as its terminal would, to answer an agent's probe. */
   reply?: (paneId: string, data: string) => void
+  /** Optional fallback for looking up a pane's current working directory (Codex JSONL discovery). */
+  paneCwd?: (paneId: string) => string | null | Promise<string | null>
+  /** Override Codex home directory (defaults to codexHome()). */
+  codexHome?: string
+  /** Override Codex JSONL polling interval in ms. */
+  codexPollMs?: number
+  /** Injectable SSH runner for remote Claude transcript reads (tests). */
+  remoteTranscriptRunner?: SshRunner
+  /** Override remote Claude transcript polling interval in ms (0 disables periodic timer). */
+  remoteTranscriptPollMs?: number
 }
 
 /** Reads an agent's reports out of its pane's output (Codex, agy, remote Claude). */
@@ -59,11 +74,82 @@ interface TerminalWatcher {
   input?(data: string): void
 }
 
+type ShellWatcherEvent =
+  | { kind: 'start'; agent: AgentKind }
+  | { kind: 'report'; agent: AgentKind | null; report: AgentReport }
+  | { kind: 'clear'; agent: AgentKind | null }
+
+/**
+ * Passively watches a Shell pane for OSC 7501 Program Status reports (and OSC 7
+ * cwd notifications) so hand-started `codex`, `agy`, or `claude` sessions are
+ * tracked automatically and revert cleanly to plain Shell mode on `state=clear`.
+ */
+class ShellProgramWatcher {
+  private reader: ProgramStatusReader
+  private active: {
+    agent: AgentKind | null
+    delegate: CodexWatcher | ProgramStatusWatcher
+  } | null = null
+
+  constructor(reply?: (data: string) => void, onCwd?: (cwd: string) => void) {
+    this.reader = new ProgramStatusReader(reply, onCwd)
+  }
+
+  input(data: string): void {
+    if (this.active?.delegate instanceof CodexWatcher) {
+      this.active.delegate.input(data)
+    }
+  }
+
+  reset(): void {
+    this.active = null
+    this.reader.reset()
+  }
+
+  feed(chunk: string): ShellWatcherEvent[] {
+    const events: ShellWatcherEvent[] = []
+    for (const status of this.reader.feed(chunk)) {
+      if (status.state === 'clear') {
+        if (!this.active) {
+          this.reader.reset()
+          continue
+        }
+        const prevAgent = this.active.agent
+        this.active = null
+        this.reader.reset()
+        events.push({ kind: 'clear', agent: prevAgent })
+        continue
+      }
+      const detected = agentFromProgramApp(status.app)
+      if (!this.active || (detected !== null && this.active.agent !== detected)) {
+        const delegate =
+          detected === 'codex' ? new CodexWatcher(false) : new ProgramStatusWatcher(detected)
+        this.active = { agent: detected, delegate }
+        if (detected !== null) events.push({ kind: 'start', agent: detected })
+      }
+      for (const report of this.active.delegate.handle(status)) {
+        events.push({ kind: 'report', agent: this.active.agent, report })
+      }
+    }
+    return events
+  }
+}
+
 interface Watched {
-  agent: AgentKind
-  watcher: TerminalWatcher
+  /** Agent determined at pane spawn (null for Shell panes). */
+  spawnAgent: AgentKind | null
+  /** Currently active agent in the pane (promoted dynamically on Shell panes). */
+  agent: AgentKind | null
+  /** Timestamp when the pane was spawned. */
+  spawnedAt: number
+  /** Preset agent terminal watcher (null on Shell panes). */
+  watcher: TerminalWatcher | null
+  /** Passive OSC 7501 watcher (non-null on Shell panes). */
+  shell: ShellProgramWatcher | null
   /** Claude's hooks got through, so they drive the status and its terminal reports don't. */
   hooked: boolean
+  /** Last signal kind emitted by the terminal watcher. */
+  lastSignal: AgentSignal['kind'] | null
 }
 
 interface Transcript {
@@ -80,11 +166,19 @@ export class AgentMonitor {
   private readonly server: EventServer
   private readonly tracker: StatusTracker
   private readonly notifier: Notifier
+  private readonly codexTailer: CodexSessionTailer
+  private readonly remoteTranscripts: RemoteTranscriptReader
   private watchers = new Map<string, Watched>()
+  /** Known working directory per local pane (from spawn, OSC 7, or Codex JSONL). */
+  private paneCwds = new Map<string, string>()
   /** Panes whose agent runs on another machine; its files aren't on this one. */
   private remote = new Set<string>()
+  /** SSH host per remote pane (recorded via spawn or remoteCommand). */
+  private remoteHosts = new Map<string, string>()
   private transcripts = new Map<string, Transcript>()
   private focused: string | null = null
+  /** True while tracker.report() is processing a Claude hook that activity.claude() will handle next. */
+  private inClaudeHook = false
 
   private readonly onChange: (paneId: string) => void
   private readonly reply: (paneId: string, data: string) => void
@@ -95,11 +189,59 @@ export class AgentMonitor {
     this.files = installAgentFiles(opts.home)
     this.activity = new ActivityLog(opts.onActivity)
     this.notifier = new Notifier({ ...opts, status: (id) => this.tracker.get(id) })
-    this.tracker = new StatusTracker((paneId, prev, next) => {
-      this.notifier.changed(paneId, prev, next)
-      opts.onChange(paneId)
-      // A turn that ends while the user is looking at it has been seen.
-      if (next.status === 'done' && paneId === this.focused) this.tracker.seen(paneId)
+    this.tracker = new StatusTracker(
+      (paneId, prev, next) => {
+        if (
+          !this.inClaudeHook &&
+          prev &&
+          (prev.status === 'working' || prev.status === 'needs-input') &&
+          next.status === 'idle'
+        ) {
+          this.activity.idle(paneId)
+        }
+        this.notifier.changed(paneId, prev, next)
+        opts.onChange(paneId)
+      },
+      undefined,
+      (paneId) => paneId === this.focused
+    )
+    this.codexTailer = new CodexSessionTailer({
+      codexHome: () => opts.codexHome ?? codexHome(),
+      resolveCwd: opts.paneCwd,
+      pollMs: opts.codexPollMs,
+      onCwd: (paneId, dir) => {
+        this.paneCwds.set(paneId, dir)
+        this.activity.setCwd(paneId, dir)
+      },
+      onTool: (paneId, call) => {
+        this.tracker.recordToolCall(paneId)
+        this.activity.codexTool(paneId, {
+          label: call.label,
+          text: call.text,
+          detail: call.detail,
+          command: call.command,
+          file: call.file
+        })
+      },
+      onToolFailed: (paneId, label, error) => {
+        this.activity.codexToolFailed(paneId, label, error)
+      },
+      onFiles: (paneId, files, cwd) => {
+        this.activity.codexFiles(paneId, files, cwd)
+      }
+    })
+    this.remoteTranscripts = new RemoteTranscriptReader({
+      home: opts.home,
+      pollIntervalMs: opts.remoteTranscriptPollMs ?? TRANSCRIPT_EVERY_MS,
+      runner: opts.remoteTranscriptRunner,
+      isActive: (paneId) => {
+        const st = this.tracker.get(paneId)
+        return st !== null && (st.status === 'working' || st.status === 'needs-input')
+      },
+      onUpdate: (paneId, info) => {
+        if (!this.remote.has(paneId)) return
+        this.tracker.annotate(paneId, info)
+      }
     })
     this.server = new EventServer(socketPath(opts.home), (e) => this.onEvent(e), opts.runRequests)
   }
@@ -110,6 +252,9 @@ export class AgentMonitor {
 
   close(): void {
     this.server.close()
+    this.codexTailer.close()
+    this.remoteTranscripts.close()
+    this.remoteHosts.clear()
     this.notifier.close()
     this.tracker.close()
     this.activity.close()
@@ -128,40 +273,116 @@ export class AgentMonitor {
   /**
    * A pane's process is about to start. Returns the env vars that tie its
    * events to it, and any its agent needs to report at all. `prompted`: the
-   * command gives the agent its first prompt (see AgentLaunch).
+   * command gives the agent its first prompt (see AgentLaunch). `cwd`: optional
+   * initial working directory for local panes (used to match Codex JSONL files).
    */
   spawn(
     paneId: string,
     agent: AgentKind | null,
     remote = false,
-    prompted = false
+    prompted = false,
+    cwd?: string,
+    host?: string
   ): Record<string, string> {
     const token = randomUUID()
+    const now = Date.now()
     this.transcripts.delete(paneId)
-    if (remote) this.remote.add(paneId)
-    else this.remote.delete(paneId)
+    this.remoteTranscripts.remove(paneId)
+    this.remoteHosts.delete(paneId)
+    this.codexTailer.detach(paneId)
+    if (remote) {
+      this.remote.add(paneId)
+      if (host && validHost(host)) this.remoteHosts.set(paneId, host)
+    } else {
+      this.remote.delete(paneId)
+    }
+    if (!remote && cwd && path.isAbsolute(cwd)) this.paneCwds.set(paneId, cwd)
+    else this.paneCwds.delete(paneId)
+
     const reply = (data: string): void => this.reply(paneId, data)
-    const watcher =
-      agent === 'codex'
-        ? new CodexWatcher(prompted, reply)
-        : agent === 'agy' || (agent === 'claude' && remote)
-          ? new ProgramStatusWatcher(agent, reply)
-          : null
-    if (agent && watcher) this.watchers.set(paneId, { agent, watcher, hooked: false })
-    else this.watchers.delete(paneId)
+    const onCwd = remote ? undefined : (dir: string): void => this.setCwd(paneId, dir)
+    if (agent === 'codex') {
+      this.watchers.set(paneId, {
+        spawnAgent: 'codex',
+        agent: 'codex',
+        spawnedAt: now,
+        watcher: new CodexWatcher(prompted, reply, onCwd),
+        shell: null,
+        hooked: false,
+        lastSignal: null
+      })
+    } else if (agent === 'agy' || agent === 'claude') {
+      this.watchers.set(paneId, {
+        spawnAgent: agent,
+        agent,
+        spawnedAt: now,
+        watcher: new ProgramStatusWatcher(agent, reply, onCwd),
+        shell: null,
+        hooked: false,
+        lastSignal: null
+      })
+    } else {
+      this.watchers.set(paneId, {
+        spawnAgent: null,
+        agent: null,
+        spawnedAt: now,
+        watcher: null,
+        shell: new ShellProgramWatcher(reply, onCwd),
+        hooked: false,
+        lastSignal: null
+      })
+    }
+
     this.tracker.spawn(paneId, token, agent)
     this.activity.started(paneId, agent)
-    // cockpit-run is in the agents folder. A login shell's path_helper moves
-    // the folder behind the system ones, and it stays on PATH.
-    const PATH = [this.files.dir, process.env.PATH].filter(Boolean).join(':')
-    return { ...agentEnv(agent), COCKPIT_SESSION_ID: token, COCKPIT_SOCKET: this.server.path, PATH }
+    if (!remote && cwd && path.isAbsolute(cwd)) this.activity.setCwd(paneId, cwd)
+    if (agent === 'codex' && !remote) {
+      this.codexTailer.attach(paneId, this.paneCwds.get(paneId) ?? null, {
+        startedAt: now,
+        paneSpawnedAt: now
+      })
+    }
+
+    // Local Shell panes get the interactive `claude` shim ahead of PATH so
+    // hand-started `claude` gets Cockpit hooks without editing user dotfiles.
+    // Preset agent panes and remote panes only get the agents folder (`cockpit-run`).
+    const localShell = agent === null && !remote
+    const PATH = localShell
+      ? prependPath(process.env.PATH, [this.files.binDir, this.files.dir])
+      : prependPath(stripPathDir(process.env.PATH, this.files.binDir), [this.files.dir])
+    return {
+      ...AGY_OSC7501_ENV,
+      ...agentEnv(agent),
+      COCKPIT_SESSION_ID: token,
+      COCKPIT_SOCKET: this.server.path,
+      ...(localShell ? { COCKPIT_CLAUDE_SETTINGS: this.files.claudeSettings } : {}),
+      PATH
+    }
+  }
+
+  /** Updates a local pane's known working directory (e.g. from OSC 7 or host CWD lookup). */
+  setCwd(paneId: string, cwd: string): void {
+    if (this.remote.has(paneId) || !path.isAbsolute(cwd)) return
+    this.paneCwds.set(paneId, cwd)
+    this.activity.setCwd(paneId, cwd)
+    this.codexTailer.setCwd(paneId, cwd)
+  }
+
+  /** Runs an immediate Codex JSONL discovery/read pass (useful in tests or on demand). */
+  pollCodex(paneId?: string): Promise<void> {
+    return this.codexTailer.poll(paneId)
+  }
+
+  /** Waits for any in-flight remote Claude transcript fetches to settle (useful in tests). */
+  waitForRemoteTranscript(paneId?: string): Promise<void> {
+    return this.remoteTranscripts.whenIdle(paneId)
   }
 
   /**
    * The local command for a remote pane (see remote.ts). `env` is what spawn
-   * returned; the remote machine gets SYNC_OUTPUT_ENV, which ssh doesn't
-   * carry, its agent's own vars and, for Claude, the session token and the
-   * forwarded socket.
+   * returned; the remote machine gets SYNC_OUTPUT_ENV and AGY_OSC7501_ENV,
+   * which ssh doesn't carry, its agent's own vars and, for Claude, the
+   * session token and the forwarded socket.
    */
   remoteCommand(
     host: string,
@@ -170,6 +391,10 @@ export class AgentMonitor {
     env: Record<string, string>
   ): string {
     const token = env.COCKPIT_SESSION_ID ?? ''
+    const paneId = token ? this.tracker.paneFor(token) : null
+    if (paneId && this.remote.has(paneId) && validHost(host)) {
+      this.remoteHosts.set(paneId, host)
+    }
     // ssh -R splits its argument at ":", so a socket path holding one can't be forwarded.
     const forward =
       launch.agent === 'claude' && token && !this.server.path.includes(':')
@@ -181,6 +406,7 @@ export class AgentMonitor {
       command: launch.command,
       env: {
         ...SYNC_OUTPUT_ENV,
+        ...AGY_OSC7501_ENV,
         ...agentEnv(launch.agent),
         ...(forward ? { COCKPIT_SESSION_ID: token, COCKPIT_SOCKET: forward.remote } : {})
       },
@@ -196,17 +422,46 @@ export class AgentMonitor {
     this.tracker.output(paneId)
     const watched = this.watchers.get(paneId)
     if (!watched) return
-    const reports = watched.watcher.feed(data)
-    if (watched.hooked) return
-    for (const r of reports) {
-      logReport(paneId, watched.agent, r.signal)
-      this.tracker.reportPane(paneId, r)
-      this.activity.terminal(paneId, r.signal)
+
+    if (watched.shell) {
+      for (const ev of watched.shell.feed(data)) {
+        if (ev.kind === 'start') {
+          if (watched.hooked) continue
+          const prevAgent = watched.agent
+          watched.agent = ev.agent
+          this.tracker.promote(paneId, ev.agent)
+          if (prevAgent !== ev.agent) {
+            this.activity.agentStarted(paneId, ev.agent)
+            if (ev.agent === 'codex' && !this.remote.has(paneId)) {
+              this.codexTailer.attach(paneId, this.paneCwds.get(paneId) ?? null, {
+                startedAt: Date.now(),
+                paneSpawnedAt: watched.spawnedAt
+              })
+            } else {
+              this.codexTailer.detach(paneId)
+            }
+          }
+          continue
+        }
+        if (ev.kind === 'clear') {
+          this.demoteShellPane(paneId, watched, true)
+          continue
+        }
+        this.applyTerminalReport(paneId, watched, ev.report)
+      }
+      return
+    }
+
+    if (!watched.watcher) return
+    for (const r of watched.watcher.feed(data)) {
+      this.applyTerminalReport(paneId, watched, r)
     }
   }
 
   input(paneId: string, data: string): void {
-    this.watchers.get(paneId)?.watcher.input?.(data)
+    const watched = this.watchers.get(paneId)
+    watched?.watcher?.input?.(data)
+    watched?.shell?.input(data)
     this.tracker.input(paneId, data)
   }
 
@@ -216,15 +471,24 @@ export class AgentMonitor {
 
   exited(paneId: string): void {
     this.watchers.delete(paneId)
+    this.paneCwds.delete(paneId)
     this.remote.delete(paneId)
+    this.remoteHosts.delete(paneId)
+    this.transcripts.delete(paneId)
+    this.remoteTranscripts.remove(paneId)
+    this.codexTailer.detach(paneId)
     this.tracker.exit(paneId)
     this.activity.exited(paneId)
   }
 
   killed(paneId: string): void {
     this.watchers.delete(paneId)
+    this.paneCwds.delete(paneId)
     this.remote.delete(paneId)
+    this.remoteHosts.delete(paneId)
     this.transcripts.delete(paneId)
+    this.remoteTranscripts.remove(paneId)
+    this.codexTailer.detach(paneId)
     this.notifier.dismiss(paneId)
     this.tracker.remove(paneId)
     this.activity.remove(paneId)
@@ -241,19 +505,107 @@ export class AgentMonitor {
     }
   }
 
+  private applyTerminalReport(paneId: string, watched: Watched, r: AgentReport): void {
+    const prevSignal = watched.lastSignal
+    watched.lastSignal = r.signal.kind
+    const source = watched.agent ?? 'program'
+    if (watched.hooked) {
+      // Hooks drive working/waiting/done, but Claude sends no hook on Esc
+      // interrupt or refused dialog — OSC 7501 idle clears stuck state.
+      // Skip idle that follows OSC done so it cannot race the next turn.
+      if (r.signal.kind === 'idle' && prevSignal !== 'done') {
+        logReport(paneId, `${source}:osc`, r.signal)
+        this.tracker.reportPane(paneId, r)
+      }
+      return
+    }
+    logReport(paneId, source, r.signal)
+    this.tracker.reportPane(paneId, r)
+    this.activity.terminal(paneId, r.signal)
+    if (watched.agent === 'codex' && !this.remote.has(paneId)) {
+      this.codexTailer.poke(paneId)
+    }
+  }
+
+  /** Reverts a Shell pane back to plain Shell mode once a hand-started agent exits. */
+  private demoteShellPane(paneId: string, watched: Watched, logEnded: boolean): void {
+    if (watched.spawnAgent !== null) return
+    this.codexTailer.detach(paneId)
+    this.transcripts.delete(paneId)
+    this.remoteTranscripts.remove(paneId)
+    watched.agent = null
+    watched.hooked = false
+    watched.lastSignal = null
+    watched.shell?.reset()
+    if (logEnded) this.activity.agentEnded(paneId)
+    this.tracker.demote(paneId)
+  }
+
   private onEvent(e: IncomingEvent): boolean {
     if (e.agent !== 'claude' || !e.event) return false
     const report = parseClaudeHook(e.event, e.payload)
     const paneId = this.tracker.paneFor(e.token)
     logReport(paneId, `claude:${e.event}`, report.signal)
-    if (!paneId || !this.tracker.report(e.token, report)) return false
+    if (!paneId) return false
+
+    const payload =
+      typeof e.payload === 'object' && e.payload !== null && !Array.isArray(e.payload)
+        ? (e.payload as Record<string, unknown>)
+        : {}
+    const eventName =
+      typeof payload.hook_event_name === 'string' && payload.hook_event_name.trim()
+        ? payload.hook_event_name.trim()
+        : e.event
+    const isRealSessionEnd = eventName === 'SessionEnd' && payload.reason !== 'clear'
     const watched = this.watchers.get(paneId)
+
+    // Hand-started Claude in a Shell pane exiting back to the shell: record the
+    // end in Activity, then demote cleanly back to plain Shell mode.
+    if (watched?.spawnAgent === null && isRealSessionEnd) {
+      this.activity.claude(paneId, e.event, e.payload)
+      this.demoteShellPane(paneId, watched, false)
+      return true
+    }
+
+    if (watched?.spawnAgent === null && !isRealSessionEnd) {
+      if (watched.agent !== 'claude') {
+        this.codexTailer.detach(paneId)
+        watched.agent = 'claude'
+        this.tracker.promote(paneId, 'claude')
+      }
+      watched.hooked = true
+    }
+
+    this.inClaudeHook = true
+    let ok: boolean
+    try {
+      ok = this.tracker.report(e.token, report)
+    } finally {
+      this.inClaudeHook = false
+    }
+    if (!ok) return false
     if (watched) watched.hooked = true
     this.activity.claude(paneId, e.event, e.payload)
-    // A remote pane's transcript is on the remote disk.
-    if (report.transcriptPath && !this.remote.has(paneId)) {
+    if (report.signal.kind === 'idle' && report.signal.fresh) {
+      this.transcripts.delete(paneId)
+      this.remoteTranscripts.remove(paneId)
+    }
+    if (isRealSessionEnd) {
+      this.transcripts.delete(paneId)
+      this.remoteTranscripts.remove(paneId)
+      return true
+    }
+    if (report.transcriptPath) {
       const kind = report.signal.kind
-      this.readTranscript(paneId, report.transcriptPath, kind === 'done' || kind === 'idle')
+      const urgent = kind === 'done' || kind === 'idle'
+      if (this.remote.has(paneId)) {
+        const host = this.remoteHosts.get(paneId)
+        if (host) {
+          this.remoteTranscripts.request(paneId, host, report.transcriptPath, urgent)
+        }
+      } else {
+        this.readTranscript(paneId, report.transcriptPath, urgent)
+      }
     }
     return true
   }

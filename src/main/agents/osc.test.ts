@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { OscScanner, parseProgramStatus } from './osc'
+import { OscScanner, parseOsc7Cwd, parseProgramStatus } from './osc'
 
 const title = (t: string): string => `\x1b]0;${t}\x07`
 const b64 = (t: string): string => Buffer.from(t).toString('base64')
@@ -108,5 +108,20 @@ describe('parseProgramStatus', () => {
     expect(parseProgramStatus(`state=done:msg=${b64('x'.repeat(2049))}`)).toBeNull()
     expect(parseProgramStatus(`state=done:title=${b64('x'.repeat(193))}`)).toBeNull()
     expect(parseProgramStatus(`state=done:app=x:${'k=v:'.repeat(1100)}`)).toBeNull()
+  })
+})
+
+describe('parseOsc7Cwd', () => {
+  it('parses file:// URIs with hosts, percent-encoding, and trailing slashes', () => {
+    expect(parseOsc7Cwd('file://my-mac.local/Users/me/dev/cockpit')).toBe('/Users/me/dev/cockpit')
+    expect(parseOsc7Cwd('file:///Users/me/My%20Repo/')).toBe('/Users/me/My Repo')
+    expect(parseOsc7Cwd('file://localhost/')).toBe('/')
+  })
+
+  it('rejects non-file URIs and malformed inputs', () => {
+    expect(parseOsc7Cwd('')).toBeNull()
+    expect(parseOsc7Cwd('https://example.com/a')).toBeNull()
+    expect(parseOsc7Cwd('file://host/%ZZ')).toBeNull()
+    expect(parseOsc7Cwd('not a url')).toBeNull()
   })
 })

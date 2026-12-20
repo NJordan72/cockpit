@@ -159,7 +159,10 @@ export function parseClaudeHook(event: string, payload: unknown): AgentReport {
       })
     case 'PermissionDenied':
     case 'PostToolUse':
+      return report({ kind: 'working', resolves: key, ends: call })
     case 'PostToolUseFailure':
+      // An interrupt (Esc) stops the main turn without firing Stop.
+      if (p.is_interrupt === true && !str(p.agent_id)) return report({ kind: 'idle' })
       return report({ kind: 'working', resolves: key, ends: call })
     case 'Notification': {
       const type = str(p.notification_type)

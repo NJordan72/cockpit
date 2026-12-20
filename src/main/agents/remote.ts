@@ -99,28 +99,57 @@ export function remoteTarget(
   return { dir: `${copies}/root${local}`, copyFrom: local }
 }
 
+const PLAIN_PATH = /^[A-Za-z0-9_./:@%+-]+$/
+
+/**
+ * Encodes a string as a POSIX printf format containing no quotes or spaces,
+ * so macOS openrsync (which splits --rsync-path and strips quotes) and GNU
+ * rsync (which passes --rsync-path verbatim) send the exact same command.
+ */
+function printfOctal(s: string): string {
+  let out = ''
+  for (const byte of Buffer.from(s, 'utf8')) {
+    if (byte === 0x25) {
+      out += '%%'
+      continue
+    }
+    const ch = String.fromCharCode(byte)
+    if (/^[A-Za-z0-9_./:@+-]$/.test(ch)) out += ch
+    else out += '\\\\' + byte.toString(8).padStart(3, '0')
+  }
+  return out
+}
+
+function remoteMkdir(target: string): string {
+  if (PLAIN_PATH.test(target) && !target.startsWith('-')) return `mkdir -p ${target}`
+  return `(set -f; IFS=; mkdir -p -- $(printf -- ${printfOctal(target)}))`
+}
+
 /**
  * Copies a local directory to `dir` on the host with rsync, before ssh
  * starts the agent there. Files a .gitignore ignores are left out, and so
  * are files that are newer on the host (-u), so copying again doesn't undo
  * the agent's edits. Nothing on the host is deleted. rsync creates only the
  * last directory of the path, so the remote side runs `mkdir -p` first.
- * Works with macOS's openrsync as well as rsync 3.
+ * Works with macOS's openrsync as well as GNU rsync 2.x and 3.x:
+ * RSYNC_OLD_ARGS=1 RSYNC_PROTECT_ARGS=0 makes rsync 3.2.4+ pass the sh-quoted
+ * remote target to the remote shell the same way openrsync and older rsync do.
  */
 export function copyCommand(host: string, local: string, dir: string): string {
   // rsync's remote paths are relative to the home folder there.
-  const target = dir.startsWith('~/') ? dir.slice(2) : dir
+  const rawTarget = dir.startsWith('~/') ? dir.slice(2) : dir
+  const target = rawTarget.startsWith('-') ? `./${rawTarget}` : rawTarget
   const note = `Copying ${local} to ${host}:${dir}`
   const rsync = [
     'rsync',
     '-a',
     '-u',
     '--filter=:- .gitignore',
-    `--rsync-path=mkdir -p ${shQuote(target)} && rsync`,
+    `--rsync-path=${remoteMkdir(target)} && rsync`,
     `${local}/`,
-    `${host}:${target}/`
+    `${host}:${shQuote(`${target}/`)}`
   ]
-  return `printf '%s\\n' ${shQuote(note)} && ${rsync.map(shQuote).join(' ')}`
+  return `printf '%s\\n' ${shQuote(note)} && RSYNC_OLD_ARGS=1 RSYNC_PROTECT_ARGS=0 ${rsync.map(shQuote).join(' ')}`
 }
 
 export interface RemoteCommandOptions {
@@ -146,8 +175,11 @@ export interface RemoteCommandOptions {
 export function remoteCommand(o: RemoteCommandOptions): string {
   const run = o.command ?? 'exec "$SHELL" -l'
   const inner = `cd ${remoteDir(o.dir)} && ${run}`
-  const env = Object.entries(o.env).map(([k, v]) => `${k}=${shQuote(v)}`)
-  const login = ['env', ...env, '"$SHELL"', '-lc', shQuote(inner)].join(' ')
+  const env = [
+    'SHELL="${SHELL:-/bin/sh}"',
+    ...Object.entries(o.env).map(([k, v]) => `${k}=${shQuote(v)}`)
+  ]
+  const login = ['env', ...env, '"${SHELL:-/bin/sh}"', '-lc', shQuote(inner)].join(' ')
   // sshd leaves the forwarded socket behind when the session ends.
   const script = o.forward
     ? `${login}; s=$?; rm -f ${shQuote(o.forward.remote)}; exit $s`

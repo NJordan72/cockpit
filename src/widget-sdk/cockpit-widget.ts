@@ -85,6 +85,7 @@ import type { WidgetRun } from '../shared/runs'
   const listeners: { [K in keyof WidgetEvents]: Set<Listener<K>> } = {
     storage: new Set(),
     sessions: new Set(),
+    runs: new Set(),
     theme: new Set(),
     visibility: new Set()
   }
@@ -179,6 +180,9 @@ import type { WidgetRun } from '../shared/runs'
             return
           case 'sessions':
             emit('sessions', msg.data as WidgetEvents['sessions'])
+            return
+          case 'runs':
+            emit('runs', msg.data as WidgetEvents['runs'])
             return
         }
     }
@@ -306,7 +310,9 @@ import type { WidgetRun } from '../shared/runs'
         await call('runs.markDone', { runId, itemId }, 10_000)
       },
       /** The runs this widget submitted, the ones still waiting for the user included. */
-      list: async (): Promise<WidgetRun[]> => (await call('runs.list', {}, 10_000)) as WidgetRun[]
+      list: async (): Promise<WidgetRun[]> => (await call('runs.list', {}, 10_000)) as WidgetRun[],
+      /** Calls `cb` with this widget's runs whenever they change. */
+      subscribe: (cb: Listener<'runs'>) => subscribe('runs', cb)
     }),
 
     theme: Object.freeze({

@@ -506,6 +506,108 @@ describe('ActivityLog', () => {
     ])
   })
 
+  it('resets stale entries, files, agents, plans, and cwd when a pane restarts under the same id', () => {
+    const file = `${CWD}/a.ts`
+    hook('SessionStart', { source: 'startup', model: 'claude-opus' })
+    hook('PreToolUse', { tool_name: 'Read', tool_input: { file_path: file } })
+    hook('PostToolUse', { tool_name: 'Read', tool_input: { file_path: file } })
+    hook('SubagentStart', { agent_id: 'a1', agent_type: 'Explore' })
+    hook('PreToolUse', {
+      tool_name: 'ExitPlanMode',
+      tool_input: { plan: '# Old plan', planFilePath: `${HOME}/.claude/plans/old.md` },
+      tool_use_id: 't1'
+    })
+    log.exited('p1')
+    vi.advanceTimersByTime(FLUSH_MS)
+    expect(log.cwd('p1')).toBe(CWD)
+    expect(log.snapshot('p1').entries.length).toBeGreaterThan(0)
+    expect(log.snapshot('p1').files).toHaveLength(1)
+    expect(log.snapshot('p1').agents).toHaveLength(1)
+    expect(log.snapshot('p1').plans).toHaveLength(1)
+
+    // Restarting under the same paneId wipes all stale state and sends a reset update.
+    updates = []
+    log.started('p1', 'claude')
+    expect(log.cwd('p1')).toBeNull()
+    expect(log.snapshot('p1')).toEqual({
+      paneId: 'p1',
+      entries: [],
+      plans: [],
+      files: [],
+      agents: []
+    })
+    vi.advanceTimersByTime(FLUSH_MS)
+    expect(updates).toEqual([
+      { paneId: 'p1', entries: [], plans: [], files: [], agents: [], reset: true }
+    ])
+
+    // Restarting as Codex also resets and emits the new Started entry in the reset batch.
+    updates = []
+    log.started('p1', 'codex')
+    log.exited('p1')
+    vi.advanceTimersByTime(FLUSH_MS)
+    updates = []
+    log.started('p1', 'codex')
+    vi.advanceTimersByTime(FLUSH_MS)
+    expect(updates).toHaveLength(1)
+    expect(updates[0]).toMatchObject({
+      paneId: 'p1',
+      reset: true,
+      files: [],
+      agents: [],
+      plans: []
+    })
+    expect(updates[0]?.entries.map((e) => [e.seq, e.kind, e.label, e.text])).toEqual([
+      [1, 'session', 'Started', 'Codex']
+    ])
+  })
+
+  it('infers denied permissions when UserPromptSubmit, Stop, or idle follows an unresolved PermissionRequest', () => {
+    // 1. Denied permission followed by UserPromptSubmit.
+    hook('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'rm -rf build' } })
+    hook('UserPromptSubmit', { prompt: 'do something safer' })
+    expect(entries()).toEqual([
+      { kind: 'ask', label: 'Bash', text: 'rm -rf build', agent: null },
+      { kind: 'fail', label: 'Bash denied', text: 'rm -rf build', agent: null },
+      { kind: 'prompt', label: '', text: 'do something safer', agent: null }
+    ])
+
+    // 2. Denied permission followed by Stop.
+    hook('PermissionRequest', { tool_name: 'Write', tool_input: { file_path: `${CWD}/x.ts` } })
+    hook('Stop', { last_assistant_message: 'Okay, skipped.' })
+    expect(entries().slice(3)).toEqual([
+      { kind: 'ask', label: 'Write', text: 'x.ts', agent: null },
+      { kind: 'fail', label: 'Write denied', text: 'x.ts', agent: null },
+      { kind: 'stop', label: '', text: 'Okay, skipped.', agent: null }
+    ])
+
+    // 3. Denied permission followed by idle (e.g. OSC 7501 idle or Esc quiet timeout).
+    hook('PermissionRequest', { tool_name: 'Edit', tool_input: { file_path: `${CWD}/y.ts` } })
+    log.idle('p1')
+    expect(entries().slice(6)).toEqual([
+      { kind: 'ask', label: 'Edit', text: 'y.ts', agent: null },
+      { kind: 'fail', label: 'Edit denied', text: 'y.ts', agent: null }
+    ])
+
+    // 4. Resolved permission (PostToolUse) does NOT log a denial on Stop.
+    hook('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'ls' } })
+    hook('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'ls' } })
+    hook('Stop', { last_assistant_message: 'Listed.' })
+    expect(entries().slice(8)).toEqual([
+      { kind: 'ask', label: 'Bash', text: 'ls', agent: null },
+      { kind: 'stop', label: '', text: 'Listed.', agent: null }
+    ])
+
+    // 5. A background <task-notification> prompt does not falsely deny a pending permission.
+    hook('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'npm publish' } })
+    hook('UserPromptSubmit', {
+      prompt:
+        '<task-notification><task-id>a1</task-id><status>completed</status><summary>done</summary></task-notification>'
+    })
+    expect(entries().at(-1)).toEqual({ kind: 'note', label: '', text: 'done', agent: null })
+    expect(entries().filter((e) => e.text === 'npm publish')).toHaveLength(1)
+  })
+
   it('keeps shells empty, keeps the newest entries, and forgets removed panes', () => {
     log.started('shell', null)
     log.exited('shell')
@@ -683,6 +785,57 @@ describe('plans', () => {
     expect(plans()).toEqual([{ file: null, title: 'Do it', status: 'approved', rounds: 1 }])
   })
 
+  it('marks an unresolved proposed plan as rejected on UserPromptSubmit, Stop, idle, or failure', () => {
+    // 1. UserPromptSubmit without approval marks proposed plan rejected.
+    propose(FIRST, 't1')
+    vi.advanceTimersByTime(FLUSH_MS)
+    setSystemTime(1_020_000)
+    hook('UserPromptSubmit', { prompt: 'change step 2 instead' })
+    expect(plans()).toEqual([{ file: FILE, title: 'Add hello.txt', status: 'rejected', rounds: 1 }])
+    expect(log.snapshot('p1').plans[0]).toMatchObject({ proposed: 1_000_000, at: 1_020_000 })
+    vi.advanceTimersByTime(FLUSH_MS)
+    expect(updates.at(-1)?.plans?.map((p) => p.status)).toEqual(['rejected'])
+
+    // 2. Re-proposing increments rounds back to proposed; Stop without approval marks rejected again.
+    setSystemTime(1_040_000)
+    propose(SECOND, 't2')
+    expect(plans()).toEqual([{ file: FILE, title: 'Add hello.txt', status: 'proposed', rounds: 2 }])
+    setSystemTime(1_050_000)
+    hook('Stop', { last_assistant_message: 'Let me know what to change.' })
+    expect(plans()).toEqual([{ file: FILE, title: 'Add hello.txt', status: 'rejected', rounds: 2 }])
+
+    // 3. Re-proposing then idle() marks rejected; approving later marks approved and stays approved on Stop.
+    propose(SECOND, 't3')
+    log.idle('p1')
+    expect(plans()).toEqual([{ file: FILE, title: 'Add hello.txt', status: 'rejected', rounds: 3 }])
+
+    propose(SECOND, 't4')
+    approve(SECOND, 't4')
+    hook('Stop', { last_assistant_message: 'Implemented.' })
+    expect(plans()).toEqual([{ file: FILE, title: 'Add hello.txt', status: 'approved', rounds: 4 }])
+    // Approved plan does not emit a false ExitPlanMode denial on Stop.
+    expect(log.snapshot('p1').entries.filter((e) => e.label === 'ExitPlanMode denied').length).toBe(
+      3
+    )
+  })
+
+  it('marks a proposed plan rejected on PermissionDenied or PostToolUseFailure', () => {
+    propose(FIRST, 't1')
+    hook('PermissionDenied', {
+      tool_name: 'ExitPlanMode',
+      tool_input: { plan: FIRST, planFilePath: FILE }
+    })
+    expect(plans()).toEqual([{ file: FILE, title: 'Add hello.txt', status: 'rejected', rounds: 1 }])
+
+    propose(SECOND, 't2')
+    hook('PostToolUseFailure', {
+      tool_name: 'ExitPlanMode',
+      tool_input: { plan: SECOND, planFilePath: FILE },
+      is_interrupt: true
+    })
+    expect(plans()).toEqual([{ file: FILE, title: 'Add hello.txt', status: 'rejected', rounds: 2 }])
+  })
+
   it('keeps the newest plans', () => {
     for (let i = 0; i < ACTIVITY_MAX_PLANS + 3; i++) {
       hook('PreToolUse', {
@@ -698,5 +851,61 @@ describe('plans', () => {
     expect(kept).toHaveLength(ACTIVITY_MAX_PLANS)
     expect(kept[0]?.title).toBe(`Plan ${String(ACTIVITY_MAX_PLANS + 2)}`)
     expect(kept.at(-1)?.title).toBe('Plan 3')
+  })
+
+  it('records hand-started agent lifecycle and Codex tools/files without duplicating Ended', () => {
+    log.started('sh', null)
+    log.setCwd('sh', CWD)
+    expect(log.cwd('sh')).toBe(CWD)
+    log.agentStarted('sh', 'codex')
+    log.codexTool('sh', {
+      label: 'Shell',
+      text: 'bun test',
+      detail: null,
+      command: { text: 'bun test', cwd: CWD },
+      file: null
+    })
+    log.codexTool('sh', {
+      label: 'Edit',
+      text: 'src/a.ts',
+      detail: null,
+      command: null,
+      file: `${CWD}/src/a.ts`
+    })
+    log.codexFiles(
+      'sh',
+      [
+        { path: `${CWD}/src/a.ts`, change: 'read', added: 0, removed: 0 },
+        { path: `${CWD}/src/a.ts`, change: 'edited', added: 5, removed: 2 },
+        { path: `${CWD}/src/new.ts`, change: 'created', added: 10, removed: 0 }
+      ],
+      CWD
+    )
+    log.codexToolFailed('sh', 'Shell', 'Exited with code 1')
+    log.agentEnded('sh')
+    log.agentEnded('sh') // second Ended is suppressed
+
+    const snap = log.snapshot('sh')
+    expect(snap.entries.map((e) => [e.kind, e.label, e.text])).toEqual([
+      ['session', 'Started', 'Codex'],
+      ['tool', 'Shell', 'bun test'],
+      ['tool', 'Edit', 'src/a.ts'],
+      ['fail', 'Shell', 'Exited with code 1'],
+      ['session', 'Ended', '']
+    ])
+    expect(snap.entries[1]?.command).toEqual({ text: 'bun test', cwd: CWD })
+    expect(snap.entries[2]?.file).toBe(`${CWD}/src/a.ts`)
+    expect(snap.files).toMatchObject([
+      { path: `${CWD}/src/new.ts`, display: 'src/new.ts', change: 'created', edits: 1, added: 10 },
+      {
+        path: `${CWD}/src/a.ts`,
+        display: 'src/a.ts',
+        change: 'edited',
+        reads: 1,
+        edits: 1,
+        added: 5,
+        removed: 2
+      }
+    ])
   })
 })

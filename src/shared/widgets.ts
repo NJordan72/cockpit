@@ -1,5 +1,6 @@
 // Types shared by the widget broker (main), the widget host (renderer), and
 // the SDK that runs inside widgets.
+import type { WidgetRun } from './runs'
 
 export const WIDGET_SCHEME = 'cockpit-widget'
 /** Served by the host inside every widget's origin; widget files can't override it. */
@@ -193,6 +194,7 @@ export const WIDGET_METHODS: readonly WidgetMethod[] = [
 export interface WidgetEvents {
   storage: { key: string; value: unknown }
   sessions: SessionInfo[]
+  runs: WidgetRun[]
   theme: Record<string, string>
   visibility: { visible: boolean }
 }
