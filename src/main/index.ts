@@ -1904,7 +1904,10 @@ function guardWebPane(contents: WebContents): void {
     }
   }
   contents.on('will-navigate', stay)
-  contents.on('will-redirect', stay)
+  // file: URLs never issue HTTP redirects, so any redirect to file: is http(s) -> file:.
+  contents.on('will-redirect', (ev) => {
+    if (!isWebUrl(ev.url) || urlProtocol(ev.url) === 'file:') ev.preventDefault()
+  })
   contents.on('will-frame-navigate', (ev) => {
     const from = ev.frame?.url ?? ''
     if (
