@@ -147,7 +147,7 @@ column.
 
 Any panel other than `workspace` or `tabbar` can be dragged to another place
 in the window. Drag a panel by its title row, its tab pill, or its drag grip
-(shown on `clock`, `image`, and `sessions` panels sitting at the top edge).
+(shown on standalone `clock`, `image`, and `sessions` panels).
 
 - Drop near an edge of another panel to split that panel left, right, above,
   or below.

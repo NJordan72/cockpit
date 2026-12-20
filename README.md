@@ -108,22 +108,22 @@ screen.
 `Cmd+T` opens a picker: choose a preset with `Tab` (Shell, Claude Code, Codex,
 Antigravity CLI by default), pick a directory (the current pane's, then the
 start screen's list), and press `Enter`. Type to filter, type a path starting
-with `~` or `/`, type `host:~/path`, or click **SSH remote…** to pick an SSH
-host and remote directory. Split keys open the same picker, starting in the
-focused pane's directory and preset. Drag a tab along the tab bar to move it.
-When tabs overflow, dragging near the left or right edge scrolls the tab bar,
-and switching tabs scrolls the active tab into view. Double-click any split
-divider between panes to reset them to equal sizes.
+with `~` or `/`, type `host:~/path`, or switch from **Local dir** to **SSH
+remote** to pick an SSH host and remote directory. Split keys open the same
+picker, starting in the focused pane's directory and preset. Drag a tab along
+the tab bar to move it. When tabs overflow, dragging near the left or right
+edge scrolls the tab bar, and switching tabs scrolls the active tab into view.
+Double-click any split divider between panes to reset them to equal sizes.
 
 Right-click a tab to rename it, give it a color strip, or pin it to the right
 end of the tab bar (double-click also renames; an empty name goes back to the
 automatic one). When a tab has no custom name, it displays the active
-terminal's OSC 0/2 title (with spinner prefixes stripped) instead of its folder
-name. Renaming a tab names its pane in the Sessions list, macOS notifications,
-the toolbar, plan dialogs, the HUD, and the command palette. Pinned tabs stay
-together on the right, have no close button, and are numbered after the others
-for Cmd+1 … Cmd+9. Use them for tabs that run one job for a long time, named
-for that job.
+terminal's OSC 0/2 title (with spinner prefixes stripped) instead of its
+automatic preset and folder name. Renaming a tab names its pane in the Sessions
+list, macOS notifications, the toolbar, plan dialogs, the HUD, and the command
+palette. Pinned tabs stay together on the right, have no close button, and are
+numbered after the others for Cmd+1 … Cmd+9. Use them for tabs that run one
+job for a long time, named for that job.
 
 When tabs come from more than one project, the funnel after `+` filters them by
 folder: uncheck a folder, or pick **Show only**, to hide its tabs. A tab's
@@ -319,12 +319,13 @@ preset's `cwd` there:
 { "id": "box", "name": "Claude on box", "command": "claude", "cwd": "~/src", "host": "me@box" }
 ```
 
-You can also connect to any SSH host without writing a preset first. In the
-start screen or `Cmd+T` picker, click **SSH remote…** (or type `host:~/path`
-directly in the filter box) to choose a `Host` parsed from `~/.ssh/config`
-(including `Include` files) or type any `user@host` along with a remote
-directory (`~/dev/repo` or `/srv/app`). Reopening or restoring a layout
-reconnects to the same `host:dir` automatically.
+You can also connect to any SSH host without writing a preset first. Click
+**SSH remote…** on the start screen, switch from **Local dir** to **SSH
+remote** in the `Cmd+T` picker, or type `host:~/path` directly in either filter
+box to choose a `Host` parsed from `~/.ssh/config` (including `Include` files)
+or enter any `user@host` with a remote directory (`~/dev/repo` or `/srv/app`).
+Reopening or restoring a layout reconnects to the same `host:dir`
+automatically.
 
 `host` is anything `ssh` takes as a destination, including a `Host` from
 `~/.ssh/config`, so keys, ports, and jump hosts are set there. Cockpit runs
@@ -829,8 +830,7 @@ View > Layout or **Settings > Appearance** arranges the window:
   displays](#windows-and-displays)).
 
 Drag any panel (other than the terminals and tab bar) by its title row, tab
-pill, or hover drag grip to split it beside another panel or combine it into
-tabs. Every line between two panels drags to resize, and double-clicking a
+pill, or drag grip to split it beside another panel or combine it into tabs. Every line between two panels drags to resize, and double-clicking a
 split divider resets its panels to equal shares. Panels in a column fold from
 their title. Changes are saved as your own copy of that layout; View > Layout >
 Reset Layout (or **Reset layout** in Settings) goes back to the built-in one.
@@ -954,10 +954,10 @@ The `kidsMode` keybinding changes the shortcut.
 
 Press `Cmd+,` (or choose **Cockpit > Settings…**, or click the toolbar gear
 icon) to open the tabbed Settings dialog: **General** (editor, projects
-directory, terminal font, size, scrollback, copy on select, Option as Meta),
-**Appearance** (live theme cards, layout switcher and reset, corner radius,
-panel spacing, scanlines, glow, and vignette overrides, and a live terminal
-preview), **Presets**, **Quick Commands**, **Item Actions**, **Tasks**,
+directory, terminal font, size, scrollback, copy on select), **Appearance**
+(live theme cards, layout switcher and reset, corner radius, panel spacing,
+scanlines, glow, and vignette overrides, a live terminal preview, and Option as
+Meta), **Presets**, **Quick Commands**, **Item Actions**, **Tasks**,
 **Widgets** (installed widgets, manifest errors, permission badges, **Reload
 Widgets**, and **Open Widgets Folder**), and **Keybindings** (click a shortcut
 to record a new chord, clear or reset bindings, and check for duplicate
