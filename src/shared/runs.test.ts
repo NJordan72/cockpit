@@ -291,6 +291,28 @@ describe('stuck items', () => {
     expect(phases(r, { a: facts({ starting: true }) })).toEqual({ a: 'working', b: 'ready' })
     expect(ids(r, { a: facts({ starting: true }) })).toEqual([])
   })
+
+  it('marks an item stuck on a recorded error even without startedAt or when its worktree exists', () => {
+    const r = run(
+      { title: 't', items: [item('a'), item('b')] },
+      {
+        records: {
+          a: { error: 'git worktree add failed' },
+          b: { error: "Couldn't open a tab for this item" }
+        }
+      }
+    )
+    const s = itemStates(r, {
+      b: facts({ task: { path: '~/w/b', pr: null }, agent: null })
+    })
+    expect(s.a).toMatchObject({ phase: 'stuck', reason: 'git worktree add failed' })
+    expect(s.b).toMatchObject({ phase: 'stuck', reason: "Couldn't open a tab for this item" })
+    // If an agent starts running in the worktree anyway, the item moves to working.
+    const running = itemStates(r, {
+      b: facts({ task: { path: '~/w/b', pr: null }, agent: 'working' })
+    })
+    expect(running.b).toMatchObject({ phase: 'working', agent: 'working' })
+  })
 })
 
 describe('itemStates and nextToStart in stack mode', () => {

@@ -434,9 +434,12 @@ export function itemStates(
       continue
     }
 
+    if (f.starting) {
+      out[item.id] = state('working', common)
+      continue
+    }
     if (isStarted(run, item.id, f)) {
-      if (f.starting) out[item.id] = state('working', common)
-      else if (!f.task) {
+      if (!f.task) {
         out[item.id] = state('stuck', {
           ...common,
           reason: rec.error ?? 'Its worktree is gone'
@@ -447,7 +450,13 @@ export function itemStates(
           ...common,
           reason: `Its pull request #${String(pr.number)} closed without merging`
         })
+      } else if (rec.error && f.agent === null) {
+        out[item.id] = state('stuck', { ...common, reason: rec.error })
       } else out[item.id] = state('working', { ...common, agent: f.agent })
+      continue
+    }
+    if (rec.error) {
+      out[item.id] = state('stuck', { ...common, reason: rec.error })
       continue
     }
 

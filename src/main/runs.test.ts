@@ -435,6 +435,258 @@ describe('RunStore', () => {
     expect(await s.act(id, 'toggleAutoFixCi')).toEqual({ ok: true })
     expect(s.list()[0]?.autoFixCi).toBe(false)
   })
+
+  it('keeps pause, cancel, remove, and confirm responsive during slow create I/O and re-checks state before committing', async () => {
+    let releaseCreate = (): void => undefined
+    let createStarted = (): void => undefined
+    const createInFlight = new Promise<void>((r) => (createStarted = r))
+    createDelay = new Promise<void>((r) => (releaseCreate = r))
+
+    const s = store({
+      create: async (req): Promise<NewTaskResult> => {
+        created.push(req)
+        createStarted()
+        if (createDelay) await createDelay
+        const have = tasks.find((t) => t.branch === req.branch)
+        if (have) return { ok: true, path: have.path, existing: true }
+        const t = task(req)
+        tasks.push(t)
+        return { ok: true, path: t.path, existing: false }
+      }
+    })
+
+    const sub1 = s.submit(graph([item('a')]), { kind: 'script' }, 'x')
+    const sub2 = s.submit(graph([item('b')]), { kind: 'script' }, 'x')
+    if (!sub1.ok || !sub2.ok) throw new Error('not submitted')
+    expect(
+      await s.confirm({
+        id: sub1.id,
+        mode: 'merge',
+        maxParallel: 1,
+        presetId: 'claude',
+        repo: '~/dev/app'
+      })
+    ).toEqual({ ok: true })
+
+    await createInFlight
+    // Pause and confirming a second run complete immediately while create() is still blocked.
+    expect(await s.act(sub1.id, 'pause')).toEqual({ ok: true })
+    expect(s.list().find((v) => v.id === sub1.id)?.paused).toBe(true)
+    expect(
+      await s.confirm({
+        id: sub2.id,
+        mode: 'merge',
+        maxParallel: 1,
+        presetId: 'claude',
+        repo: '~/dev/app'
+      })
+    ).toEqual({ ok: true })
+    // Cancel & remove run 2 while its create is also blocked.
+    expect(await s.act(sub2.id, 'cancel')).toEqual({ ok: true })
+    expect(await s.act(sub2.id, 'remove')).toEqual({ ok: true })
+    expect(s.list().some((v) => v.id === sub2.id)).toBe(false)
+
+    // Unblock create(): paused run 1 must not open/notify/mark started; removed run 2 stays gone.
+    createDelay = null
+    releaseCreate()
+    await s.idle()
+    expect(opened).toEqual([])
+    expect(notes).toEqual([])
+    expect(fs.existsSync(path.join(tmp, 'runs', `${sub2.id}.json`))).toBe(false)
+    expect(phases(s.list().find((v) => v.id === sub1.id))).toEqual({ a: 'ready' })
+
+    // Resuming run 1 starts item a cleanly, reusing the existing worktree and opening the tab.
+    expect(await s.act(sub1.id, 'resume')).toEqual({ ok: true })
+    await s.idle()
+    expect(opened).toHaveLength(1)
+    expect(opened[0]?.path).toBe('~/w/me/a')
+    expect(notes).toEqual(['Started Story a: Epic'])
+    expect(phases(s.list().find((v) => v.id === sub1.id))).toEqual({ a: 'working' })
+  })
+
+  it('defers opening when canStart() flips false during slow create I/O, then starts once allowed', async () => {
+    let allowed = true
+    let releaseCreate = (): void => undefined
+    let createStarted = (): void => undefined
+    const createInFlight = new Promise<void>((r) => (createStarted = r))
+    createDelay = new Promise<void>((r) => (releaseCreate = r))
+
+    const s = store({
+      canStart: () => allowed,
+      create: async (req): Promise<NewTaskResult> => {
+        created.push(req)
+        createStarted()
+        if (createDelay) await createDelay
+        const have = tasks.find((t) => t.branch === req.branch)
+        if (have) return { ok: true, path: have.path, existing: true }
+        const t = task(req)
+        tasks.push(t)
+        return { ok: true, path: t.path, existing: false }
+      }
+    })
+
+    const sub = s.submit(graph([item('a')]), { kind: 'script' }, 'x')
+    if (!sub.ok) throw new Error('not submitted')
+    expect(
+      await s.confirm({
+        id: sub.id,
+        mode: 'merge',
+        maxParallel: 1,
+        presetId: 'claude',
+        repo: '~/dev/app'
+      })
+    ).toEqual({ ok: true })
+
+    await createInFlight
+    // Kids Mode starts while git worktree add is still running.
+    allowed = false
+    createDelay = null
+    releaseCreate()
+    await s.idle()
+
+    expect(opened).toEqual([])
+    expect(notes).toEqual([])
+    expect(phases(s.list()[0])).toEqual({ a: 'ready' })
+
+    // Exiting Kids Mode pokes RunStore and starts the item cleanly.
+    allowed = true
+    s.poke()
+    await s.idle()
+    expect(opened).toHaveLength(1)
+    expect(notes).toEqual(['Started Story a: Epic'])
+    expect(phases(s.list()[0])).toEqual({ a: 'working' })
+  })
+
+  it('keeps pause responsive during slow fixCi I/O and aborts delivery if paused mid-flight', async () => {
+    let releaseDetail = (): void => undefined
+    let detailStarted = (): void => undefined
+    const detailInFlight = new Promise<void>((r) => (detailStarted = r))
+    const detailGate = new Promise<void>((r) => (releaseDetail = r))
+    const sent: string[] = []
+    const detail: PrDetail = {
+      repo: 'o/r',
+      number: 1,
+      title: 'Fix',
+      url: 'https://github.com/o/r/pull/1',
+      state: 'open',
+      draft: false,
+      author: 'me',
+      body: '',
+      branch: 'me/a',
+      base: 'main',
+      fork: false,
+      review: null,
+      checks: [
+        {
+          name: 'test',
+          workflow: 'CI',
+          state: 'failing',
+          url: 'https://github.com/o/r/actions/runs/1/job/9',
+          jobId: 9
+        }
+      ],
+      mergeable: 'yes',
+      mergeMethods: ['squash'],
+      mine: true,
+      canUpdate: true,
+      comments: [],
+      reviews: [],
+      threads: [],
+      partial: false,
+      updatedAt: 0
+    }
+    const s = store({
+      sendToWorktree: (_p, prompt) => {
+        sent.push(prompt)
+        return true
+      },
+      readPrDetail: async () => {
+        detailStarted()
+        await detailGate
+        return detail
+      },
+      readCheckLog: () => Promise.resolve('log')
+    })
+
+    const id = await started(s, graph([item('a')]), { autoFixCi: true })
+    setPr('me/a', pr('open', { checks: 'failing', head: 'sha-slow' }))
+    agents['~/w/me/a'] = 'idle'
+    s.poke()
+    await detailInFlight
+
+    // Pausing completes immediately while readPrDetail is blocked.
+    expect(await s.act(id, 'pause')).toEqual({ ok: true })
+    releaseDetail()
+    await s.idle()
+
+    expect(sent).toEqual([])
+    expect(s.list()[0]?.items[0]?.state.ciFix).toBeNull()
+  })
+
+  it('does not mark an item started or emit a started notification when open() returns false', async () => {
+    let allowOpen = false
+    const s = store({
+      open: (r) => {
+        if (!allowOpen) return false
+        opened.push(r)
+        return true
+      }
+    })
+
+    const id = await started(s, graph([item('a')]))
+    expect(opened).toEqual([])
+    expect(notes.some((n) => n.startsWith('Started '))).toBe(false)
+    expect(notes).toEqual(["Couldn't start Story a: Couldn't open a tab for this item"])
+    expect(phases(s.list()[0])).toEqual({ a: 'stuck' })
+
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'runs', `${id}.json`), 'utf8')) as {
+      records: Record<string, { startedAt?: number; error?: string }>
+    }
+    expect(saved.records.a?.startedAt).toBeUndefined()
+    expect(saved.records.a?.error).toBe("Couldn't open a tab for this item")
+
+    // Subsequent pokes do not falsely stamp startedAt.
+    s.poke()
+    await s.idle()
+    expect(phases(s.list()[0])).toEqual({ a: 'stuck' })
+
+    // Retrying once a window is available opens the tab and marks it started.
+    allowOpen = true
+    expect(await s.act(id, 'retry', 'a')).toEqual({ ok: true })
+    await s.idle()
+    expect(opened).toHaveLength(1)
+    expect(phases(s.list()[0])).toEqual({ a: 'working' })
+    const afterRetry = JSON.parse(
+      fs.readFileSync(path.join(tmp, 'runs', `${id}.json`), 'utf8')
+    ) as {
+      records: Record<string, { startedAt?: number; error?: string }>
+    }
+    expect(afterRetry.records.a?.startedAt).toBe(1000)
+    expect(afterRetry.records.a?.error).toBeUndefined()
+  })
+
+  it('emits loaded persisted runs on startup even before scanned() is true', async () => {
+    const first = store()
+    const id = await started(first, graph([item('a')]))
+
+    const emitted: RunView[][] = []
+    const restored = store({
+      scanned: () => false,
+      onChange: (runs) => emitted.push(runs)
+    })
+    await restored.idle()
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]?.map((r) => r.id)).toEqual([id])
+  })
+
+  it('saves run state files with 0o600 permissions and leaves no temp files behind', async () => {
+    const s = store()
+    const id = await started(s, graph([item('a')]))
+    const dir = path.join(tmp, 'runs')
+    const file = path.join(dir, `${id}.json`)
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+    expect(fs.readdirSync(dir)).toEqual([`${id}.json`])
+  })
 })
 
 describe('formatRuns', () => {
