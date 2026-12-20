@@ -773,10 +773,16 @@ export function App(): React.JSX.Element {
         case 'newTask':
           void openTaskDialog({})
           return
-        case 'openUrl':
+        case 'openUrl': {
+          const focusAddr = tab ? webPanes.get(tab.activePaneId)?.focusAddress : undefined
+          if (focusAddr) {
+            focusAddr()
+            return
+          }
           setPicker(null)
           setOpeningUrl(true)
           return
+        }
         case 'reloadPage':
           if (tab) webPanes.get(tab.activePaneId)?.reload()
           return

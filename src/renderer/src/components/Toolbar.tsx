@@ -597,8 +597,8 @@ function FocusedPane({
 
 /**
  * Appears once the pane's agent has proposed a plan, and opens it. Its mark
- * is yellow while the newest plan waits for approval (or was turned down,
- * which Claude Code doesn't report) and green once it's approved.
+ * is yellow while waiting for approval, green once approved, and muted/danger
+ * with a Rejected badge when turned down.
  */
 function PlanButton({
   paneId,
@@ -630,6 +630,7 @@ function PlanButton({
         ▤
       </span>
       Plan
+      {plan.status === 'rejected' && <span className="toolbar-plan-badge">{status.label}</span>}
       {plans.length > 1 && <span className="toolbar-plan-count">{plans.length}</span>}
     </button>
   )
