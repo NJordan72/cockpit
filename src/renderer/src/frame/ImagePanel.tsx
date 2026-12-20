@@ -13,6 +13,10 @@ interface Props {
   /** For the built-in banner's traffic. */
   sessions: readonly PaneSession[]
   visible: boolean
+  /** Jump straight to a clicked HUD traffic blip's session. */
+  onFocusSession?: (paneId: string) => void
+  /** Jump to the next session waiting for input when clicking the HUD INPUT pill. */
+  onNextAttention?: () => void
 }
 
 /** The source that is the built-in banner, rather than a file. */
@@ -29,7 +33,9 @@ export function ImagePanel({
   themeId,
   revision,
   sessions,
-  visible
+  visible,
+  onFocusSession,
+  onNextAttention
 }: Props): React.JSX.Element {
   const src = panel.src ?? DEFAULT_SRC
   const fromTheme = src.startsWith('theme:')
@@ -39,7 +45,14 @@ export function ImagePanel({
   const [failed, setFailed] = useState<string | null>(null)
 
   if (src === BUILTIN_HUD || (src === DEFAULT_SRC && failed === url)) {
-    return <Hud sessions={sessions} visible={visible} />
+    return (
+      <Hud
+        sessions={sessions}
+        visible={visible}
+        onFocusSession={onFocusSession}
+        onNextAttention={onNextAttention}
+      />
+    )
   }
   if (failed === url) {
     return (

@@ -177,6 +177,8 @@ export function App(): React.JSX.Element {
   const [quickOpen, setQuickOpen] = useState(false)
   /** Requested focus file per review pane id, when opened from Activity Git/Files. */
   const [reviewFocusFiles, setReviewFocusFiles] = useState<Record<string, string>>({})
+  /** Live terminal OSC 0/2 titles by pane id (ephemeral; never triggers layoutSave). */
+  const [terminalTitles, setTerminalTitles] = useState<ReadonlyMap<string, string>>(() => new Map())
   /** The Settings dialog is up. */
   const [settingsOpen, setSettingsOpen] = useState(false)
   /** A quick command picked from the command palette that needs an input. */
@@ -644,9 +646,10 @@ export function App(): React.JSX.Element {
   useEffect(() => api.config.onAppearanceCommand(runAppearance), [api, runAppearance])
 
   const openPicker = useCallback(
-    async (mode: PickerState['mode']) => {
+    async (mode: PickerState['mode'], paneId?: string) => {
       const tab = activeTab(layoutRef.current)
-      const pane = tab ? findPane(tab.root, tab.activePaneId) : null
+      const targetId = paneId ?? tab?.activePaneId ?? null
+      const pane = tab && targetId ? findPane(tab.root, targetId) : null
       if (mode !== 'tab' && !pane) return
       const live = pane ? await api.pty.cwd(pane.id) : null
       setPicker({
@@ -770,10 +773,16 @@ export function App(): React.JSX.Element {
         case 'newTask':
           void openTaskDialog({})
           return
-        case 'openUrl':
+        case 'openUrl': {
+          const focusAddr = tab ? webPanes.get(tab.activePaneId)?.focusAddress : undefined
+          if (focusAddr) {
+            focusAddr()
+            return
+          }
           setPicker(null)
           setOpeningUrl(true)
           return
+        }
         case 'reloadPage':
           if (tab) webPanes.get(tab.activePaneId)?.reload()
           return
@@ -1542,6 +1551,17 @@ export function App(): React.JSX.Element {
     setReloads((r) => ({ ...r, [id]: (r[id] ?? 0) + 1 }))
   }, [])
 
+  const handleTerminalTitle = useCallback((paneId: string, title: string | null) => {
+    setTerminalTitles((prev) => {
+      const cur = prev.get(paneId) ?? null
+      if (cur === title) return prev
+      const next = new Map(prev)
+      if (title === null) next.delete(paneId)
+      else next.set(paneId, title)
+      return next
+    })
+  }, [])
+
   // The theme and the config arrive together before anything shows; after
   // that neither goes back to null, so the terminals are never unmounted.
   if (!config || !terminalTheme || !tree || !view || !windowInfo || !resolved) {
@@ -1569,6 +1589,7 @@ export function App(): React.JSX.Element {
             repoOf={repoOf}
             presets={config.presets}
             statuses={statuses}
+            terminalTitles={terminalTitles}
             kids={
               kids
                 ? {
@@ -1780,6 +1801,8 @@ export function App(): React.JSX.Element {
                             theme={terminalTheme}
                             labels={labels}
                             reviewFocusFiles={reviewFocusFiles}
+                            onTerminalTitle={handleTerminalTitle}
+                            onSplitPane={(paneId, dir) => void openPicker(dir, paneId)}
                             dispatch={dispatch}
                           />
                         </AgentHandoffContext.Provider>

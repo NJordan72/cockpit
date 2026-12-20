@@ -1,9 +1,20 @@
-import { useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ITheme } from '@xterm/xterm'
-import type { Layout, Preset, TerminalSettings } from '@shared/config'
+import { terminalFontStack, type Layout, type Preset, type TerminalSettings } from '@shared/config'
 import type { PaneLabel } from '@shared/widgets'
-import { allPanes, arrange, dragSizes, findSplit, type Divider } from '../layout/model'
+import {
+  allPanes,
+  arrange,
+  DEFAULT_TERMINAL_SCROLLBAR_W,
+  dragSizes,
+  estimatePaneGridSize,
+  findSplit,
+  type Divider,
+  type Size,
+  type TerminalGridSize
+} from '../layout/model'
 import type { LayoutAction } from '../layout/reducer'
+import { measureCellMetrics, TERMINAL_LINE_HEIGHT } from '../terminal/metrics'
 import { TerminalPane } from '../terminal/TerminalPane'
 import { PrPane } from '../prs/PrPane'
 import { ReviewPane } from '../review/ReviewPane'
@@ -18,10 +29,27 @@ interface Props {
   labels: ReadonlyMap<string, PaneLabel[]>
   /** Optional file path to scroll to in a review pane, by pane id. */
   reviewFocusFiles?: Readonly<Record<string, string>>
+  /** Reports live terminal OSC 0/2 title updates without mutating saved layout. */
+  onTerminalTitle?: (paneId: string, title: string | null) => void
+  /** Open the split picker for a specific pane (e.g. from its right-click menu). */
+  onSplitPane?: (paneId: string, direction: 'row' | 'column') => void
   dispatch: (a: LayoutAction) => void
 }
 
 const pct = (n: number): string => `${(n * 100).toFixed(4)}%`
+
+/** Measure the workspace slot's pixel size even while hidden under the start screen. */
+function readWorkspaceSize(el: HTMLElement | null): Size | null {
+  if (!el) return null
+  if (el.clientWidth > 0 && el.clientHeight > 0) {
+    return { width: el.clientWidth, height: el.clientHeight }
+  }
+  const slot = el.closest<HTMLElement>('.floating-item')
+  if (slot && slot.clientWidth > 0 && slot.clientHeight > 0) {
+    return { width: slot.clientWidth, height: slot.clientHeight }
+  }
+  return null
+}
 
 /**
  * Every pane of every tab is rendered here as a flat, keyed list positioned
@@ -35,9 +63,37 @@ export function Workspace({
   theme,
   labels,
   reviewFocusFiles,
+  onTerminalTitle,
+  onSplitPane,
   dispatch
 }: Props): React.JSX.Element {
   const ref = useRef<HTMLDivElement>(null)
+  const [workspaceSize, setWorkspaceSize] = useState<Size | null>(null)
+
+  useEffect(() => {
+    const host = ref.current
+    if (!host) return
+    const update = (): void => {
+      const next = readWorkspaceSize(host)
+      if (!next) return
+      setWorkspaceSize((prev) =>
+        prev?.width === next.width && prev.height === next.height ? prev : next
+      )
+    }
+    update()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(update)
+    observer.observe(host)
+    const slot = host.closest<HTMLElement>('.floating-item')
+    if (slot) observer.observe(slot)
+    return () => observer.disconnect()
+  }, [])
+
+  const fontStack = terminalFontStack(settings.fontFamily)
+  const scrollbarWidth = settings.scrollback === 0 ? 0 : DEFAULT_TERMINAL_SCROLLBAR_W
+  const cellMetrics = workspaceSize
+    ? measureCellMetrics(fontStack, settings.fontSize, TERMINAL_LINE_HEIGHT)
+    : null
 
   // Sorted by pane id so the order never follows the tabs. React moves keyed
   // siblings that change order, and moving a <webview> reloads its page, so
@@ -107,6 +163,26 @@ export function Workspace({
       {placed.map(({ tab, pane, rect }) => {
         const visible = tab.id === layout.activeTabId
         const multi = tab.root.type === 'split'
+        const paneLabels = labels.get(pane.id)
+        const labelCount = paneLabels?.length ?? 0
+        const initialGrid =
+          !pane.url && !pane.pr && !pane.review && workspaceSize && cellMetrics
+            ? estimatePaneGridSize(tab.root, pane.id, workspaceSize, cellMetrics, {
+                chrome: { scrollbarWidth },
+                labelCount
+              })
+            : null
+        const estimateInitialSize = (): TerminalGridSize | null => {
+          const size = readWorkspaceSize(ref.current)
+          if (!size) return null
+          return estimatePaneGridSize(
+            tab.root,
+            pane.id,
+            size,
+            measureCellMetrics(fontStack, settings.fontSize, TERMINAL_LINE_HEIGHT),
+            { chrome: { scrollbarWidth }, labelCount }
+          )
+        }
         return (
           <div
             key={pane.id}
@@ -147,17 +223,28 @@ export function Workspace({
                 }
               />
             ) : (
-              <TerminalPane
-                pane={pane}
-                presetName={presets.find((p) => p.id === pane.presetId)?.name ?? pane.presetId}
-                settings={settings}
-                theme={theme}
-                focused={tab.activePaneId === pane.id && (multi || visible)}
-                visible={visible}
-                labels={labels.get(pane.id)}
-                onFocus={() => dispatch({ type: 'focusPane', paneId: pane.id })}
-                onStarted={(cwd) => dispatch({ type: 'setCwd', paneId: pane.id, cwd })}
-              />
+              (() => {
+                const preset = presets.find((p) => p.id === pane.presetId)
+                return (
+                  <TerminalPane
+                    pane={pane}
+                    presetName={preset?.name ?? pane.presetId}
+                    isRemote={Boolean(preset?.host)}
+                    settings={settings}
+                    theme={theme}
+                    focused={tab.activePaneId === pane.id && (multi || visible)}
+                    visible={visible}
+                    labels={paneLabels}
+                    initialCols={initialGrid?.cols}
+                    initialRows={initialGrid?.rows}
+                    estimateInitialSize={estimateInitialSize}
+                    onTitleChange={(title) => onTerminalTitle?.(pane.id, title)}
+                    onSplit={onSplitPane ? (dir) => onSplitPane(pane.id, dir) : undefined}
+                    onFocus={() => dispatch({ type: 'focusPane', paneId: pane.id })}
+                    onStarted={(cwd) => dispatch({ type: 'setCwd', paneId: pane.id, cwd })}
+                  />
+                )
+              })()
             )}
           </div>
         )

@@ -1,8 +1,9 @@
 // Which tabs the tab bar shows. The bar can leave out the tabs of chosen
 // project folders; pinned tabs and the active tab always show. Background
 // runs never show until they're opened.
-import type { Layout, Tab } from '@shared/config'
-import { allPanes } from './model'
+import type { Layout, Preset, Tab } from '@shared/config'
+import { pageLabel } from '@shared/web'
+import { allPanes, findPane } from './model'
 
 const trimSlash = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, '') : p)
 
@@ -133,4 +134,80 @@ export function dropIndex(
   if (before !== undefined) return rest.indexOf(before)
   const last = others[others.length - 1]
   return last === undefined ? rest.length : rest.indexOf(last) + 1
+}
+
+/** Maximum length kept for a terminal-reported OSC 0/2 title. */
+export const MAX_TERMINAL_TITLE = 120
+
+// Strip stray ANSI escape sequences, C0/C1 control noise, and leading braille
+// spinner glyphs (e.g. Claude Code's animated working prefix).
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])/g
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g
+const LEADING_SPINNER = /^[\u2800-\u28ff]+/
+
+/**
+ * Clean a terminal OSC 0/2 title for tab display: remove control noise and
+ * animated braille spinner prefixes, collapse whitespace, and ignore blank titles.
+ */
+export function normalizeTerminalTitle(raw: string): string | null {
+  const cleaned = raw
+    .replace(ANSI_ESCAPE, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(CONTROL_CHARS, '')
+    .trim()
+    .replace(LEADING_SPINNER, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return null
+  return cleaned.length > MAX_TERMINAL_TITLE
+    ? cleaned.slice(0, MAX_TERMINAL_TITLE).trimEnd()
+    : cleaned
+}
+
+const pathBasename = (p: string): string =>
+  p === '~' ? '~' : (p.split('/').filter(Boolean).pop() ?? p)
+
+export interface TabTitleOptions {
+  presets: readonly Pick<Preset, 'id' | 'name'>[]
+  /** Live terminal OSC 0/2 titles keyed by pane id. */
+  terminalTitles?: ReadonlyMap<string, string>
+}
+
+/** Active terminal pane's normalized OSC title for `tab`, or null if absent/non-terminal. */
+export function activeTerminalTitle(
+  tab: Tab,
+  terminalTitles?: ReadonlyMap<string, string>
+): string | null {
+  if (!terminalTitles) return null
+  const pane = findPane(tab.root, tab.activePaneId)
+  if (!pane || pane.url || pane.pr || pane.review) return null
+  const raw = terminalTitles.get(pane.id)
+  return raw ? normalizeTerminalTitle(raw) : null
+}
+
+/**
+ * Automatic label for a tab without an explicit user name: web/PR/review titles
+ * for non-terminal panes, else the active terminal pane's OSC title when set,
+ * falling back to `<preset> · <folder>`.
+ */
+export function tabAutoTitle(tab: Tab, { presets, terminalTitles }: TabTitleOptions): string {
+  const pane = findPane(tab.root, tab.activePaneId)
+  if (!pane) return 'Tab'
+  if (pane.url) return pane.title ?? pageLabel(pane.url)
+  if (pane.pr) return `#${String(pane.pr.number)}${pane.title ? ` ${pane.title}` : ''}`
+  if (pane.review) {
+    return `Diff · ${pane.title ?? pane.review.branch ?? pathBasename(pane.review.dir)}`
+  }
+  const osc = activeTerminalTitle(tab, terminalTitles)
+  if (osc) return osc
+  const preset = presets.find((p) => p.id === pane.presetId)
+  return `${preset?.name ?? pane.presetId} · ${pathBasename(pane.cwd)}`
+}
+
+/** Displayed label for a tab: an explicit user `tab.name` always wins over automatic/OSC titles. */
+export function tabDisplayTitle(tab: Tab, opts: TabTitleOptions): string {
+  const explicit = tab.name?.trim()
+  return explicit && explicit.length > 0 ? explicit : tabAutoTitle(tab, opts)
 }

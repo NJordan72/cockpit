@@ -660,3 +660,454 @@ export function sizeOf(n: FrameNode): Sizing['size'] {
   if (n.size !== undefined) return n.size
   return n.type === 'panel' && AUTO_PANELS.includes(n.panel) ? 'auto' : undefined
 }
+
+/** Where a dragged panel can land relative to a target panel. */
+export type DropZone = 'left' | 'right' | 'top' | 'bottom' | 'tab'
+
+export interface PanelSlot {
+  panel: FramePanel
+  parent: FrameContainer | null
+  /** Index inside `parent.children`, or -1 if the panel is the root itself. */
+  index: number
+}
+
+/** Locate a panel leaf along with its immediate container and sibling index. */
+export function findPanelSlot(root: FrameNode, panelId: string): PanelSlot | null {
+  let found: PanelSlot | null = null
+  const visit = (n: FrameNode, parent: FrameContainer | null, index: number): void => {
+    if (found) return
+    if (n.type === 'panel') {
+      if (n.id === panelId) found = { panel: n, parent, index }
+      return
+    }
+    for (let i = 0; i < n.children.length; i++) {
+      const child = n.children[i]
+      if (child) visit(child, n, i)
+    }
+  }
+  visit(root, null, -1)
+  return found
+}
+
+function findContainerSlot(
+  root: FrameNode,
+  nodeId: string
+): { node: FrameNode; parent: FrameContainer | null; index: number } | null {
+  let found: { node: FrameNode; parent: FrameContainer | null; index: number } | null = null
+  const visit = (n: FrameNode, parent: FrameContainer | null, index: number): void => {
+    if (found) return
+    if (n.id === nodeId) {
+      found = { node: n, parent, index }
+      return
+    }
+    if (n.type === 'panel') return
+    for (let i = 0; i < n.children.length; i++) {
+      const child = n.children[i]
+      if (child) visit(child, n, i)
+    }
+  }
+  visit(root, null, -1)
+  return found
+}
+
+/** Panels that shouldn't be placed inside a tab group (always directly visible in splits). */
+const isPinnedPanel = (p: FramePanel): boolean => p.panel === 'workspace' || p.panel === 'tabbar'
+
+function treeDepth(node: FrameNode, depth = 0): number {
+  if (node.type === 'panel' || node.children.length === 0) return depth
+  let max = depth
+  for (const c of node.children) {
+    const d = treeDepth(c, depth + 1)
+    if (d > max) max = d
+  }
+  return max
+}
+
+function collectIds(root: FrameNode): Set<string> {
+  const ids = new Set<string>()
+  walk(root, (n) => {
+    ids.add(n.id)
+  })
+  return ids
+}
+
+function allocId(existing: Set<string>, prefix: string): string {
+  for (let i = 1; ; i++) {
+    const id = `${prefix}-${String(i)}`
+    if (!existing.has(id)) {
+      existing.add(id)
+      return id
+    }
+  }
+}
+
+function stripContainerTerminals(n: FrameContainer): FrameContainer {
+  if (n.terminals === undefined) return n
+  const copy: FrameContainer = { ...n }
+  delete copy.terminals
+  return copy
+}
+
+function stripTerminalsFlag(n: FrameNode): FrameNode {
+  return n.type === 'panel' ? n : stripContainerTerminals(n)
+}
+
+function hasExplicitSizing(n: Sizing): boolean {
+  return n.size !== undefined || n.flex !== undefined || n.max !== undefined || n.collapsed === true
+}
+
+/**
+ * Clean up a frame tree after structural edits: prune emptied non-rest
+ * containers, unwrap single-child untitled non-rest splits and tabs (passing
+ * their sizing down), flatten plain same-direction nested splits, strip folds
+ * outside column splits, fix dangling `active` tabs, and keep `terminals: false`
+ * on a container root. Idempotent.
+ */
+export function normalizeFrame(root: FrameNode): FrameNode {
+  const panelsOnlyRoot = !hasTerminals(root)
+
+  const norm = (node: FrameNode, isRoot: boolean): FrameNode | null => {
+    if (node.type === 'panel') return node
+    const cleanNode = isRoot ? node : stripContainerTerminals(node)
+    const rawChildren = cleanNode.children
+      .map((c) => norm(c, false))
+      .filter((c): c is FrameNode => c !== null)
+
+    if (cleanNode.type === 'tabs') {
+      const children = rawChildren.map((c) => unfold(stripTerminalsFlag(c)))
+      if (children.length === 0) {
+        if (cleanNode.widgets === 'rest' || (isRoot && panelsOnlyRoot)) {
+          return { ...cleanNode, children: [], active: null }
+        }
+        return null
+      }
+      const only = children[0]
+      if (children.length === 1 && only && !cleanNode.title && !cleanNode.widgets) {
+        if (isRoot && panelsOnlyRoot) {
+          if (only.type !== 'panel') return { ...only, terminals: false }
+          return { ...cleanNode, children: [only], active: only.id, terminals: false }
+        }
+        return { ...withoutSizing(only), ...sizingOf(cleanNode) }
+      }
+      const active =
+        cleanNode.active && children.some((c) => c.id === cleanNode.active)
+          ? cleanNode.active
+          : (children[0]?.id ?? null)
+      return { ...cleanNode, children, active }
+    }
+
+    // Split: flatten plain same-direction nested splits that carry no sizing/metadata.
+    const flattened: FrameNode[] = []
+    for (const c of rawChildren) {
+      const cleanChild = stripTerminalsFlag(c)
+      if (
+        cleanChild.type === 'split' &&
+        cleanChild.direction === cleanNode.direction &&
+        !cleanChild.title &&
+        !cleanChild.widgets &&
+        !hasExplicitSizing(cleanChild)
+      ) {
+        flattened.push(...cleanChild.children)
+      } else {
+        flattened.push(cleanChild)
+      }
+    }
+    const children = cleanNode.direction === 'row' ? flattened.map(unfold) : flattened
+    if (children.length === 0) {
+      if (cleanNode.widgets === 'rest' || (isRoot && panelsOnlyRoot)) {
+        return { ...cleanNode, children: [] }
+      }
+      return null
+    }
+    const only = children[0]
+    if (children.length === 1 && only && !cleanNode.title && !cleanNode.widgets) {
+      if (isRoot && panelsOnlyRoot) {
+        if (only.type !== 'panel') return { ...only, terminals: false }
+        return { ...cleanNode, children: [only], terminals: false }
+      }
+      return { ...withoutSizing(only), ...sizingOf(cleanNode) }
+    }
+    return { ...cleanNode, children }
+  }
+
+  const out = norm(root, true)
+  if (!out) return root
+  const unfolded = unfold(out)
+  if (panelsOnlyRoot) {
+    if (unfolded.type === 'panel') {
+      return {
+        type: 'split',
+        id: root.id,
+        direction: 'column',
+        terminals: false,
+        children: [unfolded]
+      }
+    }
+    return unfolded.terminals === false ? unfolded : { ...unfolded, terminals: false }
+  }
+  return unfolded
+}
+
+/** Drop sizing that belonged to the panel's old container, keeping auto max caps. */
+function prepareMovedPanel(p: FramePanel): FramePanel {
+  const copy = { ...p }
+  delete copy.size
+  delete copy.flex
+  delete copy.collapsed
+  if (!AUTO_PANELS.includes(p.panel)) delete copy.max
+  return copy
+}
+
+function removePanelRaw(node: FrameNode, panelId: string): FrameNode {
+  if (node.type === 'panel') return node
+  return {
+    ...node,
+    children: node.children
+      .filter((c) => !(c.type === 'panel' && c.id === panelId))
+      .map((c) => removePanelRaw(c, panelId))
+  }
+}
+
+function computeMovedTree(
+  root: FrameNode,
+  panelId: string,
+  targetPanelId: string,
+  zone: DropZone
+): FrameNode | null {
+  if (panelId === targetPanelId) return null
+  const sourceSlot = findPanelSlot(root, panelId)
+  const targetSlot = findPanelSlot(root, targetPanelId)
+  if (!sourceSlot || !targetSlot) return null
+  if (zone === 'tab' && (isPinnedPanel(sourceSlot.panel) || isPinnedPanel(targetSlot.panel))) {
+    return null
+  }
+
+  // Detect adjacent no-ops before stripping sizing so dropping back in place keeps sizes.
+  if (zone === 'tab') {
+    if (
+      sourceSlot.parent &&
+      sourceSlot.parent === targetSlot.parent &&
+      sourceSlot.parent.type === 'tabs' &&
+      sourceSlot.index === targetSlot.index + 1 &&
+      sourceSlot.parent.active === panelId
+    ) {
+      return null
+    }
+  } else {
+    const dir: 'row' | 'column' = zone === 'left' || zone === 'right' ? 'row' : 'column'
+    const before = zone === 'left' || zone === 'top'
+    const anchorId = targetSlot.parent?.type === 'tabs' ? targetSlot.parent.id : targetSlot.panel.id
+    const anchorBefore = findContainerSlot(root, anchorId)
+    if (
+      anchorBefore?.parent &&
+      anchorBefore.parent === sourceSlot.parent &&
+      anchorBefore.parent.type === 'split' &&
+      anchorBefore.parent.direction === dir
+    ) {
+      if (before && sourceSlot.index === anchorBefore.index - 1) return null
+      if (!before && sourceSlot.index === anchorBefore.index + 1) return null
+    }
+  }
+
+  const ids = collectIds(root)
+  const moved = prepareMovedPanel(sourceSlot.panel)
+  const withoutSource = removePanelRaw(root, panelId)
+  const postTarget = findPanelSlot(withoutSource, targetPanelId)
+  if (!postTarget) return null
+
+  let updated: FrameNode
+  if (zone === 'tab') {
+    if (postTarget.parent?.type === 'tabs') {
+      const tabsId = postTarget.parent.id
+      updated = updateNode(withoutSource, tabsId, (n) => {
+        if (n.type !== 'tabs') return n
+        const idx = n.children.findIndex((c) => c.id === targetPanelId)
+        if (idx < 0) return n
+        const children = [...n.children.slice(0, idx + 1), moved, ...n.children.slice(idx + 1)]
+        return { ...n, children, active: moved.id }
+      })
+    } else {
+      const target = postTarget.panel
+      const tabs: FrameTabs = {
+        type: 'tabs',
+        id: allocId(ids, 'tabs'),
+        active: moved.id,
+        children: [unfold(withoutSizing(target)), moved],
+        ...sizingOf(unfold(target))
+      }
+      updated = updateNode(withoutSource, targetPanelId, () => tabs)
+    }
+  } else {
+    const dir: 'row' | 'column' = zone === 'left' || zone === 'right' ? 'row' : 'column'
+    const before = zone === 'left' || zone === 'top'
+    // Directional drops on a tab's panel split around its tab group so we never create nameless "Group" tabs.
+    const anchorId = postTarget.parent?.type === 'tabs' ? postTarget.parent.id : postTarget.panel.id
+    const anchorSlot = findContainerSlot(withoutSource, anchorId)
+    if (!anchorSlot) return null
+
+    if (anchorSlot.parent?.type === 'split' && anchorSlot.parent.direction === dir) {
+      const parentId = anchorSlot.parent.id
+      updated = updateNode(withoutSource, parentId, (n) => {
+        if (n.type !== 'split') return n
+        const idx = n.children.findIndex((c) => c.id === anchorId)
+        if (idx < 0) return n
+        const at = before ? idx : idx + 1
+        const children = [...n.children.slice(0, at), moved, ...n.children.slice(at)]
+        return { ...n, children }
+      })
+    } else {
+      const anchor = anchorSlot.node
+      const keepPanelsOnly = anchorSlot.parent === null && !hasTerminals(anchor)
+      const cleanAnchor =
+        dir === 'row'
+          ? unfold(withoutSizing(stripTerminalsFlag(anchor)))
+          : withoutSizing(stripTerminalsFlag(anchor))
+      const newSplit: FrameSplit = {
+        type: 'split',
+        id: allocId(ids, 'split'),
+        direction: dir,
+        children: before ? [moved, cleanAnchor] : [cleanAnchor, moved],
+        ...sizingOf(unfold(anchor)),
+        ...(keepPanelsOnly ? { terminals: false } : {})
+      }
+      updated = updateNode(withoutSource, anchorId, () => newSplit)
+    }
+  }
+
+  const normalized = normalizeFrame(updated)
+  if (treeDepth(normalized) > MAX_DEPTH) return null
+
+  // Safety net: every panel from the original tree must still exist exactly once.
+  const beforePanels = panels(root)
+  const afterPanels = panels(normalized)
+  if (afterPanels.length !== beforePanels.length) return null
+  const afterIds = new Set(afterPanels.map((p) => p.id))
+  if (afterIds.size !== beforePanels.length) return null
+  for (const p of beforePanels) {
+    if (!afterIds.has(p.id)) return null
+  }
+
+  if (JSON.stringify(normalized) === JSON.stringify(root)) return null
+  return normalized
+}
+
+/** Whether moving `panelId` onto `targetPanelId`'s `zone` is valid and changes the layout. */
+export function canMovePanel(
+  root: FrameNode,
+  panelId: string,
+  targetPanelId: string,
+  zone: DropZone
+): boolean {
+  return computeMovedTree(root, panelId, targetPanelId, zone) !== null
+}
+
+/**
+ * Reparent `panelId` into `targetPanelId`'s tabs (`zone === 'tab'`) or split
+ * beside/above/below it (`'left' | 'right' | 'top' | 'bottom'`). Pure and
+ * immutable: returns `root` unchanged for invalid or no-op moves.
+ */
+export function movePanel(
+  root: FrameNode,
+  panelId: string,
+  targetPanelId: string,
+  zone: DropZone
+): FrameNode {
+  return computeMovedTree(root, panelId, targetPanelId, zone) ?? root
+}
+
+/** Reorder `childId` to the position of `targetChildId` within a `FrameTabs` container. */
+export function reorderTabInFrame(
+  root: FrameNode,
+  tabsId: string,
+  childId: string,
+  targetChildId: string
+): FrameNode {
+  if (childId === targetChildId) return root
+  const node = findNode(root, tabsId)
+  if (node?.type !== 'tabs') return root
+  const from = node.children.findIndex((c) => c.id === childId)
+  const to = node.children.findIndex((c) => c.id === targetChildId)
+  if (from < 0 || to < 0 || from === to) return root
+  return updateNode(root, tabsId, (n) => {
+    if (n.type !== 'tabs') return n
+    const children = [...n.children]
+    const [moved] = children.splice(from, 1)
+    if (!moved) return n
+    children.splice(to, 0, moved)
+    return { ...n, children }
+  })
+}
+
+/**
+ * Equalize sizes between two neighbouring children of a split (or all
+ * non-auto, non-collapsed children when `ids` is omitted). Leaves auto-sized
+ * neighbours untouched.
+ */
+export function equalizeSplit(root: FrameNode, splitId: string, ids?: [string, string]): FrameNode {
+  const targetSplit = findNode(root, splitId)
+  if (targetSplit?.type !== 'split') return root
+
+  if (ids) {
+    const a = targetSplit.children.find((c) => c.id === ids[0])
+    const b = targetSplit.children.find((c) => c.id === ids[1])
+    if (!a || !b) return root
+    if (sizeOf(a) === 'auto' || sizeOf(b) === 'auto') return root
+    if (targetSplit.direction === 'column' && (a.collapsed || b.collapsed)) return root
+
+    let na: FrameNode
+    let nb: FrameNode
+    if (typeof a.size === 'number' && typeof b.size === 'number') {
+      const avg = clampSize((a.size + b.size) / 2)
+      na = { ...a, size: avg }
+      nb = { ...b, size: avg }
+    } else if (typeof a.size !== 'number' && typeof b.size !== 'number') {
+      const avg = ((a.flex ?? 1) + (b.flex ?? 1)) / 2
+      na = { ...a, flex: avg }
+      nb = { ...b, flex: avg }
+    } else {
+      const flexShare = typeof a.size === 'number' ? (b.flex ?? 1) : (a.flex ?? 1)
+      const clearSize = (n: FrameNode): FrameNode => {
+        const copy = { ...n, flex: flexShare }
+        delete copy.size
+        return copy
+      }
+      na = clearSize(a)
+      nb = clearSize(b)
+    }
+    return updateNode(root, splitId, (n) =>
+      n.type !== 'split'
+        ? n
+        : { ...n, children: n.children.map((c) => (c.id === a.id ? na : c.id === b.id ? nb : c)) }
+    )
+  }
+
+  return updateNode(root, splitId, (n) => {
+    if (n.type !== 'split') return n
+    const resizable = n.children.filter(
+      (c) => sizeOf(c) !== 'auto' && !(n.direction === 'column' && c.collapsed)
+    )
+    if (resizable.length < 2) return n
+    const allFixed = resizable.every((c) => typeof c.size === 'number')
+    if (allFixed) {
+      const avg = clampSize(
+        resizable.reduce((sum, c) => sum + (typeof c.size === 'number' ? c.size : 0), 0) /
+          resizable.length
+      )
+      const set = new Set(resizable.map((c) => c.id))
+      return {
+        ...n,
+        children: n.children.map((c) => (set.has(c.id) ? { ...c, size: avg } : c))
+      }
+    }
+    const set = new Set(resizable.map((c) => c.id))
+    return {
+      ...n,
+      children: n.children.map((c) => {
+        if (!set.has(c.id)) return c
+        const copy = { ...c, flex: 1 }
+        delete copy.size
+        return copy
+      })
+    }
+  })
+}

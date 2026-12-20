@@ -21,6 +21,8 @@ export interface FrameHandle {
   visible: boolean
   /** sizing "content": the widget reported its document height. */
   onSize: (height: number) => void
+  /** Called when the widget completes its `hello` startup handshake. */
+  onHello?: () => void
 }
 
 const frames = new Map<string, FrameHandle>()
@@ -61,6 +63,7 @@ function onMessage(e: MessageEvent): void {
     case 'hello':
       // Labels its last page set are dropped; this one sets its own.
       window.cockpit.widgets.started(id)
+      frame.onHello?.()
       post(frame, { cockpit: 1, type: 'init', init: initFor(id, frame) })
       return
     case 'call': {

@@ -6,14 +6,24 @@ import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { terminalFontStack, type PaneNode, type TerminalSettings } from '@shared/config'
-import type { MenuItem, PtyExitInfo } from '@shared/ipc'
+import type { PtyExitInfo } from '@shared/ipc'
 import type { PaneLabel } from '@shared/widgets'
 import { AgentHandoffContext } from '../handoff/context'
 import { handoffChoices, handoffMenuItems, selectionPrompt } from '../handoff/model'
+import type { TerminalGridSize } from '../layout/model'
+import { normalizeTerminalTitle } from '../layout/tabs'
 import { OutputAcks } from './acks'
+import { buildTerminalContextMenu } from './contextMenu'
+import { createCopyOnSelect } from './copyOnSelect'
 import { classifyKey } from './keys'
 import { LabelStrip } from './LabelStrip'
-import { openHyperlink, pathLinkProvider } from './pathLinks'
+import { TERMINAL_LINE_HEIGHT } from './metrics'
+import {
+  createLinkTooltip,
+  openHyperlink,
+  pathLinkProvider,
+  type LinkTooltipController
+} from './pathLinks'
 import { terminalFinders, terminals } from './registry'
 import { runWhenReady, takeRun } from './run'
 import {
@@ -37,6 +47,17 @@ interface Props {
   visible: boolean
   /** What widgets say about the pane, in a strip above the terminal. */
   labels?: readonly PaneLabel[]
+  /** Estimated grid dimensions for hidden background tabs before first paint. */
+  initialCols?: number
+  initialRows?: number
+  /** On-demand estimator for initial mount before Workspace state settles. */
+  estimateInitialSize?: () => TerminalGridSize | null
+  /** True when the preset runs over SSH on a remote host (no local editor folder). */
+  isRemote?: boolean
+  /** Terminal OSC 0/2 title updates (normalized, or null when cleared). */
+  onTitleChange?: (title: string | null) => void
+  /** Split this pane horizontally ('row') or vertically ('column'). */
+  onSplit?: (direction: 'row' | 'column') => void
   onFocus: () => void
   onStarted: (cwd: string) => void
 }
@@ -49,6 +70,12 @@ export function TerminalPane({
   focused,
   visible,
   labels,
+  initialCols,
+  initialRows,
+  estimateInitialSize,
+  isRemote = false,
+  onTitleChange,
+  onSplit,
   onFocus,
   onStarted
 }: Props): React.JSX.Element {
@@ -86,6 +113,10 @@ export function TerminalPane({
     sessionId: pane.sessionId,
     prompt: pane.prompt,
     quick: pane.quick,
+    initialCols,
+    initialRows,
+    estimateInitialSize,
+    onTitleChange,
     onFocus,
     onStarted
   })
@@ -106,6 +137,10 @@ export function TerminalPane({
       sessionId: pane.sessionId,
       prompt: pane.prompt,
       quick: pane.quick,
+      initialCols,
+      initialRows,
+      estimateInitialSize,
+      onTitleChange,
       onFocus,
       onStarted
     }
@@ -179,10 +214,25 @@ export function TerminalPane({
     if (!host) return
     const api = window.cockpit
 
+    const resolveInitialGrid = (): TerminalGridSize | null => {
+      const {
+        initialCols: cols,
+        initialRows: rows,
+        estimateInitialSize: estimate
+      } = spawnArgs.current
+      if (cols !== undefined && rows !== undefined && cols > 0 && rows > 0) {
+        return { cols, rows }
+      }
+      return estimate?.() ?? null
+    }
+
+    let linkTooltip: LinkTooltipController | null = null
+    const initialGrid = resolveInitialGrid()
     const term = new Terminal({
+      ...(initialGrid ? { cols: initialGrid.cols, rows: initialGrid.rows } : {}),
       fontFamily: terminalFontStack(settings.fontFamily),
       fontSize: settings.fontSize,
-      lineHeight: 1.1,
+      lineHeight: TERMINAL_LINE_HEIGHT,
       cursorBlink: true,
       macOptionIsMeta: true,
       macOptionClickForcesSelection: true,
@@ -191,6 +241,8 @@ export function TerminalPane({
       theme,
       linkHandler: {
         activate: (_event, uri) => openHyperlink(id, uri),
+        hover: (event, uri) => linkTooltip?.show(event, 'hyperlink', uri),
+        leave: () => linkTooltip?.hide(),
         allowNonHttpProtocols: true
       }
     })
@@ -209,24 +261,56 @@ export function TerminalPane({
       if (!disposed) setSearchResults({ resultIndex: r.resultIndex, resultCount: r.resultCount })
     })
     term.loadAddon(
-      new WebLinksAddon((_event, uri) => {
-        // The main process routes http(s) window.open calls to the browser.
-        window.open(uri, '_blank')
+      new WebLinksAddon(
+        (_event, uri) => {
+          // The main process routes http(s) window.open calls to the browser.
+          window.open(uri, '_blank')
+        },
+        {
+          hover: (event, uri) => linkTooltip?.show(event, 'url', uri),
+          leave: () => linkTooltip?.hide()
+        }
+      )
+    )
+    const pathLinks = term.registerLinkProvider(
+      pathLinkProvider(term, id, {
+        hover: (event, path) => linkTooltip?.show(event, 'file', path),
+        leave: () => linkTooltip?.hide()
       })
     )
-    const pathLinks = term.registerLinkProvider(pathLinkProvider(term, id))
 
     term.open(host)
+    linkTooltip = createLinkTooltip(term)
+    const onScroll = term.onScroll(() => linkTooltip.hide())
+    const onHostLeave = (): void => linkTooltip.hide()
+    host.addEventListener('mouseleave', onHostLeave)
     terminals.set(id, term)
     const openFinder = (): void => openFindRef.current()
     terminalFinders.set(id, openFinder)
+
+    let lastTitle: string | null = null
+    const reportTitle = (next: string | null): void => {
+      if (next === lastTitle) return
+      lastTitle = next
+      spawnArgs.current.onTitleChange?.(next)
+    }
+    const onTitle = term.onTitleChange((raw) => {
+      if (!disposed) reportTitle(normalizeTerminalTitle(raw))
+    })
 
     // A command from the Activity log, for the first start only.
     let pending = takeRun(id)
     let typing: { dispose: () => void } | null = null
     const start = (): void => {
       setExit(null)
-      fit.fit()
+      if (host.clientWidth > 0 && host.clientHeight > 0) {
+        fit.fit()
+      } else {
+        const estimated = resolveInitialGrid()
+        if (estimated && (term.cols !== estimated.cols || term.rows !== estimated.rows)) {
+          term.resize(estimated.cols, estimated.rows)
+        }
+      }
       const { presetId, cwd, resume, sessionId, prompt, quick } = spawnArgs.current
       const run = pending
       pending = undefined
@@ -261,6 +345,7 @@ export function TerminalPane({
         })
     }
     startRef.current = () => {
+      reportTitle(null)
       term.reset()
       start()
       term.focus()
@@ -343,26 +428,17 @@ export function TerminalPane({
     }
     term.textarea?.addEventListener('focus', onFocusIn)
 
-    // Copy on mouse release rather than on every selection change, so a drag
-    // writes the clipboard once and search highlights never do. The release is
-    // watched on the window because a drag can end outside the pane. A click
-    // that only clears the selection leaves the clipboard alone.
-    let copyTimer = 0
-    const onSelectEnd = (): void => {
-      window.removeEventListener('mouseup', onSelectEnd)
-      // xterm finishes the selection in its own mouseup handler; read it after.
-      copyTimer = window.setTimeout(() => {
-        if (!disposed && copyOnSelectRef.current && term.hasSelection()) {
-          api.clipboard.writeText(term.getSelection())
-        }
-      })
-    }
-    const onSelectStart = (e: MouseEvent): void => {
-      if (e.button !== 0) return
-      window.removeEventListener('mouseup', onSelectEnd)
-      window.addEventListener('mouseup', onSelectEnd)
-    }
-    host.addEventListener('mousedown', onSelectStart)
+    // Copy on release rather than on every selection change, recovering cleanly
+    // when a drag ends over a <webview>, widget <iframe>, or outside the window.
+    const copyOnSelect = createCopyOnSelect({
+      host,
+      win: window,
+      doc: document,
+      isEnabled: () => copyOnSelectRef.current,
+      hasSelection: () => term.hasSelection(),
+      getSelection: () => term.getSelection(),
+      writeClipboard: (text) => api.clipboard.writeText(text)
+    })
 
     start()
 
@@ -382,14 +458,17 @@ export function TerminalPane({
       observer.disconnect()
       cancelAnimationFrame(frame)
       term.textarea?.removeEventListener('focus', onFocusIn)
-      host.removeEventListener('mousedown', onSelectStart)
-      window.removeEventListener('mouseup', onSelectEnd)
-      clearTimeout(copyTimer)
+      host.removeEventListener('mouseleave', onHostLeave)
+      copyOnSelect.dispose()
+      linkTooltip.dispose()
+      onScroll.dispose()
       onInput.dispose()
       onBinary.dispose()
       onResize.dispose()
+      onTitle.dispose()
       onSearchResults.dispose()
       pathLinks.dispose()
+      if (lastTitle !== null) spawnArgs.current.onTitleChange?.(null)
       offData()
       offExit()
       document.removeEventListener('visibilitychange', onVisibility)
@@ -476,41 +555,73 @@ export function TerminalPane({
   const onContextMenu = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       const term = termRef.current
-      if (!term?.hasSelection()) return
-      const selection = term.getSelection()
-      if (!selection.trim()) return
+      if (!term) return
       e.preventDefault()
-      const groups = handoffChoices({
-        sourcePaneId: id,
-        sourceCwd: pane.cwd,
-        sourcePresetId: pane.presetId,
-        sessions: handoffEnv.sessions,
-        presets: handoffEnv.presets,
-        canSplit: true
-      })
+      onFocus()
+      const selection = term.hasSelection() ? term.getSelection() : ''
+      const groups = selection.trim()
+        ? handoffChoices({
+            sourcePaneId: id,
+            sourceCwd: pane.cwd,
+            sourcePresetId: pane.presetId,
+            sessions: handoffEnv.sessions,
+            presets: handoffEnv.presets,
+            canSplit: true
+          })
+        : []
       const handoff = groups.length > 0 ? handoffMenuItems(groups, 'send') : null
-      const items: MenuItem[] = [
-        { id: 'copy', label: 'Copy' },
-        ...(handoff
-          ? [
-              { type: 'separator' } as const,
-              { label: 'Send selection to agent…', submenu: handoff.items }
-            ]
-          : [])
-      ]
+      const items = buildTerminalContextMenu({
+        selection,
+        handoff,
+        exited: exitRef.current !== null,
+        canSplit: onSplit !== undefined,
+        canOpenEditor: !isRemote
+      })
       void window.cockpit.menu(items).then((chosen) => {
-        if (chosen === null) return
-        if (chosen === 'copy') {
-          window.cockpit.clipboard.writeText(selection)
+        if (chosen === null) {
+          if (!findStateRef.current.open) term.focus()
           return
         }
-        const target = handoff?.targets.get(chosen)
-        if (target) {
-          void handoffEnv.handOff(selectionPrompt(selection, { sourceName: presetName }), target)
+        switch (chosen) {
+          case 'copy':
+            if (selection) window.cockpit.clipboard.writeText(selection)
+            if (!findStateRef.current.open) term.focus()
+            return
+          case 'paste':
+            void window.cockpit.clipboard.readText().then((text) => {
+              if (text && !exitRef.current) term.paste(text)
+              if (!findStateRef.current.open) term.focus()
+            })
+            return
+          case 'find':
+            openFindRef.current()
+            return
+          case 'clear':
+            term.clear()
+            if (!findStateRef.current.open) term.focus()
+            return
+          case 'splitRight':
+            onSplit?.('row')
+            return
+          case 'splitDown':
+            onSplit?.('column')
+            return
+          case 'openEditor':
+            window.cockpit.editor.openProject(id)
+            return
+          default: {
+            const target = handoff?.targets.get(chosen)
+            if (target) {
+              void handoffEnv.handOff(
+                selectionPrompt(selection, { sourceName: presetName }),
+                target
+              )
+            }
+          }
         }
       })
     },
-    [id, pane.cwd, pane.presetId, presetName, handoffEnv]
+    [id, pane.cwd, pane.presetId, presetName, isRemote, handoffEnv, onFocus, onSplit]
   )
 
   const invalidRegex = regex && findQuery.length > 0 && !isValidRegex(findQuery)
@@ -518,18 +629,13 @@ export function TerminalPane({
   const canStep = findQuery.length > 0 && !invalidRegex && (searchResults?.resultCount ?? 0) > 0
 
   return (
-    <div className={`terminal-pane${focused ? ' focused' : ''}`}>
+    <div className={`terminal-pane${focused ? ' focused' : ''}`} onMouseDown={onFocus}>
       {/* The host shrinks to make room, and its resize observer fits the rows again. */}
       {labels && labels.length > 0 && <LabelStrip paneId={id} labels={labels} />}
       <div className="terminal-stage">
         <div className="terminal-host" ref={hostRef} onContextMenu={onContextMenu} />
         {findOpen && (
-          <div
-            className="terminal-find"
-            role="search"
-            aria-label="Find in terminal"
-            onMouseDown={() => onFocus()}
-          >
+          <div className="terminal-find" role="search" aria-label="Find in terminal">
             <input
               ref={findInputRef}
               type="text"

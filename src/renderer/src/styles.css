@@ -440,6 +440,42 @@ kbd {
   background-color: var(--bg) !important;
 }
 
+.terminal-link-tooltip {
+  position: absolute;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: min(460px, calc(100% - 12px));
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+  pointer-events: none;
+}
+
+.terminal-link-tooltip[hidden] {
+  display: none;
+}
+
+.terminal-link-target {
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.terminal-link-hint {
+  color: var(--muted);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  line-height: 14px;
+}
+
 /* ---- web panes ---- */
 
 .web-pane {
@@ -1130,6 +1166,23 @@ button.label-row:hover .label-title {
 
 .toolbar-plan.approved .toolbar-plan-mark {
   color: var(--green);
+}
+
+.toolbar-plan.rejected {
+  color: var(--muted);
+}
+
+.toolbar-plan.rejected .toolbar-plan-mark {
+  color: var(--danger);
+}
+
+.toolbar-plan-badge {
+  padding: 0 4px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+  font-size: 10px;
+  line-height: 15px;
 }
 
 .toolbar-plan-count {
@@ -2563,6 +2616,13 @@ button.icon:hover,
 
 .plan-status.proposed {
   color: var(--yellow);
+}
+
+.plan-status.rejected {
+  padding: 1px 6px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
 }
 
 .plan-when {

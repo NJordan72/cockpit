@@ -1,12 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   DEFAULT_KEYBINDINGS,
   validHost,
   type Action,
   type CockpitConfig,
-  type Keybindings,
-  type Preset,
-  type SettingsPatch
+  type Keybindings
 } from '@shared/config'
 import {
   ITEM_FIELDS,
@@ -14,147 +12,97 @@ import {
   MAX_ITEM_ACTIONS,
   WORKTREE_KINDS,
   type ActionTarget,
-  type ItemAction,
-  type ItemActions,
   type ItemKind
 } from '@shared/itemActions'
+import { EFFORTS, inputPattern, MAX_QUICK_COMMANDS, type Effort } from '@shared/quickCommands'
+import { chordLabel } from '../keybindings'
+import { AppearanceTab } from './settings/AppearanceTab'
+import { KeyRecorder } from './settings/KeyRecorder'
 import {
-  EFFORTS,
-  inputPattern,
-  MAX_QUICK_COMMANDS,
-  type Effort,
-  type QuickCommand
-} from '@shared/quickCommands'
-import { isRepoPath, type RepoTaskSettings, type TaskSettings } from '@shared/tasks'
-import { chordLabel, parseChord } from '../keybindings'
+  ACTION_LABELS,
+  ITEM_KIND_LABELS,
+  MODEL_RE,
+  QUICK_ID_RE,
+  createRowUid,
+  draftToSettingsPatch,
+  findDuplicateKeybindings,
+  isSettingsDraftDirty,
+  isStrictSaveShortcut,
+  toItemActionsDraft,
+  toPresetDrafts,
+  toQuickDrafts,
+  toTaskRowDrafts,
+  validateSettingsDraft,
+  wrapFocusIndex,
+  type ItemActionDraft,
+  type ItemActionsDraft,
+  type PresetDraft,
+  type QuickDraft,
+  type SettingsDraft,
+  type SettingsTab,
+  type TaskRowDraft
+} from './settings/settingsModel'
+import { WidgetsTab } from './settings/WidgetsTab'
 
-interface Props {
+export interface SettingsDialogProps {
   config: CockpitConfig
   onClose: () => void
+  /** Optional starting tab when opening Settings to a specific section. */
+  initialTab?: SettingsTab
+  /** Optional hook for App to reload widget iframes in addition to refreshing discovery. */
+  onReloadWidgets?: () => void
+  /** Optional hook for App to reload a single widget iframe. */
+  onReloadWidget?: (widgetId: string) => void
 }
-
-type SettingsTab = 'general' | 'presets' | 'quickCommands' | 'itemActions' | 'tasks' | 'keybindings'
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'general', label: 'General' },
+  { id: 'appearance', label: 'Appearance' },
   { id: 'presets', label: 'Presets' },
   { id: 'quickCommands', label: 'Quick Commands' },
   { id: 'itemActions', label: 'Item Actions' },
   { id: 'tasks', label: 'Tasks' },
+  { id: 'widgets', label: 'Widgets' },
   { id: 'keybindings', label: 'Keybindings' }
 ]
 
-const ITEM_KIND_LABELS: Record<ItemKind, string> = {
-  pr: 'Pull requests',
-  task: 'Tasks',
-  runItem: 'Run items',
-  file: 'Activity files'
-}
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not(:disabled)',
+  'input:not(:disabled):not([type="hidden"])',
+  'select:not(:disabled)',
+  'textarea:not(:disabled)',
+  '[tabindex]:not([tabindex="-1"])'
+].join(', ')
 
-const ACTION_LABELS: Record<Action, string> = {
-  newTab: 'New tab',
-  newShell: 'New shell tab',
-  newTask: 'New task',
-  openUrl: 'Open web page',
-  reloadPage: 'Reload web page',
-  splitRight: 'Split right',
-  splitDown: 'Split down',
-  closePane: 'Close pane',
-  clearPane: 'Clear pane',
-  resumePane: 'Resume session',
-  openEditor: 'Open project in editor',
-  showPlan: 'Show plan',
-  focusLeft: 'Focus pane left',
-  focusRight: 'Focus pane right',
-  focusUp: 'Focus pane up',
-  focusDown: 'Focus pane down',
-  nextTab: 'Next tab',
-  prevTab: 'Previous tab',
-  goToTab1: 'Go to tab 1',
-  goToTab2: 'Go to tab 2',
-  goToTab3: 'Go to tab 3',
-  goToTab4: 'Go to tab 4',
-  goToTab5: 'Go to tab 5',
-  goToTab6: 'Go to tab 6',
-  goToTab7: 'Go to tab 7',
-  goToTab8: 'Go to tab 8',
-  goToTab9: 'Go to tab 9',
-  toggleSidebar: 'Toggle panels',
-  kidsMode: 'Kids mode',
-  quickCommand: 'Quick command',
-  nextAttention: 'Next waiting or done agent',
-  findInPane: 'Find in terminal',
-  commandPalette: 'Command palette',
-  openSettings: 'Open Settings',
-  reviewDiff: 'Review branch diff'
-}
-
-interface TaskRow {
-  key: number
-  repo: string
-  setup: string
-  copyText: string
-}
-
-interface QuickDraft {
-  key: number
-  id: string
-  label: string
-  preset: string
-  prompt: string
-  model: string
-  effort: Effort | ''
-  cwd: string
-  background: boolean
-  hasInput: boolean
-  inputLabel: string
-  inputPattern: string
-}
-
-const QUICK_ID = /^[A-Za-z0-9_-]{1,40}$/
-const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,99}$/
-
-function toQuickDrafts(commands: readonly QuickCommand[]): QuickDraft[] {
-  return commands.map((c, i) => ({
-    key: i + 1,
-    id: c.id,
-    label: c.label,
-    preset: c.preset,
-    prompt: c.prompt,
-    model: c.model ?? '',
-    effort: c.effort ?? '',
-    cwd: c.cwd ?? '',
-    background: c.background,
-    hasInput: c.input !== undefined,
-    inputLabel: c.input?.label ?? 'Input',
-    inputPattern: c.input?.pattern ?? ''
-  }))
-}
-
-function toTaskRows(tasks: TaskSettings): TaskRow[] {
-  return Object.entries(tasks).map(([repo, s], i) => ({
-    key: i + 1,
-    repo,
-    setup: s.setup ?? '',
-    copyText: s.copy.join('\n')
-  }))
-}
-
-function chordKey(binding: string): string | null {
-  const c = parseChord(binding)
-  if (!c) return null
-  return `${c.meta ? 'M' : ''}${c.ctrl ? 'C' : ''}${c.alt ? 'A' : ''}${c.shift ? 'S' : ''}:${c.code}`
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+    (el) => el.getClientRects().length > 0 && !el.hasAttribute('inert')
+  )
 }
 
 /**
- * Tabbed in-app Settings dialog (Cmd+,). Edits General, Presets, Quick
- * Commands, Item Actions, Tasks, and Keybindings and writes validated updates
- * to ~/.cockpit/config.json through main.
+ * Tabbed in-app Settings studio (Cmd+,). Edits General, Appearance, Presets,
+ * Quick Commands, Item Actions, Tasks, Widgets, and Keybindings, writing
+ * validated updates to ~/.cockpit/config.json through main.
  */
-export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
-  const [tab, setTab] = useState<SettingsTab>('general')
+export function SettingsDialog({
+  config,
+  onClose,
+  initialTab = 'general',
+  onReloadWidgets,
+  onReloadWidget
+}: SettingsDialogProps): React.JSX.Element {
+  const [tab, setTab] = useState<SettingsTab>(initialTab)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+  const [recordingAction, setRecordingAction] = useState<Action | null>(null)
+  const [keyFilter, setKeyFilter] = useState('')
+
+  const dialogRef = useRef<HTMLDivElement>(null)
+  const keepEditingRef = useRef<HTMLButtonElement>(null)
+  const tabRefs = useRef<Partial<Record<SettingsTab, HTMLButtonElement | null>>>({})
 
   // General
   const [editor, setEditor] = useState(config.editor ?? '')
@@ -164,204 +112,110 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
   const [scrollback, setScrollback] = useState(String(config.terminal.scrollback))
   const [copyOnSelect, setCopyOnSelect] = useState(config.terminal.copyOnSelect)
 
-  // Presets
-  const [presets, setPresets] = useState<Preset[]>(() => config.presets.map((p) => ({ ...p })))
+  // Presets (keyed by stable unique uid)
+  const [presets, setPresets] = useState<PresetDraft[]>(() => toPresetDrafts(config.presets))
 
-  // Quick Commands
-  const [quickNextKey, setQuickNextKey] = useState(config.quickCommands.length + 1)
+  // Quick Commands (keyed by stable unique uid)
   const [quickCommands, setQuickCommands] = useState<QuickDraft[]>(() =>
     toQuickDrafts(config.quickCommands)
   )
 
-  // Item Actions
+  // Item Actions (keyed by stable unique uid)
   const [itemKind, setItemKind] = useState<ItemKind>('pr')
-  const [itemActions, setItemActions] = useState<ItemActions>(() => ({
-    pr: config.itemActions.pr.map((a) => ({ ...a })),
-    task: config.itemActions.task.map((a) => ({ ...a })),
-    runItem: config.itemActions.runItem.map((a) => ({ ...a })),
-    file: config.itemActions.file.map((a) => ({ ...a }))
-  }))
+  const [itemActions, setItemActions] = useState<ItemActionsDraft>(() =>
+    toItemActionsDraft(config.itemActions)
+  )
 
-  // Tasks
-  const [taskNextKey, setTaskNextKey] = useState(Object.keys(config.tasks).length + 1)
-  const [taskRows, setTaskRows] = useState<TaskRow[]>(() => toTaskRows(config.tasks))
-  const [detectingKey, setDetectingKey] = useState<number | null>(null)
+  // Tasks (keyed by stable unique uid)
+  const [taskRows, setTaskRows] = useState<TaskRowDraft[]>(() => toTaskRowDrafts(config.tasks))
+  const [detectingUid, setDetectingUid] = useState<string | null>(null)
 
   // Keybindings
   const [keybindings, setKeybindings] = useState<Keybindings>(() => ({ ...config.keybindings }))
 
-  const validationError = useMemo((): string | null => {
-    const sizeNum = Number(fontSize)
-    if (!Number.isFinite(sizeNum) || sizeNum < 6 || sizeNum > 48) {
-      return 'Terminal font size must be between 6 and 48.'
-    }
-    const scrollNum = Number(scrollback)
-    if (!Number.isInteger(scrollNum) || scrollNum < 0 || scrollNum > 100_000) {
-      return 'Scrollback must be a whole number from 0 to 100000.'
-    }
-    if (!projectsDir.trim()) return 'Projects directory cannot be empty.'
-    if (!fontFamily.trim()) return 'Terminal font family cannot be empty.'
+  const draft = useMemo<SettingsDraft>(
+    () => ({
+      editor,
+      projectsDir,
+      fontFamily,
+      fontSize,
+      scrollback,
+      copyOnSelect,
+      presets,
+      quickCommands,
+      itemActions,
+      taskRows,
+      keybindings
+    }),
+    [
+      editor,
+      projectsDir,
+      fontFamily,
+      fontSize,
+      scrollback,
+      copyOnSelect,
+      presets,
+      quickCommands,
+      itemActions,
+      taskRows,
+      keybindings
+    ]
+  )
 
-    const presetIds = new Set<string>()
-    for (const p of presets) {
-      const id = p.id.trim()
-      if (!id || !p.name.trim()) return 'Every preset needs an id and a name.'
-      if (presetIds.has(id)) return `Duplicate preset id "${id}".`
-      presetIds.add(id)
-      if (p.host?.trim() && !validHost(p.host.trim())) {
-        return `Preset "${p.name}" has an invalid SSH host.`
-      }
-    }
+  const isDirty = useMemo(() => isSettingsDraftDirty(config, draft), [config, draft])
+  const showDiscardConfirm = confirmDiscard && isDirty
 
-    const quickIds = new Set<string>()
-    for (const q of quickCommands) {
-      const id = q.id.trim()
-      if (!QUICK_ID.test(id)) {
-        return `Quick command id "${id || '(empty)'}" must use letters, digits, - or _.`
-      }
-      if (quickIds.has(id)) return `Duplicate quick command id "${id}".`
-      quickIds.add(id)
-      if (!q.label.trim() || !q.prompt.trim() || !q.preset.trim()) {
-        return `Quick command "${id}" needs a label, preset, and prompt.`
-      }
-      if (q.model.trim() && !MODEL_RE.test(q.model.trim())) {
-        return `Quick command "${q.label}" has an invalid model name.`
-      }
-      if (q.hasInput && q.inputPattern.trim() && !inputPattern(q.inputPattern.trim())) {
-        return `Quick command "${q.label}" has an invalid regular expression.`
-      }
-    }
+  const duplicates = useMemo(
+    () => findDuplicateKeybindings(keybindings, ACTION_LABELS),
+    [keybindings]
+  )
+  const duplicateActions = useMemo(
+    () => new Set<Action>(duplicates.flatMap((d) => d.actions)),
+    [duplicates]
+  )
+  const validationError = useMemo(() => validateSettingsDraft(draft, ACTION_LABELS), [draft])
 
-    for (const kind of ITEM_KINDS) {
-      for (const a of itemActions[kind]) {
-        if (!a.label.trim() || !a.command.trim()) {
-          return `Every ${ITEM_KIND_LABELS[kind].toLowerCase()} action needs a label and command.`
-        }
-      }
+  // Auto-focus inside the dialog on mount so keystrokes never leak into the terminal behind it.
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    if (document.activeElement instanceof HTMLElement && !dialog.contains(document.activeElement)) {
+      document.activeElement.blur()
     }
+    const activeTabBtn = dialog.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+    const firstFocusable = activeTabBtn ?? getFocusableElements(dialog)[0] ?? dialog
+    firstFocusable.focus()
+  }, [])
 
-    const seenRepos = new Set<string>()
-    for (const row of taskRows) {
-      const repo = row.repo.trim().replace(/\/+$/, '')
-      if (!/^[~/]/.test(repo)) {
-        return `Task repository "${repo || '(empty)'}" must start with ~ or /.`
-      }
-      if (seenRepos.has(repo)) return `Duplicate task repository "${repo}".`
-      seenRepos.add(repo)
-      for (const line of row.copyText.split('\n')) {
-        const p = line.trim().replace(/\/+$/, '')
-        if (p && !isRepoPath(p)) {
-          return `Copy path "${p}" in ${repo} must be relative with no "..".`
-        }
-      }
+  // When the inline unsaved-changes confirmation strip opens, focus the safe default ("Keep editing").
+  useEffect(() => {
+    if (showDiscardConfirm) {
+      keepEditingRef.current?.focus()
     }
+  }, [showDiscardConfirm])
 
-    for (const action of Object.keys(DEFAULT_KEYBINDINGS) as Action[]) {
-      const val = keybindings[action].trim()
-      if (val && !parseChord(val)) {
-        return `Keybinding for "${ACTION_LABELS[action]}" ("${val}") could not be parsed.`
-      }
+  const selectTab = useCallback((next: SettingsTab): void => {
+    setRecordingAction(null)
+    setTab(next)
+  }, [])
+
+  const requestClose = useCallback((): void => {
+    if (saving) return
+    setRecordingAction(null)
+    if (isDirty) {
+      setConfirmDiscard(true)
+      return
     }
-    return null
-  }, [
-    fontSize,
-    scrollback,
-    projectsDir,
-    fontFamily,
-    presets,
-    quickCommands,
-    itemActions,
-    taskRows,
-    keybindings
-  ])
+    onClose()
+  }, [saving, isDirty, onClose])
 
-  const duplicateChords = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (const action of Object.keys(DEFAULT_KEYBINDINGS) as Action[]) {
-      const k = chordKey(keybindings[action].trim())
-      if (k) counts.set(k, (counts.get(k) ?? 0) + 1)
-    }
-    return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([k]) => k))
-  }, [keybindings])
-
-  const save = async (): Promise<void> => {
-    if (saving || validationError) return
+  const save = useCallback(async (): Promise<void> => {
+    if (saving || validationError !== null) return
     setSaving(true)
     setSaveError(null)
-    const tasks: TaskSettings = {}
-    for (const row of taskRows) {
-      const repo = row.repo.trim().replace(/\/+$/, '')
-      const copy = row.copyText
-        .split('\n')
-        .map((l) => l.trim().replace(/\/+$/, ''))
-        .filter((l) => l.length > 0 && isRepoPath(l))
-      const entry: RepoTaskSettings = { copy: [...new Set(copy)] }
-      if (row.setup.trim()) entry.setup = row.setup.trim()
-      tasks[repo] = entry
-    }
-
-    const patch: SettingsPatch = {
-      editor: editor.trim() || null,
-      projectsDir: projectsDir.trim(),
-      terminal: {
-        fontFamily: fontFamily.trim(),
-        fontSize: Number(fontSize),
-        scrollback: Number(scrollback),
-        copyOnSelect
-      },
-      presets: presets.map((p) => {
-        const out: Preset = { id: p.id.trim(), name: p.name.trim(), cwd: p.cwd.trim() || '~' }
-        if (p.command?.trim()) out.command = p.command.trim()
-        if (p.host?.trim()) out.host = p.host.trim()
-        return out
-      }),
-      quickCommands: quickCommands.map((q) => {
-        const out: QuickCommand = {
-          id: q.id.trim(),
-          label: q.label.trim(),
-          preset: q.preset.trim(),
-          prompt: q.prompt.trim(),
-          background: q.background
-        }
-        if (q.model.trim()) out.model = q.model.trim()
-        if (q.effort) out.effort = q.effort
-        if (q.cwd.trim()) out.cwd = q.cwd.trim()
-        if (q.hasInput) {
-          out.input = {
-            label: q.inputLabel.trim() || 'Input',
-            ...(q.inputPattern.trim() ? { pattern: q.inputPattern.trim() } : {})
-          }
-        }
-        return out
-      }),
-      itemActions: {
-        pr: itemActions.pr.map((a) => ({
-          label: a.label.trim(),
-          command: a.command.trim(),
-          ...(a.target ? { target: a.target } : {})
-        })),
-        task: itemActions.task.map((a) => ({
-          label: a.label.trim(),
-          command: a.command.trim(),
-          ...(a.target ? { target: a.target } : {})
-        })),
-        runItem: itemActions.runItem.map((a) => ({
-          label: a.label.trim(),
-          command: a.command.trim(),
-          ...(a.target ? { target: a.target } : {})
-        })),
-        file: itemActions.file.map((a) => ({
-          label: a.label.trim(),
-          command: a.command.trim(),
-          ...(a.target ? { target: a.target } : {})
-        }))
-      },
-      tasks,
-      keybindings: Object.fromEntries(
-        (Object.keys(DEFAULT_KEYBINDINGS) as Action[]).map((a) => [a, keybindings[a].trim()])
-      )
-    }
-
+    setConfirmDiscard(false)
+    setRecordingAction(null)
+    const patch = draftToSettingsPatch(draft)
     try {
       await window.cockpit.config.save(patch)
       onClose()
@@ -369,82 +223,189 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
       setSaveError(String(err))
       setSaving(false)
     }
-  }
+  }, [saving, validationError, draft, onClose])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (recordingAction !== null) return
+
+      if (e.key === 'Tab') {
+        const dialog = dialogRef.current
+        if (!dialog) return
+        const focusables = getFocusableElements(dialog)
+        if (focusables.length === 0) {
+          e.preventDefault()
+          dialog.focus()
+          return
+        }
+        const active = document.activeElement instanceof HTMLElement ? document.activeElement : null
+        const currentIndex = active ? focusables.indexOf(active) : -1
+        const nextIndex = wrapFocusIndex(currentIndex, focusables.length, e.shiftKey)
+        if (nextIndex !== null) {
+          e.preventDefault()
+          focusables[nextIndex]?.focus()
+        }
+        return
+      }
+
       if (e.key === 'Escape' && !saving) {
         e.preventDefault()
-        onClose()
-      } else if (e.metaKey && e.key.toLowerCase() === 's') {
+        if (showDiscardConfirm) {
+          setConfirmDiscard(false)
+        } else {
+          requestClose()
+        }
+        return
+      }
+
+      if (isStrictSaveShortcut(e)) {
         e.preventDefault()
         void save()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  })
+  }, [recordingAction, saving, showDiscardConfirm, requestClose, save])
 
-  const updatePreset = (index: number, patch: Partial<Preset>): void => {
-    setPresets((list) => list.map((p, i) => (i === index ? { ...p, ...patch } : p)))
+  const onTabListKeyDown = (e: React.KeyboardEvent): void => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') {
+      return
+    }
+    e.preventDefault()
+    const currentIdx = TABS.findIndex((t) => t.id === tab)
+    let nextIdx: number
+    if (e.key === 'ArrowRight') nextIdx = (currentIdx + 1) % TABS.length
+    else if (e.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + TABS.length) % TABS.length
+    else if (e.key === 'Home') nextIdx = 0
+    else nextIdx = TABS.length - 1
+    const nextTab = TABS[nextIdx]
+    if (nextTab) {
+      selectTab(nextTab.id)
+      tabRefs.current[nextTab.id]?.focus()
+    }
   }
 
-  const updateQuick = (key: number, patch: Partial<QuickDraft>): void => {
-    setQuickCommands((list) => list.map((q) => (q.key === key ? { ...q, ...patch } : q)))
+  const updatePreset = (uid: string, patch: Partial<PresetDraft>): void => {
+    setPresets((list) => list.map((p) => (p.uid === uid ? { ...p, ...patch } : p)))
   }
 
-  const updateItemAction = (kind: ItemKind, index: number, patch: Partial<ItemAction>): void => {
+  const updateQuick = (uid: string, patch: Partial<QuickDraft>): void => {
+    setQuickCommands((list) => list.map((q) => (q.uid === uid ? { ...q, ...patch } : q)))
+  }
+
+  const updateItemAction = (kind: ItemKind, uid: string, patch: Partial<ItemActionDraft>): void => {
     setItemActions((all) => ({
       ...all,
-      [kind]: all[kind].map((a, i) => (i === index ? { ...a, ...patch } : a))
+      [kind]: all[kind].map((a) => (a.uid === uid ? { ...a, ...patch } : a))
     }))
   }
 
-  const updateTaskRow = (key: number, patch: Partial<TaskRow>): void => {
-    setTaskRows((list) => list.map((r) => (r.key === key ? { ...r, ...patch } : r)))
+  const updateTaskRow = (uid: string, patch: Partial<TaskRowDraft>): void => {
+    setTaskRows((list) => list.map((r) => (r.uid === uid ? { ...r, ...patch } : r)))
   }
 
-  const detectForRow = async (row: TaskRow): Promise<void> => {
-    if (!row.repo.trim() || detectingKey !== null) return
-    setDetectingKey(row.key)
+  const detectForRow = async (row: TaskRowDraft): Promise<void> => {
+    if (!row.repo.trim() || detectingUid !== null) return
+    setDetectingUid(row.uid)
     try {
       const suggestion = await window.cockpit.tasks.detectSetup(row.repo.trim())
       if (suggestion) {
-        updateTaskRow(row.key, {
+        updateTaskRow(row.uid, {
           repo: suggestion.repo,
           ...(suggestion.setup ? { setup: suggestion.setup } : {}),
           ...(suggestion.copy.length > 0 ? { copyText: suggestion.copy.join('\n') } : {})
         })
       }
     } finally {
-      setDetectingKey(null)
+      setDetectingUid(null)
     }
   }
+
+  const visibleActions = useMemo(() => {
+    const q = keyFilter.trim().toLowerCase()
+    const all = Object.keys(DEFAULT_KEYBINDINGS) as Action[]
+    if (!q) return all
+    return all.filter((action) => {
+      const name = ACTION_LABELS[action].toLowerCase()
+      const chord = keybindings[action].toLowerCase()
+      const symbol = (chordLabel(keybindings[action].trim()) ?? '').toLowerCase()
+      return (
+        name.includes(q) ||
+        action.toLowerCase().includes(q) ||
+        chord.includes(q) ||
+        symbol.includes(q)
+      )
+    })
+  }, [keyFilter, keybindings])
 
   return (
     <div
       className="picker-backdrop"
       onMouseDown={() => {
-        if (!saving) onClose()
+        requestClose()
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="secret-prompt settings-dialog"
+        style={{ width: 'min(860px, 94vw)' }}
         role="dialog"
-        aria-label="Settings"
+        aria-modal="true"
+        aria-labelledby="settings-dialog-title"
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="settings-head">
-          <span className="settings-title">Settings</span>
-          <div className="settings-tabs" role="tablist" aria-label="Settings sections">
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              paddingBottom: 10,
+              flex: 'none'
+            }}
+          >
+            <span
+              id="settings-dialog-title"
+              className="settings-title"
+              style={{ paddingBottom: 0 }}
+            >
+              Settings
+            </span>
+            {isDirty && (
+              <span
+                title="Unsaved changes"
+                aria-label="Unsaved changes"
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  background: 'var(--accent)',
+                  display: 'inline-block'
+                }}
+              />
+            )}
+          </div>
+          <div
+            className="settings-tabs"
+            role="tablist"
+            aria-label="Settings sections"
+            onKeyDown={onTabListKeyDown}
+          >
             {TABS.map((t) => (
               <button
                 key={t.id}
+                ref={(el) => {
+                  tabRefs.current[t.id] = el
+                }}
                 type="button"
                 role="tab"
+                id={`settings-tab-${t.id}`}
                 aria-selected={tab === t.id}
+                aria-controls={`settings-panel-${t.id}`}
                 className={tab === t.id ? 'on' : ''}
-                onClick={() => setTab(t.id)}
+                style={{ padding: '6px 9px 10px' }}
+                onClick={() => selectTab(t.id)}
               >
                 {t.label}
               </button>
@@ -452,7 +413,12 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
           </div>
         </div>
 
-        <div className="settings-body">
+        <div
+          className="settings-body"
+          role="tabpanel"
+          id={`settings-panel-${tab}`}
+          aria-labelledby={`settings-tab-${tab}`}
+        >
           {tab === 'general' && (
             <div className="settings-section">
               <div className="settings-field">
@@ -548,6 +514,17 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
             </div>
           )}
 
+          {tab === 'appearance' && (
+            <AppearanceTab
+              config={config}
+              fontFamily={fontFamily}
+              fontSize={fontSize}
+              copyOnSelect={copyOnSelect}
+              onFontSizeChange={setFontSize}
+              onCopyOnSelectChange={setCopyOnSelect}
+            />
+          )}
+
           {tab === 'presets' && (
             <div className="settings-section">
               <div className="settings-toolbar">
@@ -562,10 +539,13 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                     setPresets((list) => [
                       ...list,
                       {
+                        uid: createRowUid('preset'),
+                        locked: false,
                         id: `preset-${String(list.length + 1)}`,
                         name: 'New Preset',
                         command: '',
-                        cwd: projectsDir.trim() || '~'
+                        cwd: projectsDir.trim() || '~',
+                        host: ''
                       }
                     ])
                   }
@@ -573,11 +553,11 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                   + Add preset
                 </button>
               </div>
-              {presets.map((p, i) => {
-                const isShell = p.id === 'shell'
-                const hostInvalid = Boolean(p.host?.trim() && !validHost(p.host.trim()))
+              {presets.map((p) => {
+                const isShell = p.locked
+                const hostInvalid = Boolean(p.host.trim() && !validHost(p.host.trim()))
                 return (
-                  <div className="settings-card" key={`${String(i)}-${isShell ? 'shell' : 'item'}`}>
+                  <div className="settings-card" key={p.uid}>
                     <div className="settings-card-grid">
                       <label className="settings-mini">
                         <span>ID</span>
@@ -586,7 +566,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           spellCheck={false}
                           disabled={isShell}
                           value={p.id}
-                          onChange={(e) => updatePreset(i, { id: e.target.value })}
+                          onChange={(e) => updatePreset(p.uid, { id: e.target.value })}
                         />
                       </label>
                       <label className="settings-mini">
@@ -594,7 +574,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                         <input
                           className="picker-input"
                           value={p.name}
-                          onChange={(e) => updatePreset(i, { name: e.target.value })}
+                          onChange={(e) => updatePreset(p.uid, { name: e.target.value })}
                         />
                       </label>
                       <label className="settings-mini">
@@ -603,8 +583,8 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           className="picker-input settings-mono"
                           spellCheck={false}
                           placeholder="Interactive shell"
-                          value={p.command ?? ''}
-                          onChange={(e) => updatePreset(i, { command: e.target.value })}
+                          value={p.command}
+                          onChange={(e) => updatePreset(p.uid, { command: e.target.value })}
                         />
                       </label>
                       <label className="settings-mini">
@@ -614,7 +594,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           spellCheck={false}
                           placeholder="~"
                           value={p.cwd}
-                          onChange={(e) => updatePreset(i, { cwd: e.target.value })}
+                          onChange={(e) => updatePreset(p.uid, { cwd: e.target.value })}
                         />
                       </label>
                       <label className="settings-mini">
@@ -623,8 +603,8 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           className={`picker-input settings-mono${hostInvalid ? ' invalid' : ''}`}
                           spellCheck={false}
                           placeholder="user@host"
-                          value={p.host ?? ''}
-                          onChange={(e) => updatePreset(i, { host: e.target.value })}
+                          value={p.host}
+                          onChange={(e) => updatePreset(p.uid, { host: e.target.value })}
                         />
                       </label>
                       <div className="settings-card-actions">
@@ -632,7 +612,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           type="button"
                           disabled={isShell}
                           title={isShell ? 'The shell preset is required' : 'Remove preset'}
-                          onClick={() => setPresets((list) => list.filter((_, j) => j !== i))}
+                          onClick={() => setPresets((list) => list.filter((x) => x.uid !== p.uid))}
                         >
                           Remove
                         </button>
@@ -656,13 +636,12 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                   className="settings-add"
                   disabled={quickCommands.length >= MAX_QUICK_COMMANDS}
                   onClick={() => {
-                    const nextKey = quickNextKey
-                    setQuickNextKey(nextKey + 1)
+                    const uid = createRowUid('quick')
                     setQuickCommands((list) => [
                       ...list,
                       {
-                        key: nextKey,
-                        id: `cmd-${String(nextKey)}`,
+                        uid,
+                        id: `cmd-${String(list.length + 1)}`,
                         label: 'New command',
                         preset: presets.find((p) => p.command)?.id ?? presets[0]?.id ?? 'shell',
                         prompt: '',
@@ -688,15 +667,15 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                     q.hasInput && q.inputPattern.trim() && !inputPattern(q.inputPattern.trim())
                   )
                   return (
-                    <div className="settings-card" key={q.key}>
+                    <div className="settings-card" key={q.uid}>
                       <div className="settings-card-grid">
                         <label className="settings-mini">
                           <span>ID</span>
                           <input
-                            className={`picker-input settings-mono${q.id && !QUICK_ID.test(q.id.trim()) ? ' invalid' : ''}`}
+                            className={`picker-input settings-mono${q.id && !QUICK_ID_RE.test(q.id.trim()) ? ' invalid' : ''}`}
                             spellCheck={false}
                             value={q.id}
-                            onChange={(e) => updateQuick(q.key, { id: e.target.value })}
+                            onChange={(e) => updateQuick(q.uid, { id: e.target.value })}
                           />
                         </label>
                         <label className="settings-mini">
@@ -704,7 +683,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           <input
                             className="picker-input"
                             value={q.label}
-                            onChange={(e) => updateQuick(q.key, { label: e.target.value })}
+                            onChange={(e) => updateQuick(q.uid, { label: e.target.value })}
                           />
                         </label>
                         <label className="settings-mini">
@@ -712,10 +691,10 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           <select
                             className="picker-input"
                             value={q.preset}
-                            onChange={(e) => updateQuick(q.key, { preset: e.target.value })}
+                            onChange={(e) => updateQuick(q.uid, { preset: e.target.value })}
                           >
                             {presets.map((p) => (
-                              <option key={p.id} value={p.id}>
+                              <option key={p.uid} value={p.id}>
                                 {p.name} ({p.id})
                               </option>
                             ))}
@@ -731,7 +710,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                             spellCheck={false}
                             placeholder="opus, gpt-5.5"
                             value={q.model}
-                            onChange={(e) => updateQuick(q.key, { model: e.target.value })}
+                            onChange={(e) => updateQuick(q.uid, { model: e.target.value })}
                           />
                         </label>
                         <label className="settings-mini">
@@ -740,7 +719,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                             className="picker-input"
                             value={q.effort}
                             onChange={(e) =>
-                              updateQuick(q.key, { effort: e.target.value as Effort | '' })
+                              updateQuick(q.uid, { effort: e.target.value as Effort | '' })
                             }
                           >
                             <option value="">Default</option>
@@ -758,7 +737,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                             spellCheck={false}
                             placeholder="Preset default"
                             value={q.cwd}
-                            onChange={(e) => updateQuick(q.key, { cwd: e.target.value })}
+                            onChange={(e) => updateQuick(q.uid, { cwd: e.target.value })}
                           />
                         </label>
                       </div>
@@ -770,7 +749,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           spellCheck={false}
                           placeholder="/standup or /approve-ship {input}"
                           value={q.prompt}
-                          onChange={(e) => updateQuick(q.key, { prompt: e.target.value })}
+                          onChange={(e) => updateQuick(q.uid, { prompt: e.target.value })}
                         />
                       </label>
                       <div className="settings-inline-row">
@@ -778,7 +757,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           <input
                             type="checkbox"
                             checked={q.background}
-                            onChange={(e) => updateQuick(q.key, { background: e.target.checked })}
+                            onChange={(e) => updateQuick(q.uid, { background: e.target.checked })}
                           />
                           <span>Run in background</span>
                         </label>
@@ -786,7 +765,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           <input
                             type="checkbox"
                             checked={q.hasInput}
-                            onChange={(e) => updateQuick(q.key, { hasInput: e.target.checked })}
+                            onChange={(e) => updateQuick(q.uid, { hasInput: e.target.checked })}
                           />
                           <span>Prompt for input</span>
                         </label>
@@ -794,7 +773,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           type="button"
                           className="settings-remove-inline"
                           onClick={() =>
-                            setQuickCommands((list) => list.filter((x) => x.key !== q.key))
+                            setQuickCommands((list) => list.filter((x) => x.uid !== q.uid))
                           }
                         >
                           Remove
@@ -808,7 +787,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                               className="picker-input"
                               placeholder="Slack link"
                               value={q.inputLabel}
-                              onChange={(e) => updateQuick(q.key, { inputLabel: e.target.value })}
+                              onChange={(e) => updateQuick(q.uid, { inputLabel: e.target.value })}
                             />
                           </label>
                           <label className="settings-mini">
@@ -818,7 +797,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                               spellCheck={false}
                               placeholder="^https://"
                               value={q.inputPattern}
-                              onChange={(e) => updateQuick(q.key, { inputPattern: e.target.value })}
+                              onChange={(e) => updateQuick(q.uid, { inputPattern: e.target.value })}
                             />
                           </label>
                         </div>
@@ -854,7 +833,14 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                   onClick={() =>
                     setItemActions((all) => ({
                       ...all,
-                      [itemKind]: [...all[itemKind], { label: 'New action', command: '' }]
+                      [itemKind]: [
+                        ...all[itemKind],
+                        {
+                          uid: createRowUid(`item-${itemKind}`),
+                          label: 'New action',
+                          command: ''
+                        }
+                      ]
                     }))
                   }
                 >
@@ -872,15 +858,17 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                   No right-click actions for {ITEM_KIND_LABELS[itemKind].toLowerCase()}.
                 </p>
               ) : (
-                itemActions[itemKind].map((a, i) => (
-                  <div className="settings-card" key={`${itemKind}-${String(i)}`}>
+                itemActions[itemKind].map((a) => (
+                  <div className="settings-card" key={a.uid}>
                     <div className="settings-item-action-row">
                       <label className="settings-mini">
                         <span>Label</span>
                         <input
                           className="picker-input"
                           value={a.label}
-                          onChange={(e) => updateItemAction(itemKind, i, { label: e.target.value })}
+                          onChange={(e) =>
+                            updateItemAction(itemKind, a.uid, { label: e.target.value })
+                          }
                         />
                       </label>
                       <label className="settings-mini">
@@ -891,7 +879,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           placeholder="/code-review"
                           value={a.command}
                           onChange={(e) =>
-                            updateItemAction(itemKind, i, { command: e.target.value })
+                            updateItemAction(itemKind, a.uid, { command: e.target.value })
                           }
                         />
                       </label>
@@ -902,7 +890,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           value={a.target ?? ''}
                           onChange={(e) => {
                             const val = e.target.value as ActionTarget | ''
-                            updateItemAction(itemKind, i, {
+                            updateItemAction(itemKind, a.uid, {
                               target: val || undefined
                             })
                           }}
@@ -921,7 +909,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           onClick={() =>
                             setItemActions((all) => ({
                               ...all,
-                              [itemKind]: all[itemKind].filter((_, j) => j !== i)
+                              [itemKind]: all[itemKind].filter((x) => x.uid !== a.uid)
                             }))
                           }
                         >
@@ -946,12 +934,10 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                   type="button"
                   className="settings-add"
                   onClick={() => {
-                    const nextKey = taskNextKey
-                    setTaskNextKey(nextKey + 1)
                     setTaskRows((list) => [
                       ...list,
                       {
-                        key: nextKey,
+                        uid: createRowUid('task'),
                         repo: `${projectsDir.trim().replace(/\/+$/, '') || '~/dev'}/`,
                         setup: '',
                         copyText: ''
@@ -969,7 +955,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                 </p>
               ) : (
                 taskRows.map((row) => (
-                  <div className="settings-card" key={row.key}>
+                  <div className="settings-card" key={row.uid}>
                     <div className="settings-row-2">
                       <label className="settings-mini">
                         <span>Repository path</span>
@@ -978,7 +964,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           spellCheck={false}
                           placeholder="~/dev/cockpit"
                           value={row.repo}
-                          onChange={(e) => updateTaskRow(row.key, { repo: e.target.value })}
+                          onChange={(e) => updateTaskRow(row.uid, { repo: e.target.value })}
                         />
                       </label>
                       <label className="settings-mini">
@@ -988,7 +974,7 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                           spellCheck={false}
                           placeholder="bun install"
                           value={row.setup}
-                          onChange={(e) => updateTaskRow(row.key, { setup: e.target.value })}
+                          onChange={(e) => updateTaskRow(row.uid, { setup: e.target.value })}
                         />
                       </label>
                     </div>
@@ -1000,21 +986,21 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
                         spellCheck={false}
                         placeholder={'.env\n.env.local'}
                         value={row.copyText}
-                        onChange={(e) => updateTaskRow(row.key, { copyText: e.target.value })}
+                        onChange={(e) => updateTaskRow(row.uid, { copyText: e.target.value })}
                       />
                     </label>
                     <div className="settings-inline-row">
                       <button
                         type="button"
-                        disabled={!row.repo.trim() || detectingKey !== null}
+                        disabled={!row.repo.trim() || detectingUid !== null}
                         onClick={() => void detectForRow(row)}
                       >
-                        {detectingKey === row.key ? 'Detecting…' : 'Auto-detect'}
+                        {detectingUid === row.uid ? 'Detecting…' : 'Auto-detect'}
                       </button>
                       <button
                         type="button"
                         className="settings-remove-inline"
-                        onClick={() => setTaskRows((list) => list.filter((r) => r.key !== row.key))}
+                        onClick={() => setTaskRows((list) => list.filter((r) => r.uid !== row.uid))}
                       >
                         Remove
                       </button>
@@ -1025,78 +1011,177 @@ export function SettingsDialog({ config, onClose }: Props): React.JSX.Element {
             </div>
           )}
 
+          {tab === 'widgets' && (
+            <WidgetsTab onReloadWidgets={onReloadWidgets} onReloadWidget={onReloadWidget} />
+          )}
+
           {tab === 'keybindings' && (
             <div className="settings-section">
               <div className="settings-toolbar">
                 <span className="settings-help">
-                  Use <code>Cmd</code>, <code>Ctrl</code>, <code>Alt</code>, <code>Shift</code> +
-                  key (e.g. <code>Cmd+Shift+D</code>). Clear a field to unbind.
+                  Click <strong>Record</strong> and press a chord (e.g. <code>Cmd+Shift+G</code>),
+                  or edit directly. Clear to unbind; Esc cancels recording.
                 </span>
                 <button
                   type="button"
                   className="settings-add"
-                  onClick={() => setKeybindings({ ...DEFAULT_KEYBINDINGS })}
+                  onClick={() => {
+                    setRecordingAction(null)
+                    setKeybindings({ ...DEFAULT_KEYBINDINGS })
+                  }}
                 >
                   Reset all defaults
                 </button>
               </div>
+
+              <input
+                className="picker-input"
+                aria-label="Filter keybindings"
+                placeholder="Filter actions or shortcuts…"
+                spellCheck={false}
+                value={keyFilter}
+                onChange={(e) => setKeyFilter(e.target.value)}
+              />
+
+              {duplicates.length > 0 && (
+                <div
+                  role="alert"
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 4,
+                    padding: '8px 10px',
+                    borderRadius: 'var(--radius)',
+                    border: '1px solid var(--danger)',
+                    background: 'color-mix(in srgb, var(--danger) 12%, var(--bg))',
+                    color: 'var(--danger)',
+                    fontSize: 11
+                  }}
+                >
+                  <strong>Resolve duplicate keybindings before saving:</strong>
+                  {duplicates.map((dup) => (
+                    <span key={dup.key}>
+                      <code className="settings-mono" style={{ color: 'var(--fg)' }}>
+                        {dup.label}
+                      </code>{' '}
+                      is assigned to {dup.actionNames.map((n) => `"${n}"`).join(', ')}.
+                    </span>
+                  ))}
+                </div>
+              )}
+
               <div className="settings-keys">
-                {(Object.keys(DEFAULT_KEYBINDINGS) as Action[]).map((action) => {
-                  const val = keybindings[action]
-                  const trimmed = val.trim()
-                  const label = trimmed ? chordLabel(trimmed) : null
-                  const invalid = Boolean(trimmed && !label)
-                  const k = trimmed ? chordKey(trimmed) : null
-                  const dup = Boolean(k && duplicateChords.has(k))
-                  const isDefault = trimmed === DEFAULT_KEYBINDINGS[action]
-                  return (
-                    <div className="settings-key-row" key={action}>
-                      <span className="settings-key-name">{ACTION_LABELS[action]}</span>
-                      <input
-                        className={`picker-input settings-mono${invalid ? ' invalid' : ''}`}
-                        spellCheck={false}
-                        aria-label={ACTION_LABELS[action]}
-                        placeholder="Unbound"
-                        value={val}
-                        onChange={(e) =>
-                          setKeybindings((prev) => ({ ...prev, [action]: e.target.value }))
-                        }
-                      />
-                      <span
-                        className={`settings-key-badge${invalid ? ' invalid' : dup ? ' warn' : ''}`}
+                {visibleActions.length === 0 ? (
+                  <p className="settings-empty">No keybindings match &ldquo;{keyFilter}&rdquo;.</p>
+                ) : (
+                  visibleActions.map((action) => {
+                    const val = keybindings[action]
+                    const trimmed = val.trim()
+                    const label = trimmed ? chordLabel(trimmed) : null
+                    const invalid = Boolean(trimmed && !label)
+                    const dup = duplicateActions.has(action)
+                    const isDefault = trimmed === DEFAULT_KEYBINDINGS[action]
+                    return (
+                      <div
+                        className="settings-key-row"
+                        key={action}
+                        style={{
+                          gridTemplateColumns:
+                            'minmax(160px, 1.05fr) minmax(260px, 1.6fr) 92px auto'
+                        }}
                       >
-                        {invalid ? 'Invalid' : dup ? `${label ?? ''} (dup)` : (label ?? 'Unbound')}
-                      </span>
-                      <button
-                        type="button"
-                        className="settings-key-reset"
-                        disabled={isDefault}
-                        title={`Reset to ${DEFAULT_KEYBINDINGS[action]}`}
-                        onClick={() =>
-                          setKeybindings((prev) => ({
-                            ...prev,
-                            [action]: DEFAULT_KEYBINDINGS[action]
-                          }))
-                        }
-                      >
-                        Reset
-                      </button>
-                    </div>
-                  )
-                })}
+                        <span className="settings-key-name">{ACTION_LABELS[action]}</span>
+                        <KeyRecorder
+                          actionLabel={ACTION_LABELS[action]}
+                          value={val}
+                          invalid={invalid}
+                          duplicate={dup}
+                          recording={recordingAction === action}
+                          onRecordingChange={(active) => setRecordingAction(active ? action : null)}
+                          onChange={(next) =>
+                            setKeybindings((prev) => ({ ...prev, [action]: next }))
+                          }
+                        />
+                        <span
+                          className={`settings-key-badge${invalid ? ' invalid' : dup ? ' warn' : ''}`}
+                        >
+                          {invalid
+                            ? 'Invalid'
+                            : dup
+                              ? `${label ?? ''} (dup)`
+                              : (label ?? 'Unbound')}
+                        </span>
+                        <button
+                          type="button"
+                          className="settings-key-reset"
+                          disabled={isDefault}
+                          title={`Reset to ${DEFAULT_KEYBINDINGS[action]}`}
+                          onClick={() => {
+                            if (recordingAction === action) setRecordingAction(null)
+                            setKeybindings((prev) => ({
+                              ...prev,
+                              [action]: DEFAULT_KEYBINDINGS[action]
+                            }))
+                          }}
+                        >
+                          Reset
+                        </button>
+                      </div>
+                    )
+                  })
+                )}
               </div>
             </div>
           )}
         </div>
 
+        {showDiscardConfirm && (
+          <div
+            role="alert"
+            aria-live="assertive"
+            style={{
+              flex: 'none',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              padding: '8px 16px',
+              borderTop: '1px solid color-mix(in srgb, var(--yellow) 55%, var(--border))',
+              background: 'color-mix(in srgb, var(--yellow) 12%, var(--bg-raised))',
+              color: 'var(--fg)',
+              fontSize: 12
+            }}
+          >
+            <span>You have unsaved changes — discard them?</span>
+            <div className="secret-actions">
+              <button ref={keepEditingRef} type="button" onClick={() => setConfirmDiscard(false)}>
+                Keep editing
+              </button>
+              <button
+                type="button"
+                style={{
+                  borderColor: 'var(--danger)',
+                  color: 'var(--danger)',
+                  background: 'color-mix(in srgb, var(--danger) 14%, var(--bg-hover))'
+                }}
+                onClick={onClose}
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="settings-foot">
           <span className={`settings-status${validationError || saveError ? ' error' : ''}`}>
             {saveError ??
               validationError ??
-              'Changes save to ~/.cockpit/config.json and apply immediately.'}
+              (isDirty
+                ? 'Unsaved changes — press Cmd+S or click Save to apply.'
+                : 'Changes save to ~/.cockpit/config.json and apply immediately.')}
           </span>
           <div className="secret-actions">
-            <button type="button" disabled={saving} onClick={onClose}>
+            <button type="button" disabled={saving} onClick={requestClose}>
               Cancel
             </button>
             <button

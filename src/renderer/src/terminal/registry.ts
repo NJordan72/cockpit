@@ -31,12 +31,14 @@ declare global {
   }
 }
 
-window.__cockpitDebug = {
-  ids: () => [...terminals.keys()],
-  screen: screenText,
-  size: (id) => {
-    const t = terminals.get(id)
-    return t ? { cols: t.cols, rows: t.rows } : null
-  },
-  selectAll: (id) => terminals.get(id)?.selectAll()
+if (typeof window !== 'undefined') {
+  window.__cockpitDebug = {
+    ids: () => [...terminals.keys()],
+    screen: screenText,
+    size: (id) => {
+      const t = terminals.get(id)
+      return t ? { cols: t.cols, rows: t.rows } : null
+    },
+    selectAll: (id) => terminals.get(id)?.selectAll()
+  }
 }

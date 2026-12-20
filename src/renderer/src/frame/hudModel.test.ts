@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'bun:test'
 import {
+  annunciatorRect,
   annunciators,
+  annunciatorTooltip,
   attitudeAt,
+  blipDisplayName,
+  blipHitRect,
+  blipLabel,
   blips,
+  blipTooltip,
   formatTokens,
   headingLabel,
   headingTicks,
@@ -76,7 +82,7 @@ describe('traffic', () => {
     ...extra
   })
 
-  it('shows agent panes only, named for their folder, with their context size', () => {
+  it('shows agent panes only, named for their folder, with their context size and tooltip', () => {
     expect(
       blips([
         session('api', { tokens: 42_300, status: 'working' }),
@@ -84,15 +90,136 @@ describe('traffic', () => {
         session('a-very-long-project-name')
       ])
     ).toEqual([
-      { id: 'api', status: 'working', label: 'api', tag: '42k', focused: false },
+      {
+        id: 'api',
+        paneId: 'api',
+        status: 'working',
+        label: 'api',
+        displayName: 'api',
+        tag: '42k',
+        contextPercent: 21,
+        tooltip: 'api — working · 42k (21%) · Click to focus',
+        focused: false
+      },
       {
         id: 'a-very-long-project-name',
+        paneId: 'a-very-long-project-name',
         status: 'idle',
         label: 'a-very-long…',
+        displayName: 'a-very-long-project-name',
         tag: null,
+        contextPercent: null,
+        tooltip: 'a-very-long-project-name — idle · Click to focus',
         focused: false
       }
     ])
+  })
+
+  it('prefers renamed tab or background run name and includes needs-input message in tooltips', () => {
+    const [renamed, bg, preset] = blips([
+      session('p1', {
+        name: 'Claude Code',
+        tabName: 'Fix auth bug',
+        status: 'needs-input',
+        tokens: 170_000,
+        message: 'Approve bun test?'
+      }),
+      session('p2', {
+        name: 'Claude Code',
+        background: { label: 'Review PR' },
+        status: 'working',
+        focused: true
+      }),
+      session('p3', {
+        name: 'Codex',
+        cwd: '~/dev/cockpit',
+        status: 'done',
+        tokens: 500_000,
+        contextLimit: 1_000_000
+      })
+    ])
+    expect(renamed).toMatchObject({
+      paneId: 'p1',
+      label: 'Fix auth bug',
+      displayName: 'Fix auth bug',
+      contextPercent: 85,
+      tooltip: 'Fix auth bug — needs input · 170k (85%) · Approve bun test? · Click to focus'
+    })
+    expect(bg).toMatchObject({
+      paneId: 'p2',
+      label: 'Review PR',
+      displayName: 'Review PR',
+      tooltip: 'Review PR — working · Focused'
+    })
+    expect(preset).toMatchObject({
+      paneId: 'p3',
+      label: 'cockpit',
+      displayName: 'Codex · cockpit',
+      contextPercent: 50,
+      tooltip: 'Codex · cockpit — done · 500k (50%) · Click to focus'
+    })
+    expect(blipDisplayName(session('x', { name: 'Claude', cwd: '~/dev/app' }))).toBe('Claude · app')
+    expect(blipLabel(session('x', { tabName: '   ' }))).toBe('x')
+    expect(
+      blipTooltip({
+        displayName: 'app',
+        status: 'idle',
+        tag: '10k',
+        contextPercent: null,
+        focused: false
+      })
+    ).toBe('app — idle · 10k · Click to focus')
+  })
+
+  it('sizes blip context percentage to the session model (1M vs 200k)', () => {
+    const [opus1m, sonnet200k, over200k] = blips([
+      session('opus', { tokens: 545_000, model: 'claude-opus-5-5', status: 'working' }),
+      session('old', { tokens: 100_000, model: 'claude-sonnet-4-5-20250929', status: 'idle' }),
+      session('wide', { tokens: 350_000, model: null, status: 'working' })
+    ])
+    expect(opus1m).toMatchObject({
+      tag: '545k',
+      contextPercent: 55,
+      tooltip: 'opus — working · 545k (55%) · Click to focus'
+    })
+    expect(sonnet200k).toMatchObject({
+      tag: '100k',
+      contextPercent: 50,
+      tooltip: 'old — idle · 100k (50%) · Click to focus'
+    })
+    expect(over200k).toMatchObject({
+      tag: '350k',
+      contextPercent: 35,
+      tooltip: 'wide — working · 350k (35%) · Click to focus'
+    })
+  })
+
+  it('formats annunciator tooltips and computes non-overlapping interactive hit rects', () => {
+    const [work, input, done] = annunciators([
+      session('a', { status: 'working' }),
+      session('b', { status: 'needs-input' })
+    ])
+    expect(work && annunciatorTooltip(work)).toBe('1 session working')
+    expect(input && annunciatorTooltip(input)).toBe(
+      '1 session waiting for input — click to jump to next'
+    )
+    expect(done && annunciatorTooltip(done)).toBe('No sessions done')
+    expect(annunciatorTooltip({ id: 'needs-input', label: 'INPUT', count: 3 })).toBe(
+      '3 sessions waiting for input — click to jump to next'
+    )
+
+    const m = hudMetrics(1000, 180)
+    const slots = planTraffic(2, m, 1000).xs
+    const leftHit = blipHitRect(slots[0] ?? 0, m)
+    const rightHit = blipHitRect(slots[1] ?? 0, m)
+    expect(leftHit.width).toBeGreaterThan(0)
+    expect(leftHit.height).toBeGreaterThan(0)
+    expect(leftHit.x + leftHit.width).toBeLessThan(rightHit.x)
+
+    const a0 = annunciatorRect(0, m, 180)
+    const a1 = annunciatorRect(1, m, 180)
+    expect(a0.x + a0.width).toBeLessThan(a1.x)
+    expect(a1.y + a1.height).toBeLessThanOrEqual(180)
   })
 
   it('alternates slots right and left of the center, as many as fit', () => {
