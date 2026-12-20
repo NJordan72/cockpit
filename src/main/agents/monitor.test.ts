@@ -534,7 +534,8 @@ describe('AgentMonitor', () => {
     expect(monitor.status('rem-1')).toMatchObject({
       status: 'done',
       title: 'Deploy pipeline fix',
-      tokens: 2600
+      tokens: 2600,
+      model: 'claude-sonnet-4-6'
     })
     expect(changed).toContain('rem-1')
   })
@@ -592,7 +593,8 @@ describe('AgentMonitor', () => {
 
     expect(monitor.status('rem-2')).toMatchObject({
       title: 'Fresh session',
-      tokens: null
+      tokens: null,
+      model: null
     })
   })
 
