@@ -4,7 +4,7 @@ import {
   moveSelection,
   parseRemoteCwd,
   rankSshHosts,
-  validHost,
+  resolveRemoteHost,
   validRemoteDir,
   type Preset,
   type SshHostEntry
@@ -145,9 +145,7 @@ export function Launcher({
     if (agent && item) onLaunch(agent.id, item.path)
   }
 
-  const effectiveRemoteHost = validHost(hostQuery.trim())
-    ? hostQuery.trim()
-    : (hostOptions[clampedHostSelected]?.host ?? '')
+  const effectiveRemoteHost = resolveRemoteHost(hostQuery, hostOptions, clampedHostSelected)
   const canLaunchRemote = Boolean(agent && effectiveRemoteHost && validRemoteDir(remoteDir))
 
   const launchRemote = (hostOverride?: string): void => {
@@ -174,9 +172,7 @@ export function Launcher({
             if (canLaunchRemote) launchRemote()
             else inputRef.current?.focus()
           } else {
-            const picked =
-              hostOptions[clampedHostSelected]?.host ??
-              (validHost(hostQuery.trim()) ? hostQuery.trim() : '')
+            const picked = resolveRemoteHost(hostQuery, hostOptions, clampedHostSelected)
             if (!picked) break
             if (picked !== hostQuery.trim()) {
               setHostQuery(picked)

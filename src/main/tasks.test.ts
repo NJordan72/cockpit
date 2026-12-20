@@ -772,4 +772,86 @@ describe('TaskStore guided cleanup (#50)', () => {
     expect(git(repo, 'branch', '--list', 'main')).toContain('main')
     expect(git(repo, 'branch', '--list', 'feat/unmerged-direct')).toContain('feat/unmerged-direct')
   }, 30_000)
+
+  it('re-checks external process occupancy and rejects worktree branch mismatches during cleanUpCandidates', async () => {
+    const externalActive = new Set<string>()
+    const tasks = store(undefined, {
+      activeProcessCwds: () => Promise.resolve(externalActive)
+    })
+
+    // 1. Clean merged external worktree, then an external process enters it AFTER scan.
+    const extWt = path.join(tmp, 'ext-toctou')
+    git(repo, 'worktree', 'add', '-q', '-b', 'feat/ext-toctou', extWt, 'origin/main')
+    commit(extWt, 'ext.txt', 'e\n')
+    git(extWt, 'push', '-q', 'origin', 'feat/ext-toctou')
+    const merger = path.join(tmp, 'merger3')
+    git(tmp, 'clone', '-q', origin, merger)
+    git(merger, 'merge', '--no-ff', '-qm', 'merge ext', 'origin/feat/ext-toctou')
+    git(merger, 'push', '-q', 'origin', 'main')
+    git(repo, 'fetch', '-q', 'origin')
+
+    // 2. Clean merged Cockpit worktree whose checked-out branch switches AFTER scan.
+    const swWt = await tasks.create({ repo, branch: 'feat/switched' })
+    if (!swWt.ok) throw new Error(swWt.error)
+    commit(swWt.path, 'sw.txt', 'sw\n')
+    git(swWt.path, 'push', '-q', 'origin', 'feat/switched')
+    git(merger, 'fetch', '-q', 'origin')
+    git(merger, 'merge', '--no-ff', '-qm', 'merge sw', 'origin/feat/switched')
+    git(merger, 'push', '-q', 'origin', 'main')
+    git(repo, 'fetch', '-q', 'origin')
+
+    // Create an unmerged branch to ensure a mismatched/switched branch is never deleted.
+    git(repo, 'branch', 'feat/keep-me', 'origin/main')
+
+    const later = Date.now() + NON_COCKPIT_IDLE_MS + 60_000
+    const found = await tasks.listCleanupCandidates([repo], [], { now: later })
+    const extCandidate = found.find((c) => c.branch === 'feat/ext-toctou')
+    const swCandidate = found.find((c) => c.branch === 'feat/switched')
+    if (!extCandidate || !swCandidate) throw new Error('expected cleanup candidates')
+
+    // External process enters extWt AFTER scan!
+    externalActive.add(path.join(extWt, 'sub'))
+    // swWt switches to feat/keep-me AFTER scan!
+    git(swWt.path, 'checkout', '-q', 'feat/keep-me')
+
+    const res = await tasks.cleanUpCandidates([
+      {
+        id: extCandidate.id,
+        kind: extCandidate.kind,
+        repo: extCandidate.repo,
+        path: extCandidate.path,
+        branch: extCandidate.branch,
+        deleteBranch: true
+      },
+      {
+        id: swCandidate.id,
+        kind: swCandidate.kind,
+        repo: swCandidate.repo,
+        path: swCandidate.path,
+        branch: swCandidate.branch,
+        deleteBranch: true
+      },
+      // Also verify caller-supplied branch mismatch on a direct call is rejected.
+      {
+        id: 'direct-mismatch',
+        kind: 'worktree',
+        repo,
+        path: swWt.path,
+        branch: 'feat/switched',
+        deleteBranch: true
+      }
+    ])
+
+    expect(res.removed).toBe(0)
+    expect(res.failed).toBe(3)
+    expect(res.results.map((r) => r.error)).toEqual([
+      'Worktree has an active process',
+      'Worktree branch changed since scan',
+      'Worktree branch changed since scan'
+    ])
+    expect(fs.existsSync(extWt)).toBe(true)
+    expect(fs.existsSync(swWt.path)).toBe(true)
+    expect(git(repo, 'branch', '--list', 'feat/keep-me')).toContain('feat/keep-me')
+    expect(git(repo, 'branch', '--list', 'feat/switched')).toContain('feat/switched')
+  }, 30_000)
 })

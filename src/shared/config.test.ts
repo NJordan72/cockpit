@@ -20,6 +20,7 @@ import {
   pushRecentPage,
   rankSshHosts,
   readSidebar,
+  resolveRemoteHost,
   SIDEBAR_MAX_WIDTH,
   terminalFontStack,
   validHost,
@@ -953,11 +954,24 @@ describe('SSH host and remote target helpers (#64)', () => {
       { host: 'devbox', label: 'devbox', detail: 'nick@10.0.1.5:2222', tag: 'preset' },
       { host: 'gpu', label: 'gpu', detail: 'ml@gpu.internal', tag: 'ssh' }
     ])
-    expect(rankSshHosts('ml@', hosts)).toEqual([
-      { host: 'ml@', label: 'ml@', detail: 'Custom SSH host', tag: 'custom' },
-      { host: 'gpu', label: 'gpu', detail: 'ml@gpu.internal', tag: 'ssh' }
+    // Prefix filter highlights matching discovered hosts BEFORE the custom fallback.
+    const devMatches = rankSshHosts('dev', hosts)
+    expect(devMatches).toEqual([
+      { host: 'devbox', label: 'devbox', detail: 'nick@10.0.1.5:2222', tag: 'ssh' },
+      { host: 'dev', label: 'dev', detail: 'Custom SSH host', tag: 'custom' }
     ])
-    expect(rankSshHosts('ubuntu@10.1.2.3', hosts)).toEqual([
+    expect(resolveRemoteHost('dev', devMatches, 0)).toBe('devbox')
+    expect(resolveRemoteHost('dev', devMatches, 1)).toBe('dev')
+
+    const mlMatches = rankSshHosts('ml@', hosts)
+    expect(mlMatches).toEqual([
+      { host: 'gpu', label: 'gpu', detail: 'ml@gpu.internal', tag: 'ssh' },
+      { host: 'ml@', label: 'ml@', detail: 'Custom SSH host', tag: 'custom' }
+    ])
+    expect(resolveRemoteHost('ml@', mlMatches, 0)).toBe('gpu')
+
+    const customOnly = rankSshHosts('ubuntu@10.1.2.3', hosts)
+    expect(customOnly).toEqual([
       {
         host: 'ubuntu@10.1.2.3',
         label: 'ubuntu@10.1.2.3',
@@ -965,8 +979,10 @@ describe('SSH host and remote target helpers (#64)', () => {
         tag: 'custom'
       }
     ])
+    expect(resolveRemoteHost('ubuntu@10.1.2.3', customOnly, 0)).toBe('ubuntu@10.1.2.3')
     // Invalid host strings are not offered as custom hosts.
     expect(rankSshHosts('bad host name', hosts)).toEqual([])
+    expect(resolveRemoteHost('bad host name', [], 0)).toBe('')
 
     // Keyboard navigation never clamps to -1 on an empty list.
     expect(moveSelection(0, 1, 0)).toBe(0)

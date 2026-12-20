@@ -876,6 +876,14 @@ export class TaskStore {
       const root = await this.root()
       const gh = this.opts.gh ?? runGh
       const activeAbs = await normalizePathSet(activeCwds)
+      let externalAbs: string[] | null = null
+      const getExternalCwds = async (): Promise<string[]> => {
+        if (externalAbs !== null) return externalAbs
+        const readExternal = this.opts.activeProcessCwds ?? readActiveProcessCwds
+        const raw = await readExternal().catch(() => new Set<string>())
+        externalAbs = await normalizePathSet(raw)
+        return externalAbs
+      }
       const order: Record<CleanupSelection['kind'], number> = {
         'prunable-worktree': 0,
         worktree: 1,
@@ -930,6 +938,7 @@ export class TaskStore {
           }
           prunedRepos.add(mainAbs)
           touchedRepos.add(mainAbs)
+          this.verifiedCleanup.delete(item.id)
           results.push({ id: item.id, ok: true })
           continue
         }
@@ -954,6 +963,20 @@ export class TaskStore {
           }
           if (activeAbs.some((cwd) => pathContains(wtAbs, cwd))) {
             fail('Worktree has an active terminal')
+            continue
+          }
+          if (classifyWorktreeOrigin(wtAbs, root, mainAbs) !== 'cockpit') {
+            const ext = await getExternalCwds()
+            if (ext.some((cwd) => pathContains(wtAbs, cwd))) {
+              fail('Worktree has an active process')
+              continue
+            }
+          }
+          if (
+            (item.branch && wtEntry.branch !== item.branch) ||
+            (verified?.branch && wtEntry.branch !== verified.branch)
+          ) {
+            fail('Worktree branch changed since scan')
             continue
           }
           const status = await git(wtAbs, [
@@ -997,7 +1020,7 @@ export class TaskStore {
             fail(firstLine(removed.stderr) || 'git worktree remove failed')
             continue
           }
-          const branchToDelete = item.deleteBranch ? (item.branch ?? wtEntry.branch) : null
+          const branchToDelete = item.deleteBranch ? wtEntry.branch : null
           if (branchToDelete && !isProtectedBranch(branchToDelete, defBranchName, mainWt.branch)) {
             await git(mainAbs, ['branch', '-D', branchToDelete])
           }
@@ -1006,6 +1029,7 @@ export class TaskStore {
           }
           this.prs.delete(wtAbs)
           this.setups.delete(wtAbs)
+          this.verifiedCleanup.delete(item.id)
           touchedRepos.add(mainAbs)
           results.push({ id: item.id, ok: true })
           continue
@@ -1053,6 +1077,7 @@ export class TaskStore {
           fail(firstLine(del.stderr) || `git branch -D ${branch} failed`)
           continue
         }
+        this.verifiedCleanup.delete(item.id)
         touchedRepos.add(mainAbs)
         results.push({ id: item.id, ok: true })
       }

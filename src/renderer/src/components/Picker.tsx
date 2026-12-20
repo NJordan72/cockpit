@@ -4,7 +4,7 @@ import {
   moveSelection,
   parseRemoteCwd,
   rankSshHosts,
-  validHost,
+  resolveRemoteHost,
   validRemoteDir,
   type Preset,
   type RecentPage,
@@ -167,9 +167,7 @@ export function Picker({
     else if (preset) onSubmit(preset.id, item.key)
   }
 
-  const effectiveRemoteHost = validHost(hostQuery.trim())
-    ? hostQuery.trim()
-    : (hostOptions[clampedHostSelected]?.host ?? '')
+  const effectiveRemoteHost = resolveRemoteHost(hostQuery, hostOptions, clampedHostSelected)
   const canSubmitRemote = Boolean(
     preset && !web && effectiveRemoteHost && validRemoteDir(remoteDir)
   )
@@ -222,9 +220,7 @@ export function Picker({
             if (canSubmitRemote) submitRemote()
             else inputRef.current?.focus()
           } else {
-            const picked =
-              hostOptions[clampedHostSelected]?.host ??
-              (validHost(hostQuery.trim()) ? hostQuery.trim() : '')
+            const picked = resolveRemoteHost(hostQuery, hostOptions, clampedHostSelected)
             if (!picked) break
             if (picked !== hostQuery.trim()) {
               setHostQuery(picked)

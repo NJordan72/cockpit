@@ -177,9 +177,27 @@ export function rankSshHosts(
     .map((s) => s.item)
 
   if (validHost(q) && !seen.has(q)) {
-    return [{ host: q, label: q, detail: 'Custom SSH host', tag: 'custom' }, ...scored]
+    return [...scored, { host: q, label: q, detail: 'Custom SSH host', tag: 'custom' }]
   }
   return scored
+}
+
+/**
+ * Resolves the effective SSH host to connect to: prefers the currently
+ * highlighted listbox option over raw filter text, falling back to a valid
+ * freeform host input only when the listbox is empty.
+ */
+export function resolveRemoteHost(
+  hostQuery: string,
+  options: readonly SshHostOption[],
+  selectedIndex: number
+): string {
+  const clamped =
+    options.length === 0 ? 0 : Math.min(Math.max(0, selectedIndex), options.length - 1)
+  const highlighted = options[clamped]?.host
+  if (highlighted) return highlighted
+  const typed = hostQuery.trim()
+  return validHost(typed) ? typed : ''
 }
 
 /**

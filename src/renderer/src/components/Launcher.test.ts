@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { moveSelection } from '@shared/config'
+import { moveSelection, rankSshHosts, resolveRemoteHost, type SshHostEntry } from '@shared/config'
 import type { DirEntry } from '@shared/ipc'
 import { buildLauncherItems } from './Launcher'
 
@@ -41,5 +41,17 @@ describe('buildLauncherItems', () => {
     expect(empty).toEqual([])
     expect(moveSelection(0, 1, empty.length)).toBe(0)
     expect(moveSelection(0, -1, empty.length)).toBe(0)
+  })
+
+  it('selects matching discovered SSH hosts before custom fallback when filtering by prefix', () => {
+    const hosts: SshHostEntry[] = [
+      { alias: 'devbox', hostName: '10.0.0.10', user: 'nick' },
+      { alias: 'dev-gpu', hostName: '10.0.0.11', user: 'nick' }
+    ]
+    const options = rankSshHosts('dev', hosts)
+    expect(options.map((o) => o.host)).toEqual(['devbox', 'dev-gpu', 'dev'])
+    expect(resolveRemoteHost('dev', options, 0)).toBe('devbox')
+    const next = moveSelection(0, 1, options.length)
+    expect(resolveRemoteHost('dev', options, next)).toBe('dev-gpu')
   })
 })
