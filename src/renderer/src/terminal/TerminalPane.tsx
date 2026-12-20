@@ -5,7 +5,12 @@ import { WebglAddon } from '@xterm/addon-webgl'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search'
 import { WebLinksAddon } from '@xterm/addon-web-links'
-import { terminalFontStack, type PaneNode, type TerminalSettings } from '@shared/config'
+import {
+  parseRemoteCwd,
+  terminalFontStack,
+  type PaneNode,
+  type TerminalSettings
+} from '@shared/config'
 import type { PtyExitInfo } from '@shared/ipc'
 import type { PaneLabel } from '@shared/widgets'
 import { AgentHandoffContext } from '../handoff/context'
@@ -234,7 +239,7 @@ export function TerminalPane({
       fontSize: settings.fontSize,
       lineHeight: TERMINAL_LINE_HEIGHT,
       cursorBlink: true,
-      macOptionIsMeta: true,
+      macOptionIsMeta: settings.macOptionIsMeta ?? true,
       macOptionClickForcesSelection: true,
       allowProposedApi: true,
       scrollback: settings.scrollback,
@@ -541,6 +546,14 @@ export function TerminalPane({
 
   useEffect(() => {
     const term = termRef.current
+    const next = settings.macOptionIsMeta ?? true
+    if (term && term.options.macOptionIsMeta !== next) {
+      term.options.macOptionIsMeta = next
+    }
+  }, [settings.macOptionIsMeta])
+
+  useEffect(() => {
+    const term = termRef.current
     if (term && term.options.theme !== theme) term.options.theme = theme
   }, [theme])
 
@@ -570,12 +583,13 @@ export function TerminalPane({
           })
         : []
       const handoff = groups.length > 0 ? handoffMenuItems(groups, 'send') : null
+      const remotePane = isRemote || parseRemoteCwd(pane.cwd) !== null
       const items = buildTerminalContextMenu({
         selection,
         handoff,
         exited: exitRef.current !== null,
         canSplit: onSplit !== undefined,
-        canOpenEditor: !isRemote
+        canOpenEditor: !remotePane
       })
       void window.cockpit.menu(items).then((chosen) => {
         if (chosen === null) {

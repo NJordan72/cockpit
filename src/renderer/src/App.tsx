@@ -1551,6 +1551,10 @@ export function App(): React.JSX.Element {
     setReloads((r) => ({ ...r, [id]: (r[id] ?? 0) + 1 }))
   }, [])
 
+  const reloadWidgets = useCallback(() => {
+    void api.widgets.reload().then(setWidgets)
+  }, [api])
+
   const handleTerminalTitle = useCallback((paneId: string, title: string | null) => {
     setTerminalTitles((prev) => {
       const cur = prev.get(paneId) ?? null
@@ -1739,6 +1743,8 @@ export function App(): React.JSX.Element {
             revision={imagesRevision}
             sessions={sessions}
             visible={windowVisible && place.visible}
+            onFocusSession={place.onFocusSession}
+            onNextAttention={place.onNextAttention}
           />
         )
       case 'monitor':
@@ -1775,6 +1781,9 @@ export function App(): React.JSX.Element {
               contentHeights={contentHeights}
               onChange={setTree}
               onReloadWidget={reloadWidget}
+              onReloadWidgets={reloadWidgets}
+              onFocusSession={revealPane}
+              onNextAttention={() => runAction('nextAttention')}
               renderPanel={renderPanel}
             />
             {/* Not positioned: the items' containing block must be .frame-root,
@@ -1850,6 +1859,7 @@ export function App(): React.JSX.Element {
                       manifest={w.manifest}
                       visible={windowVisible && shownWidgets.has(w.id)}
                       onSize={(h) => setContentHeight(w.id, h)}
+                      onReload={() => reloadWidget(w.id)}
                     />
                   </div>
                 ) : null
@@ -1997,6 +2007,8 @@ export function App(): React.JSX.Element {
         {settingsOpen && (
           <SettingsDialog
             config={config}
+            onReloadWidgets={reloadWidgets}
+            onReloadWidget={reloadWidget}
             onClose={() => {
               setSettingsOpen(false)
               requestAnimationFrame(focusWorkspace)

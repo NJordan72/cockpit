@@ -99,6 +99,8 @@ export class WidgetHost {
     this.secrets = new SecretStore(path.join(opts.home, 'secrets'))
     this.broker = new WidgetBroker<WebContents>({
       widget: (id) => this.registry.get(id),
+      widgets: () => this.registry.loaded(),
+      emitEvent: (id, topic, data) => this.sendEvent(id, topic, data),
       storage: this.storage,
       secrets: this.secrets,
       promptSecret: (w, name, owner) => this.promptSecret(w, name, owner),
@@ -128,6 +130,7 @@ export class WidgetHost {
     }
     this.targets.clear()
     this.lastSessions = ''
+    this.broker.resetRunsCache()
     this.registry.close()
     this.storage.close()
   }
@@ -182,7 +185,15 @@ export class WidgetHost {
         this.finishPrompt(pending, null)
       }
     }
-    if (this.targets.size === 0) this.lastSessions = ''
+    if (this.targets.size === 0) {
+      this.lastSessions = ''
+      this.broker.resetRunsCache()
+    }
+  }
+
+  /** Push updated runs snapshots to widgets permitted to observe their own runs. */
+  notifyRuns(): void {
+    this.broker.notifyRuns()
   }
 
   /** Recompute sessions and push them to widgets that may read them, if changed. */
@@ -204,6 +215,20 @@ export class WidgetHost {
       if (!trusted(e)) throw new Error('untrusted sender')
       return this.registry.list()
     })
+    ipcMain.handle(IPC.widgetsReload, (e) => {
+      if (!trusted(e)) throw new Error('untrusted sender')
+      this.registry.rescan(true)
+      return this.registry.list()
+    })
+    ipcMain.handle(IPC.widgetsOpenDir, async (e) => {
+      if (!trusted(e)) throw new Error('untrusted sender')
+      await fs.mkdir(this.registry.dir, { recursive: true })
+      const err = await shell.openPath(this.registry.dir)
+      if (err) {
+        console.warn(`could not open ${this.registry.dir}: ${err}`)
+        throw new Error(err)
+      }
+    })
     ipcMain.handle(IPC.widgetCall, (e, widgetId: unknown, method: unknown, params: unknown) => {
       if (!trusted(e)) throw new Error('untrusted sender')
       if (typeof widgetId !== 'string') throw new Error('widget id must be a string')
@@ -222,6 +247,7 @@ export class WidgetHost {
     // its files, or a move to another window. Hiding it doesn't unload it.
     ipcMain.on(IPC.widgetStarted, (e, widgetId: unknown) => {
       if (!trusted(e) || typeof widgetId !== 'string') return
+      this.broker.resetRunsCache(widgetId)
       if (this.labels.dropWidget(widgetId)) this.opts.labelsChanged()
     })
     ipcMain.on(IPC.widgetLabelOpen, (e, paneId: unknown, widgetId: unknown) => {

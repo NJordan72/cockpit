@@ -162,4 +162,39 @@ describe('WidgetRegistry', () => {
       realpathSpy.mockRestore()
     }
   })
+
+  it('supports explicit rescan() to pick up added, fixed, updated, and removed widgets', () => {
+    fs.mkdirSync(path.join(widgetsDir, 'broken'), { recursive: true })
+    fs.writeFileSync(path.join(widgetsDir, 'broken', 'widget.json'), '{bad json')
+    registry.start()
+    expect(registry.list()).toHaveLength(1)
+    expect(registry.list()[0]?.error).toMatch(/not valid JSON/)
+    expect(changes).toHaveLength(0)
+
+    // No changes on disk -> returns false and does not notify.
+    expect(registry.rescan(true)).toBe(false)
+    expect(changes).toHaveLength(0)
+
+    // Fix broken widget and add a second widget.
+    makeWidget(path.join(widgetsDir, 'broken'), 'broken')
+    makeWidget(path.join(widgetsDir, 'added'), 'added')
+    expect(registry.rescan(true)).toBe(true)
+    expect(changes).toHaveLength(1)
+    expect(registry.loaded().map((w) => [w.info.id, w.info.error])).toEqual([
+      ['added', null],
+      ['broken', null]
+    ])
+
+    // Editing a valid widget's manifest bumps its revision.
+    const revBefore = registry.get('added')?.info.revision ?? 0
+    makeWidget(path.join(widgetsDir, 'added'), 'added', { name: 'Added Renamed' })
+    expect(registry.rescan(true)).toBe(true)
+    expect(registry.get('added')?.info.revision).toBe(revBefore + 1)
+
+    // Removing a widget drops it cleanly.
+    fs.rmSync(path.join(widgetsDir, 'broken'), { recursive: true })
+    expect(registry.rescan(false)).toBe(true)
+    expect(registry.list().map((w) => w.id)).toEqual(['added'])
+    expect(changes).toHaveLength(2)
+  })
 })

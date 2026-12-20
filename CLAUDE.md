@@ -1,7 +1,7 @@
 # Cockpit
 
-A personal Electron app that hosts Claude Code and Codex in terminals, with a
-sandboxed widget sidebar.
+A personal Electron app that hosts Claude Code, Codex, and Antigravity CLI in
+terminals, with a sandboxed widget sidebar.
 
 Planned work and known gaps are GitHub issues in NJordan72/cockpit. Read the
 issue before starting a change, and close it from the pull request. When a

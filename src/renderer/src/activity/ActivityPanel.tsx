@@ -612,11 +612,8 @@ function FilesView({
               )
             })}
           </ul>
-        ) : session.agent === 'codex' || session.agent === 'agy' ? (
-          <Empty>
-            {session.agent === 'codex' ? 'Codex' : 'Antigravity CLI'} doesn&apos;t report the files
-            it touches.
-          </Empty>
+        ) : session.agent === 'agy' ? (
+          <Empty>Antigravity CLI doesn&apos;t report the files it touches.</Empty>
         ) : (
           <Empty>No files touched yet.</Empty>
         )}

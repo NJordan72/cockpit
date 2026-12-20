@@ -331,6 +331,8 @@ export interface TerminalSettings {
   scrollback: number
   /** Copy text to the clipboard as soon as it's selected with the mouse. */
   copyOnSelect: boolean
+  /** Treat macOS Option as Meta (Alt) in terminals instead of composing accented characters. */
+  macOptionIsMeta?: boolean
 }
 
 export interface WidgetPlacement {
@@ -536,7 +538,8 @@ export const DEFAULT_TERMINAL: TerminalSettings = {
     '"0xProto Nerd Font Mono", "JetBrainsMono Nerd Font Mono", ui-monospace, Menlo, monospace',
   fontSize: 13,
   scrollback: 5000,
-  copyOnSelect: true
+  copyOnSelect: true,
+  macOptionIsMeta: true
 }
 
 /**
@@ -989,6 +992,9 @@ export function migrateConfig(raw: unknown): CockpitConfig {
     }
     if (typeof raw.terminal.copyOnSelect === 'boolean') {
       terminal.copyOnSelect = raw.terminal.copyOnSelect
+    }
+    if (typeof raw.terminal.macOptionIsMeta === 'boolean') {
+      terminal.macOptionIsMeta = raw.terminal.macOptionIsMeta
     }
   }
 

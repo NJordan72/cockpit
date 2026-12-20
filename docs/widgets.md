@@ -26,7 +26,14 @@ inside that folder.
 When any file in a widget's folder changes, Cockpit reloads that widget. Files
 whose names start with a dot are ignored. A widget that can't be loaded (bad
 JSON, a missing entry file, an id that doesn't match the folder) still shows up
-in its panel, with the reason in place of the widget.
+in its panel, with the reason in place of the widget. If a widget's entry file
+fails to load, or the widget does not send its `hello` handshake within 5
+seconds of loading, Cockpit shows a diagnostic banner over the panel with a
+**Reload** button and a hint to check `/cockpit-widget.js` and DevTools.
+Widgets with manifest errors can also be reloaded from their panel or from
+**Settings > Widgets** (`Cmd+,`), which lists each installed widget's status,
+manifest error, and permissions alongside **Reload Widgets** and **Open
+Widgets Folder** buttons.
 
 Where things live:
 
@@ -80,7 +87,10 @@ instead of silently granting nothing.
 | `*.example.com`         | `https://a.example.com/...`, `https://a.b.example.com/...`, but not `https://example.com/` |
 | `http://localhost:3000` | `http://localhost:3000/...` only                                                           |
 
-Redirects are followed only while every hop stays on a listed host.
+Redirects are followed only while every hop stays on a listed host. On
+cross-origin redirects and on `https:` to `http:` downgrades, Cockpit strips
+`Authorization`, `Cookie`, and `Proxy-Authorization` headers while keeping
+them on same-origin redirects.
 
 **`openExternal`**: URL patterns `cockpit.openExternal` may open in the
 browser. The scheme and host work as for `network`, and the path is required.
@@ -354,6 +364,9 @@ dialog and clicked **Start**.
   runs it submitted.
 - `list()` returns the runs this widget submitted, so a widget that reloads
   can go back to watching them.
+- `subscribe(cb)` calls `cb` with the list of runs this widget submitted
+  whenever any of them changes, and returns a function that unsubscribes. Each
+  widget receives updates only for its own runs.
 
 ```js
 const id = await cockpit.runs.submit({

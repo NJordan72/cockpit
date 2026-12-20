@@ -30,6 +30,7 @@ import {
   MAX_WINDOWS,
   isTerminalPane,
   paneIds,
+  parseRemoteCwd,
   validSessionId,
   type AppearanceSettings,
   type BackgroundRun,
@@ -71,6 +72,9 @@ import {
   MAX_BRANCH,
   mergedAndClean,
   removalWarnings,
+  type CleanupApplyResult,
+  type CleanupCandidate,
+  type CleanupSelection,
   type NewTaskResult,
   type TaskDraft,
   type TaskInfo
@@ -91,7 +95,7 @@ import { canOpenExternally, isWebUrl, WEB_PARTITION } from '@shared/web'
 import { hasAgentSession } from './agents/history'
 import { detectAgent } from './agents/launch'
 import { AgentMonitor } from './agents/monitor'
-import { copyCommand, remoteTarget } from './agents/remote'
+import { copyCommand, listSshHosts, remoteTarget } from './agents/remote'
 import { serveAssets } from './assets'
 import { BranchTracker } from './branches'
 import { ConfigStore } from './config'
@@ -393,9 +397,68 @@ async function remoteStart(
   return isDir ? target : { dir: presetCwd, copyFrom: null }
 }
 
-/** The ssh host a pane's preset runs on; null for this machine. */
+/** The ssh host a pane runs on (from its `host:dir` cwd or its preset); null for this machine. */
 function paneHost(pane: PaneNode): string | null {
-  return config.get().presets.find((p) => p.id === pane.presetId)?.host ?? null
+  return (
+    parseRemoteCwd(pane.cwd)?.host ??
+    config.get().presets.find((p) => p.id === pane.presetId)?.host ??
+    null
+  )
+}
+
+/** Collects active local Cockpit pane cwds (saved cwd, hooked/OSC 7 cwd, and live process cwd). */
+async function activePaneCwds(): Promise<string[]> {
+  const all = (n: LayoutNode): PaneNode[] => (n.type === 'pane' ? [n] : n.children.flatMap(all))
+  const cwds = new Set<string>()
+  const pids = ptys.pids()
+  const livePids: number[] = []
+  for (const tab of allTabs().tabs) {
+    for (const p of all(tab.root)) {
+      if (!isTerminalPane(p) || paneHost(p)) continue
+      if (p.cwd) cwds.add(p.cwd)
+      const hooked = agents.activity.cwd(p.id)
+      if (hooked) cwds.add(hooked)
+      const pid = pids.get(p.id)
+      if (pid !== undefined) livePids.push(pid)
+    }
+  }
+  const liveCwds = await Promise.all(livePids.map((pid) => processCwd(pid)))
+  for (const dir of liveCwds) {
+    if (dir) cwds.add(dir)
+  }
+  return [...cwds]
+}
+
+function parseCleanupSelections(raw: unknown): CleanupSelection[] | null {
+  if (!Array.isArray(raw)) return null
+  const out: CleanupSelection[] = []
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) return null
+    const r = item as Record<string, unknown>
+    if (
+      typeof r.id !== 'string' ||
+      !r.id ||
+      r.id.length > 2048 ||
+      (r.kind !== 'worktree' && r.kind !== 'prunable-worktree' && r.kind !== 'branch') ||
+      typeof r.repo !== 'string' ||
+      !r.repo.trim() ||
+      r.repo.length > 1024 ||
+      (r.path !== null && (typeof r.path !== 'string' || r.path.length > 1024)) ||
+      (r.branch !== null && (typeof r.branch !== 'string' || r.branch.length > MAX_BRANCH)) ||
+      (r.deleteBranch !== undefined && typeof r.deleteBranch !== 'boolean')
+    ) {
+      return null
+    }
+    out.push({
+      id: r.id,
+      kind: r.kind,
+      repo: r.repo,
+      path: r.path,
+      branch: r.branch,
+      ...(r.deleteBranch !== undefined ? { deleteBranch: r.deleteBranch } : {})
+    })
+  }
+  return out
 }
 
 /**
@@ -1346,11 +1409,16 @@ function registerIpc(): void {
     if (!trusted(e)) throw new Error('untrusted sender')
     const preset = config.get().presets.find((p) => p.id === opts.presetId)
     if (!preset) throw new Error(`unknown preset: ${opts.presetId}`)
-    const { host } = preset
-    // A remote preset runs in a directory on its host; ssh starts in the home folder here.
+    const parsedRemote = typeof opts.cwd === 'string' ? parseRemoteCwd(opts.cwd) : null
+    const host = parsedRemote?.host ?? preset.host
+    // A remote pane runs in a directory on its host; ssh starts in the home folder here.
     if (host && opts.strictCwd) throw new Error(`${preset.name} runs on ${host}, not here`)
     const cwd = host ? expandHome('~') : await resolveCwd(opts.cwd, preset.cwd)
-    const remote = host ? await remoteStart(host, opts.cwd, preset.cwd) : null
+    const remote = parsedRemote
+      ? { dir: parsedRemote.dir, copyFrom: null }
+      : host
+        ? await remoteStart(host, opts.cwd, preset.cwd)
+        : null
     // A command meant for that directory mustn't run anywhere else.
     const expectedCwd = opts.cwd ? trimSlash(expandHome(opts.cwd)) : ''
     if (opts.strictCwd && (!expectedCwd || trimSlash(cwd) !== expectedCwd)) {
@@ -1391,7 +1459,13 @@ function registerIpc(): void {
       },
       host !== undefined
     )
-    const env = agents.spawn(opts.id, launch.agent, host !== undefined, launch.prompted)
+    const env = agents.spawn(
+      opts.id,
+      launch.agent,
+      host !== undefined,
+      launch.prompted,
+      host ? undefined : cwd
+    )
     ports.clear(opts.id)
     // A new task's worktree runs its repository's setup first, once.
     // Keep it in pendingSetups if PTY spawn fails so it isn't lost.
@@ -1444,6 +1518,8 @@ function registerIpc(): void {
   })
   ipcMain.handle(IPC.ptyCwd, async (e, id: string) => {
     if (!trusted(e)) return null
+    const pane = findPaneNode(id)
+    if (pane && paneHost(pane)) return null
     const pid = ptys.pid(id)
     const cwd = pid === null ? null : await processCwd(pid)
     return cwd ? abbreviateHome(cwd) : null
@@ -1665,6 +1741,32 @@ function registerIpc(): void {
     if (!trusted(e) || kidsActive) return 0
     return cleanUpTasks()
   })
+  ipcMain.handle(IPC.tasksListCleanup, async (e): Promise<CleanupCandidate[]> => {
+    if (!trusted(e)) throw new Error('untrusted sender')
+    const activeCwds = await activePaneCwds()
+    const c = config.get()
+    return tasks.listCleanupCandidates(
+      c.recentDirs.map((d) => d.path),
+      activeCwds,
+      { projectsDir: c.projectsDir }
+    )
+  })
+  ipcMain.handle(
+    IPC.tasksApplyCleanup,
+    async (e, selected: unknown): Promise<CleanupApplyResult> => {
+      if (!trusted(e)) throw new Error('untrusted sender')
+      if (kidsActive) throw new Error('Not while kids mode is on')
+      const parsed = parseCleanupSelections(selected)
+      if (!parsed) throw new Error('Invalid cleanup selection')
+      const activeCwds = await activePaneCwds()
+      const res = await tasks.cleanUpCandidates(parsed, activeCwds)
+      const okIds = new Set(res.results.filter((r) => r.ok).map((r) => r.id))
+      for (const item of parsed) {
+        if (item.path && okIds.has(item.id)) pendingSetups.delete(expandHome(item.path))
+      }
+      return res
+    }
+  )
   ipcMain.handle(IPC.tasksDetectSetup, async (e, repo: unknown) => {
     if (!trusted(e) || typeof repo !== 'string' || !repo.trim() || repo.length > 1024) return null
     return detectRepoSetup(repo)
@@ -1846,6 +1948,7 @@ function registerIpc(): void {
       )
     }
   })
+  ipcMain.handle(IPC.sshList, (e) => (trusted(e) ? listSshHosts() : []))
   ipcMain.handle(IPC.webRecent, (e): RecentPage[] => {
     if (!trusted(e)) throw new Error('untrusted sender')
     return config.get().recentPages
@@ -2088,7 +2191,10 @@ async function startup(): Promise<void> {
       return res.ok ? res.log : null
     },
     notify: runNotice,
-    onChange: (list) => broadcast(IPC.runsChanged, list)
+    onChange: (list) => {
+      broadcast(IPC.runsChanged, list)
+      widgets.notifyRuns()
+    }
   })
   void tasks.refresh()
   tasksTimer = setInterval(() => {
@@ -2110,6 +2216,10 @@ async function startup(): Promise<void> {
     onActivity: (update) => broadcast(IPC.activityUpdate, update),
     runRequests: runRequests(runs),
     reply: (paneId, data) => ptys.reply(paneId, data),
+    paneCwd: (id) => {
+      const pid = ptys.pid(id)
+      return pid !== null ? processCwd(pid) : null
+    },
     // No notifications over kids mode; the tab badges have them afterwards.
     // A background run is out of sight even while Cockpit is focused.
     inView: (paneId) => kidsActive || (anyFocused() && !backgroundRun(paneId)),

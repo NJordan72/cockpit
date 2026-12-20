@@ -14,7 +14,6 @@ import { actionMenu, type PromptRequest } from '../itemActions'
 import {
   cleanupSubtitle,
   cleanupTitle,
-  fallbackCleanupCandidates,
   groupCleanupByRepo,
   prChip,
   prTone,
@@ -23,11 +22,6 @@ import {
   taskMeta,
   toCleanupSelections
 } from './model'
-
-type TasksCleanupApi = typeof window.cockpit.tasks & {
-  listCleanup?: () => Promise<CleanupCandidate[]>
-  applyCleanup?: (selected: CleanupSelection[]) => Promise<CleanupApplyResult>
-}
 
 interface Props {
   tasks: readonly TaskInfo[]
@@ -77,7 +71,6 @@ export function TasksPanel({
   onApplyCleanup
 }: Props): React.JSX.Element {
   const api = window.cockpit
-  const tasksApi = api.tasks as TasksCleanupApi
   const open = sessionsByTask(tasks, sessions)
   const merged = tasks.filter(mergedAndClean).length
   // gh's complaint, when it has the same one about every task (not installed, logged out).
@@ -103,8 +96,7 @@ export function TasksPanel({
     setCleanupLoading(true)
     setCleanupError(null)
     try {
-      const listFn = onListCleanup ?? tasksApi.listCleanup
-      const found = listFn ? await listFn() : fallbackCleanupCandidates(tasks, sessions)
+      const found = onListCleanup ? await onListCleanup() : await api.tasks.listCleanup()
       setCandidates(found)
       setSelectedIds(new Set(found.filter((c) => c.recommended).map((c) => c.id)))
     } catch (err) {
@@ -112,7 +104,7 @@ export function TasksPanel({
     } finally {
       setCleanupLoading(false)
     }
-  }, [onListCleanup, tasksApi, tasks, sessions])
+  }, [onListCleanup, api])
 
   const openCleanup = (): void => {
     if (cleanupOpen) {
@@ -140,21 +132,9 @@ export function TasksPanel({
     setCleanupError(null)
     setCleanupNotice(null)
     try {
-      const applyFn = onApplyCleanup ?? tasksApi.applyCleanup
-      let result: CleanupApplyResult
-      if (applyFn) {
-        result = await applyFn(picks)
-      } else {
-        const results = []
-        for (const p of picks) {
-          if (p.path) {
-            const ok = await api.tasks.remove(p.path)
-            results.push({ id: p.id, ok, ...(ok ? {} : { error: 'Cancelled or failed' }) })
-          }
-        }
-        const removed = results.filter((r) => r.ok).length
-        result = { removed, failed: results.length - removed, results }
-      }
+      const result = onApplyCleanup
+        ? await onApplyCleanup(picks)
+        : await api.tasks.applyCleanup(picks)
       const failedReasons = result.results
         .filter((r) => !r.ok && r.error)
         .map((r) => r.error)

@@ -50,10 +50,7 @@ function badgeStyle(tone: PermissionTone): React.CSSProperties {
  * surfaces manifest validation errors in full, summarizes declared permissions,
  * and provides Reload and Open Widgets Folder actions.
  */
-export function WidgetsTab({
-  onReloadWidgets,
-  onReloadWidget
-}: WidgetsTabProps): React.JSX.Element {
+export function WidgetsTab({ onReloadWidget }: WidgetsTabProps): React.JSX.Element {
   const [widgets, setWidgets] = useState<WidgetInfo[]>([])
   const [windowWidgets, setWindowWidgets] = useState<Set<string> | null>(null)
   const [loading, setLoading] = useState(true)
@@ -112,8 +109,7 @@ export function WidgetsTab({
     setRefreshing(true)
     setLoadError(null)
     try {
-      onReloadWidgets?.()
-      const list = await window.cockpit.widgets.list()
+      const list = await window.cockpit.widgets.reload()
       setWidgets(list)
       setNotice(
         `Refreshed — ${String(list.length)} ${list.length === 1 ? 'widget' : 'widgets'} found.`
@@ -123,10 +119,13 @@ export function WidgetsTab({
     } finally {
       setRefreshing(false)
     }
-  }, [refreshing, onReloadWidgets])
+  }, [refreshing])
 
   const openWidgetsFolder = (): void => {
-    window.cockpit.editor.openFile(WIDGETS_DIR_HINT)
+    setLoadError(null)
+    void window.cockpit.widgets.openDir().catch((err: unknown) => {
+      setLoadError(`Could not open widgets folder: ${String(err)}`)
+    })
   }
 
   const readyCount = widgets.filter((w) => w.manifest !== null && w.error === null).length

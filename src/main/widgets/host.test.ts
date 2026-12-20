@@ -4,8 +4,9 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, mock, vi } from 'bun:test'
 import type { IpcMainEvent, IpcMainInvokeEvent, WebContents } from 'electron'
 import { IPC } from '@shared/ipc'
+import type { WidgetRun } from '@shared/runs'
 import { DEFAULT_THEME } from '@shared/theme'
-import type { SecretPrompt, WidgetCallResult } from '@shared/widgets'
+import type { SecretPrompt, WidgetCallResult, WidgetInfo } from '@shared/widgets'
 
 type InvokeHandler = (e: IpcMainInvokeEvent, ...args: unknown[]) => unknown
 type OnHandler = (e: IpcMainEvent, ...args: unknown[]) => void
@@ -36,7 +37,8 @@ const fakeSafeStorage = {
 }
 
 const fakeShell = {
-  openExternal: vi.fn(() => Promise.resolve())
+  openExternal: vi.fn(() => Promise.resolve()),
+  openPath: vi.fn((_dir: string) => Promise.resolve(''))
 }
 
 void mock.module('virtual:cockpit-widget-sdk', () => ({ default: '/* sdk */' }))
@@ -89,14 +91,40 @@ function makeWindow(): FakeWindow {
   }
 }
 
-function makeWidget(home: string, id: string, secrets: string[] = ['token']): void {
+function makeWidget(
+  home: string,
+  id: string,
+  secrets: string[] = ['token'],
+  sessions?: 'read' | 'label' | 'prompt'
+): void {
   const dir = path.join(home, 'widgets', id)
   fs.mkdirSync(dir, { recursive: true })
   fs.writeFileSync(
     path.join(dir, 'widget.json'),
-    JSON.stringify({ id, name: id, permissions: { secrets } })
+    JSON.stringify({
+      id,
+      name: id,
+      permissions: { secrets, ...(sessions ? { sessions } : {}) }
+    })
   )
   fs.writeFileSync(path.join(dir, 'index.html'), '<p>widget</p>')
+}
+
+function emitWidgetStarted(sender: WebContents, widgetId: string): void {
+  const handlers = onHandlers.get(IPC.widgetStarted) ?? []
+  const event = { sender } as unknown as IpcMainEvent
+  for (const h of handlers) h(event, widgetId)
+}
+
+async function invokeChannel<T>(
+  channel: string,
+  sender: WebContents,
+  ...args: unknown[]
+): Promise<T> {
+  const handler = invokeHandlers.get(channel)
+  if (!handler) throw new Error(`${channel} handler not registered`)
+  const event = { sender } as unknown as IpcMainInvokeEvent
+  return await (handler(event, ...args) as Promise<T>)
 }
 
 async function invokeWidgetCall(
@@ -120,14 +148,18 @@ function emitSecretAnswer(sender: WebContents, promptId: string, value: string |
 let home: string
 let host: InstanceType<typeof WidgetHost>
 let trustedSender: (e: IpcMainEvent | IpcMainInvokeEvent) => boolean
+let runsByWidget: Map<string, WidgetRun[]>
 
 beforeEach(() => {
   invokeHandlers.clear()
   onHandlers.clear()
+  fakeShell.openPath.mockReset()
+  fakeShell.openPath.mockResolvedValue('')
   home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-host-')))
-  makeWidget(home, 'alpha', ['token'])
-  makeWidget(home, 'beta', ['token'])
+  makeWidget(home, 'alpha', ['token'], 'prompt')
+  makeWidget(home, 'beta', ['token'], 'read')
   trustedSender = () => true
+  runsByWidget = new Map()
   host = new WidgetHost({
     home,
     theme: () => DEFAULT_THEME,
@@ -138,7 +170,7 @@ beforeEach(() => {
     runs: {
       submit: () => ({ ok: true, id: 'r1' }),
       markDone: () => Promise.resolve({ ok: true }),
-      list: () => []
+      list: (widgetId) => runsByWidget.get(widgetId) ?? []
     },
     labelsChanged: () => undefined,
     trusted: (e) => trustedSender(e)
@@ -325,5 +357,124 @@ describe('WidgetHost.detach secret prompt ownership', () => {
 
     host.close()
     expect(await pending).toMatchObject({ ok: false, error: { code: 'cancelled' } })
+  })
+})
+
+describe('WidgetHost runs.subscribe notifications and cache reset', () => {
+  const sampleRun = (id: string, phase: 'ready' | 'done' = 'ready'): WidgetRun => ({
+    id,
+    title: `Run ${id}`,
+    pending: false,
+    mode: 'merge',
+    paused: false,
+    cancelled: false,
+    finished: phase === 'done',
+    items: [{ id: 'a', title: 'A', external: false, phase, pr: null }]
+  })
+
+  const runEvents = (win: FakeWindow): [string, WidgetRun[]][] =>
+    win.sent
+      .filter(([ch, , topic]) => ch === IPC.widgetEvent && topic === 'runs')
+      .map(([, widgetId, , data]) => [widgetId as string, data as WidgetRun[]])
+
+  it('pushes isolated runs snapshots only to prompt-permitted widgets and deduplicates', () => {
+    makeWidget(home, 'gamma', [], 'prompt')
+    host.registry.rescan()
+    const win = makeWindow()
+    host.attach(win.wc)
+
+    runsByWidget.set('alpha', [sampleRun('r-alpha')])
+    runsByWidget.set('beta', [sampleRun('r-beta')])
+    runsByWidget.set('gamma', [sampleRun('r-gamma')])
+
+    host.notifyRuns()
+    expect(runEvents(win)).toEqual([
+      ['alpha', [sampleRun('r-alpha')]],
+      ['gamma', [sampleRun('r-gamma')]]
+    ])
+
+    // Identical snapshots are deduplicated.
+    host.notifyRuns()
+    expect(runEvents(win)).toHaveLength(2)
+
+    // Updating alpha pushes only alpha.
+    runsByWidget.set('alpha', [sampleRun('r-alpha', 'done')])
+    host.notifyRuns()
+    expect(runEvents(win)).toEqual([
+      ['alpha', [sampleRun('r-alpha')]],
+      ['gamma', [sampleRun('r-gamma')]],
+      ['alpha', [sampleRun('r-alpha', 'done')]]
+    ])
+  })
+
+  it('resets runs cache on widgetStarted, full detach, and close so reloaded widgets get fresh snapshots', () => {
+    makeWidget(home, 'gamma', [], 'prompt')
+    host.registry.rescan()
+    const win = makeWindow()
+    host.attach(win.wc)
+
+    runsByWidget.set('alpha', [sampleRun('r1')])
+    runsByWidget.set('gamma', [sampleRun('r2')])
+    host.notifyRuns()
+    expect(runEvents(win)).toHaveLength(2)
+
+    // Reloading alpha resets only alpha's cache.
+    emitWidgetStarted(win.wc, 'alpha')
+    host.notifyRuns()
+    expect(runEvents(win).slice(2)).toEqual([['alpha', [sampleRun('r1')]]])
+
+    // Detaching the last window clears all cached runs snapshots.
+    host.detach(win.wc)
+    host.attach(win.wc)
+    host.notifyRuns()
+    expect(runEvents(win).slice(3)).toEqual([
+      ['alpha', [sampleRun('r1')]],
+      ['gamma', [sampleRun('r2')]]
+    ])
+
+    // close() also resets the cache.
+    host.close()
+    host.attach(win.wc)
+    host.notifyRuns()
+    expect(runEvents(win).slice(5)).toEqual([
+      ['alpha', [sampleRun('r1')]],
+      ['gamma', [sampleRun('r2')]]
+    ])
+  })
+})
+
+describe('WidgetHost reload and openDir IPCs', () => {
+  it('rescans widgets on widgets:reload, notifies windows, and rejects untrusted senders', async () => {
+    const win = makeWindow()
+    host.attach(win.wc)
+
+    makeWidget(home, 'fresh', [])
+    const refreshed = await invokeChannel<WidgetInfo[]>(IPC.widgetsReload, win.wc)
+    expect(refreshed.map((w) => w.id)).toEqual(['alpha', 'beta', 'fresh'])
+    expect(win.sent.some(([ch]) => ch === IPC.widgetsChanged)).toBe(true)
+
+    trustedSender = () => false
+    expect(invokeChannel<WidgetInfo[]>(IPC.widgetsReload, win.wc)).rejects.toThrow(
+      'untrusted sender'
+    )
+  })
+
+  it('creates missing widgets folder and opens home/widgets via shell.openPath on widgets:open-dir', async () => {
+    const win = makeWindow()
+    const widgetsDir = path.join(home, 'widgets')
+    fs.rmSync(widgetsDir, { recursive: true, force: true })
+    expect(fs.existsSync(widgetsDir)).toBe(false)
+
+    await invokeChannel<undefined>(IPC.widgetsOpenDir, win.wc)
+    expect(fs.existsSync(widgetsDir)).toBe(true)
+    expect(fakeShell.openPath).toHaveBeenCalledWith(widgetsDir)
+
+    fakeShell.openPath.mockResolvedValueOnce('No such file or directory')
+    expect(invokeChannel<undefined>(IPC.widgetsOpenDir, win.wc)).rejects.toThrow(
+      'No such file or directory'
+    )
+
+    trustedSender = () => false
+    expect(invokeChannel<undefined>(IPC.widgetsOpenDir, win.wc)).rejects.toThrow('untrusted sender')
   })
 })

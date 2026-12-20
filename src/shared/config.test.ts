@@ -115,6 +115,13 @@ describe('migrateConfig', () => {
     expect(migrateConfig({}).terminal.copyOnSelect).toBe(true)
     expect(migrateConfig({ terminal: { copyOnSelect: false } }).terminal.copyOnSelect).toBe(false)
     expect(migrateConfig({ terminal: { copyOnSelect: 'no' } }).terminal.copyOnSelect).toBe(true)
+    expect(migrateConfig({}).terminal.macOptionIsMeta).toBe(true)
+    expect(migrateConfig({ terminal: { macOptionIsMeta: false } }).terminal.macOptionIsMeta).toBe(
+      false
+    )
+    expect(migrateConfig({ terminal: { macOptionIsMeta: 'no' } }).terminal.macOptionIsMeta).toBe(
+      true
+    )
   })
 
   it('repairs a layout: bad nodes dropped, single-child splits collapsed, missing presets become shell', () => {
@@ -861,7 +868,7 @@ describe('applySettingsPatch', () => {
     const next = applySettingsPatch(base, {
       editor: '  zed  ',
       projectsDir: '~/code',
-      terminal: { fontSize: 15, copyOnSelect: false },
+      terminal: { fontSize: 15, copyOnSelect: false, macOptionIsMeta: false },
       keybindings: { openSettings: 'Cmd+.' },
       tasks: { '~/code/app': { setup: 'bun install', copy: ['.env', '.env.local'] } },
       quickCommands: [
@@ -872,7 +879,13 @@ describe('applySettingsPatch', () => {
     expect(next.projectsDir).toBe('~/code')
     expect(next.terminal.fontSize).toBe(15)
     expect(next.terminal.copyOnSelect).toBe(false)
+    expect(next.terminal.macOptionIsMeta).toBe(false)
     expect(next.terminal.scrollback).toBe(base.terminal.scrollback)
+    // Subsequent partial terminal patches preserve macOptionIsMeta.
+    const kept = applySettingsPatch(next, { terminal: { fontSize: 16 } })
+    expect(kept.terminal.fontSize).toBe(16)
+    expect(kept.terminal.macOptionIsMeta).toBe(false)
+    expect(kept.terminal.copyOnSelect).toBe(false)
     expect(next.keybindings.openSettings).toBe('Cmd+.')
     expect(next.keybindings.newTab).toBe(DEFAULT_KEYBINDINGS.newTab)
     expect(next.tasks).toEqual({
@@ -889,7 +902,7 @@ describe('applySettingsPatch', () => {
     expect(applySettingsPatch(base, 'nope')).toEqual(base)
     const next = applySettingsPatch(base, {
       editor: '   ',
-      terminal: { fontSize: 999, scrollback: -5 },
+      terminal: { fontSize: 999, scrollback: -5, macOptionIsMeta: 'nope' },
       presets: [{ id: 'custom', name: 'Custom', command: 'claude', cwd: '~/dev', host: '-bad' }],
       tasks: { '~/dev/app': { copy: ['.env', '../secret', '/abs'] } },
       windows: [],
@@ -898,6 +911,7 @@ describe('applySettingsPatch', () => {
     expect(next.editor).toBeNull()
     expect(next.terminal.fontSize).toBe(base.terminal.fontSize)
     expect(next.terminal.scrollback).toBe(base.terminal.scrollback)
+    expect(next.terminal.macOptionIsMeta).toBe(true)
     expect(next.presets.map((p) => p.id)).toEqual(['shell', 'custom'])
     expect(next.presets[1]?.host).toBeUndefined()
     expect(next.tasks).toEqual({ '~/dev/app': { copy: ['.env'] } })
