@@ -411,21 +411,18 @@ async function activePaneCwds(): Promise<string[]> {
   const all = (n: LayoutNode): PaneNode[] => (n.type === 'pane' ? [n] : n.children.flatMap(all))
   const cwds = new Set<string>()
   const pids = ptys.pids()
-  const missingPids: number[] = []
+  const livePids: number[] = []
   for (const tab of allTabs().tabs) {
     for (const p of all(tab.root)) {
       if (!isTerminalPane(p) || paneHost(p)) continue
       if (p.cwd) cwds.add(p.cwd)
       const hooked = agents.activity.cwd(p.id)
-      if (hooked) {
-        cwds.add(hooked)
-      } else {
-        const pid = pids.get(p.id)
-        if (pid !== undefined) missingPids.push(pid)
-      }
+      if (hooked) cwds.add(hooked)
+      const pid = pids.get(p.id)
+      if (pid !== undefined) livePids.push(pid)
     }
   }
-  const liveCwds = await Promise.all(missingPids.map((pid) => processCwd(pid)))
+  const liveCwds = await Promise.all(livePids.map((pid) => processCwd(pid)))
   for (const dir of liveCwds) {
     if (dir) cwds.add(dir)
   }

@@ -50,10 +50,7 @@ function badgeStyle(tone: PermissionTone): React.CSSProperties {
  * surfaces manifest validation errors in full, summarizes declared permissions,
  * and provides Reload and Open Widgets Folder actions.
  */
-export function WidgetsTab({
-  onReloadWidgets,
-  onReloadWidget
-}: WidgetsTabProps): React.JSX.Element {
+export function WidgetsTab({ onReloadWidget }: WidgetsTabProps): React.JSX.Element {
   const [widgets, setWidgets] = useState<WidgetInfo[]>([])
   const [windowWidgets, setWindowWidgets] = useState<Set<string> | null>(null)
   const [loading, setLoading] = useState(true)
@@ -114,7 +111,6 @@ export function WidgetsTab({
     try {
       const list = await window.cockpit.widgets.reload()
       setWidgets(list)
-      onReloadWidgets?.()
       setNotice(
         `Refreshed — ${String(list.length)} ${list.length === 1 ? 'widget' : 'widgets'} found.`
       )
@@ -123,7 +119,7 @@ export function WidgetsTab({
     } finally {
       setRefreshing(false)
     }
-  }, [refreshing, onReloadWidgets])
+  }, [refreshing])
 
   const openWidgetsFolder = (): void => {
     setLoadError(null)
