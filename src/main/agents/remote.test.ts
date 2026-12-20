@@ -83,6 +83,27 @@ describe('remoteCommand', () => {
     expect(runLocally(cmd.replace('exec "$SHELL" -l', 'echo login'))).toBe('login\n')
   })
 
+  it('falls back to /bin/sh when SHELL is unset or empty on the remote host', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-remote-shell-'))
+    const cmd = remoteCommand({
+      host: 'box',
+      dir: home,
+      command: 'printf "%s\\n" "$SHELL"',
+      env: {},
+      forward: null
+    })
+    expect(cmd).toContain('"${SHELL:-/bin/sh}"')
+    const fakeSsh = 'ssh() { for a; do last=$a; done; SHELL="" /bin/sh -c "$last"; }'
+    const out = spawnSync('/bin/sh', ['-c', `${fakeSsh}\n${cmd}`], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, HOME: home, SHELL: '' }
+    })
+    expect(out.status).toBe(0)
+    expect(out.stderr).toBe('')
+    expect(out.stdout).toBe('/bin/sh\n')
+    fs.rmSync(home, { recursive: true })
+  })
+
   it('carries the flags agentLaunch adds for a remote Claude', () => {
     const launch = agentLaunch('claude', { claudeSettings: remoteClaudeSettings() })
     const printed = runLocally(
@@ -149,9 +170,9 @@ describe('remoteTarget', () => {
 })
 
 describe('copyCommand', () => {
-  it('hands rsync the paths intact, relative to home on the host', () => {
-    // A stand-in rsync that prints its arguments.
-    const fake = `rsync() { printf '%s\\n' "$@"; }\n`
+  it('hands rsync quoted remote paths and legacy-arg env vars for openrsync and rsync 3', () => {
+    // A stand-in rsync that prints its env flags and arguments.
+    const fake = `rsync() { printf 'OLD=%s PROTECT=%s\\n' "$RSYNC_OLD_ARGS" "$RSYNC_PROTECT_ARGS"; printf '%s\\n' "$@"; }\n`
     const out = spawnSync(
       '/bin/sh',
       ['-c', fake + copyCommand('me@box', "/Users/me/it's here", "~/it's here")],
@@ -159,14 +180,37 @@ describe('copyCommand', () => {
         encoding: 'utf8'
       }
     )
-    expect(out.stdout.split('\n')).toEqual([
+    const lines = out.stdout.split('\n')
+    expect(lines.slice(0, 5)).toEqual([
       "Copying /Users/me/it's here to me@box:~/it's here",
+      'OLD=1 PROTECT=0',
+      '-a',
+      '-u',
+      '--filter=:- .gitignore'
+    ])
+    // --rsync-path holds no single or double quotes so openrsync won't strip them.
+    const rsyncPath = lines[5] ?? ''
+    expect(rsyncPath).toStartWith('--rsync-path=')
+    expect(rsyncPath).not.toContain("'")
+    expect(rsyncPath).not.toContain('"')
+    expect(lines.slice(6)).toEqual(["/Users/me/it's here/", `me@box:'it'\\''s here/'`, ''])
+  })
+
+  it('keeps plain remote paths unquoted and readable', () => {
+    const fake = `rsync() { printf '%s\\n' "$@"; }\n`
+    const out = spawnSync(
+      '/bin/sh',
+      ['-c', fake + copyCommand('me@box', '/Users/me/dev/app', '~/.cockpit/remote/Mac/dev/app')],
+      { encoding: 'utf8' }
+    )
+    expect(out.stdout.split('\n')).toEqual([
+      'Copying /Users/me/dev/app to me@box:~/.cockpit/remote/Mac/dev/app',
       '-a',
       '-u',
       '--filter=:- .gitignore',
-      `--rsync-path=mkdir -p 'it'\\''s here' && rsync`,
-      "/Users/me/it's here/",
-      "me@box:it's here/",
+      '--rsync-path=mkdir -p .cockpit/remote/Mac/dev/app && rsync',
+      '/Users/me/dev/app/',
+      'me@box:.cockpit/remote/Mac/dev/app/',
       ''
     ])
   })
@@ -187,6 +231,37 @@ describe('copyCommand', () => {
     expect(remote.status).toBe(0)
     expect(fs.statSync(path.join(home, 'a b', "it's")).isDirectory()).toBe(true)
     fs.rmSync(home, { recursive: true })
+  })
+
+  it('copies paths with spaces, quotes, and metacharacters using real rsync', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-rsync-e2e-'))
+    const src = path.join(tmp, 'src dir')
+    const remoteHome = path.join(tmp, 'remote-home')
+    const fakeSsh = path.join(tmp, 'fake-ssh')
+    fs.mkdirSync(path.join(src, 'sub dir'), { recursive: true })
+    fs.mkdirSync(remoteHome, { recursive: true })
+    fs.writeFileSync(path.join(src, 'hello.txt'), 'world')
+    fs.writeFileSync(path.join(src, 'sub dir', 'nested.txt'), 'ok')
+    fs.writeFileSync(path.join(src, 'ignored.log'), 'skip')
+    fs.writeFileSync(path.join(src, '.gitignore'), '*.log\n')
+    fs.writeFileSync(
+      fakeSsh,
+      `#!/bin/sh\nshift\ncd ${shQuote(remoteHome)}\nexec /bin/sh -c "$*"\n`,
+      { mode: 0o755 }
+    )
+    const dir = "~/My Projects/it's 100% $here [a]"
+    const cmd = copyCommand('box', src, dir)
+    const out = spawnSync('/bin/sh', ['-c', cmd], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, HOME: tmp, RSYNC_RSH: fakeSsh }
+    })
+    expect(out.status).toBe(0)
+    expect(out.stderr).toBe('')
+    const dest = path.join(remoteHome, "My Projects/it's 100% $here [a]")
+    expect(fs.readFileSync(path.join(dest, 'hello.txt'), 'utf8')).toBe('world')
+    expect(fs.readFileSync(path.join(dest, 'sub dir', 'nested.txt'), 'utf8')).toBe('ok')
+    expect(fs.existsSync(path.join(dest, 'ignored.log'))).toBe(false)
+    fs.rmSync(tmp, { recursive: true })
   })
 })
 
