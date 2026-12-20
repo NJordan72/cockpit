@@ -125,23 +125,53 @@ export async function listDirs(
     .sort((a, b) => b.usedMs - a.usedMs || b.mtimeMs - a.mtimeMs)
 }
 
+/** Expand `~` and normalize an absolute path (stripping trailing slashes except `/`), or null if relative. */
+export function normalizeAbsolutePath(p: string): string | null {
+  const trimmed = p.trim()
+  if (!trimmed) return null
+  const expanded = expandHome(trimmed)
+  if (!path.isAbsolute(expanded)) return null
+  return path.resolve(expanded)
+}
+
 /** Resolve a cwd from config/layout to an existing absolute directory. */
 export async function resolveCwd(cwd: string | undefined, fallback: string): Promise<string> {
   for (const candidate of [cwd, fallback]) {
     if (!candidate) continue
-    const abs = expandHome(candidate)
+    const abs = normalizeAbsolutePath(candidate)
+    if (!abs) continue
     try {
       if ((await fs.stat(abs)).isDirectory()) return abs
     } catch {
       // try the next one
     }
   }
-  return expandHome('~')
+  return path.resolve(expandHome('~'))
 }
 
 function parseLsofCwd(out: string): string | null {
   const line = out.split('\n').find((l) => l.startsWith('n'))
   return line ? line.slice(1) : null
+}
+
+/** Parse `lsof -a -p <pids> -d cwd -Fn` output into a map from PID to working directory. */
+export function parseLsofCwds(out: string): Map<number, string> {
+  const cwds = new Map<number, string>()
+  let pid: number | null = null
+  let fd: string | null = null
+  for (const line of out.split('\n')) {
+    if (line.startsWith('p')) {
+      const n = Number(line.slice(1))
+      pid = Number.isInteger(n) && n > 0 ? n : null
+      fd = null
+    } else if (line.startsWith('f')) {
+      fd = line.slice(1)
+    } else if (line.startsWith('n') && pid !== null && (fd === null || fd === 'cwd')) {
+      const dir = line.slice(1)
+      if (dir) cwds.set(pid, dir)
+    }
+  }
+  return cwds
 }
 
 /** The current working directory of a process, via lsof. */
@@ -158,15 +188,28 @@ export function processCwd(pid: number): Promise<string | null> {
   })
 }
 
-export function processCwdSync(pid: number): string | null {
+/** Current working directories for multiple processes in a single `lsof` call. */
+export function processCwdsSync(pids: readonly number[]): Map<number, string> {
+  const valid = [...new Set(pids.filter((p) => Number.isInteger(p) && p > 0))]
+  if (valid.length === 0) return new Map()
   try {
-    return parseLsofCwd(
-      execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], {
+    return parseLsofCwds(
+      execFileSync('lsof', ['-a', '-p', valid.join(','), '-d', 'cwd', '-Fn'], {
         timeout: 2000,
-        encoding: 'utf8'
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore']
       })
     )
-  } catch {
-    return null
+  } catch (err) {
+    // lsof exits 1 if any PID in the batch exited while still writing live PIDs to stdout.
+    const e = err as { stdout?: unknown; killed?: boolean }
+    if (!e.killed && typeof e.stdout === 'string' && e.stdout.length > 0) {
+      return parseLsofCwds(e.stdout)
+    }
+    return new Map()
   }
+}
+
+export function processCwdSync(pid: number): string | null {
+  return processCwdsSync([pid]).get(pid) ?? null
 }
