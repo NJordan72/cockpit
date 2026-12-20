@@ -143,8 +143,13 @@ const api: CockpitApi = {
   dirs: {
     list: () => ipcRenderer.invoke(IPC.dirsList)
   },
+  ssh: {
+    list: () => ipcRenderer.invoke(IPC.sshList)
+  },
   widgets: {
     list: () => ipcRenderer.invoke(IPC.widgetsList),
+    reload: () => ipcRenderer.invoke(IPC.widgetsReload),
+    openDir: () => ipcRenderer.invoke(IPC.widgetsOpenDir),
     onChange: (cb) => onWidgetsChanged(cb),
     call: (widgetId, method, params) =>
       ipcRenderer.invoke(IPC.widgetCall, widgetId, method, params),
@@ -171,6 +176,8 @@ const api: CockpitApi = {
     create: (req) => ipcRenderer.invoke(IPC.tasksCreate, req),
     remove: (path) => ipcRenderer.invoke(IPC.tasksRemove, path),
     cleanUp: () => ipcRenderer.invoke(IPC.tasksCleanUp),
+    listCleanup: () => ipcRenderer.invoke(IPC.tasksListCleanup),
+    applyCleanup: (selected) => ipcRenderer.invoke(IPC.tasksApplyCleanup, selected),
     open: (req) => ipcRenderer.send(IPC.tasksOpen, req),
     onOpen: onTaskOpen,
     onDraft: onTaskDraft,

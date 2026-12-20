@@ -14,12 +14,6 @@ import type { DirEntry } from '@shared/ipc'
 import { rankDirs } from './rankDirs'
 import { rankPages } from './rankPages'
 
-type CockpitWithSsh = typeof window.cockpit & {
-  ssh?: {
-    list?: () => Promise<SshHostEntry[]>
-  }
-}
-
 export interface PickerItem {
   key: string
   label: string
@@ -108,9 +102,9 @@ export function Picker({
     void window.cockpit.web.recent().then((recent) => {
       if (!cancelled) setPages(recent)
     })
-    const listSsh = (window.cockpit as CockpitWithSsh).ssh?.list
-    if (!sshHosts && listSsh) {
-      void listSsh()
+    if (!sshHosts) {
+      void window.cockpit.ssh
+        .list()
         .then((hosts) => {
           if (!cancelled) setDiscoveredHosts(hosts)
         })

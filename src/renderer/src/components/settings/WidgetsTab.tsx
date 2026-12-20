@@ -112,9 +112,9 @@ export function WidgetsTab({
     setRefreshing(true)
     setLoadError(null)
     try {
-      onReloadWidgets?.()
-      const list = await window.cockpit.widgets.list()
+      const list = await window.cockpit.widgets.reload()
       setWidgets(list)
+      onReloadWidgets?.()
       setNotice(
         `Refreshed — ${String(list.length)} ${list.length === 1 ? 'widget' : 'widgets'} found.`
       )
@@ -126,7 +126,10 @@ export function WidgetsTab({
   }, [refreshing, onReloadWidgets])
 
   const openWidgetsFolder = (): void => {
-    window.cockpit.editor.openFile(WIDGETS_DIR_HINT)
+    setLoadError(null)
+    void window.cockpit.widgets.openDir().catch((err: unknown) => {
+      setLoadError(`Could not open widgets folder: ${String(err)}`)
+    })
   }
 
   const readyCount = widgets.filter((w) => w.manifest !== null && w.error === null).length

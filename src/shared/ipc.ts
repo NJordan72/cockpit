@@ -10,13 +10,23 @@ import type {
   Layout,
   RecentPage,
   SettingsPatch,
+  SshHostEntry,
   WindowView
 } from './config'
 import type { LocalServer } from './ports'
 import type { PrAct, PrActResult, PrDetailResult, PrList, PrLogResult, PrRef } from './prs'
 import type { ReviewDiffResult, ReviewRef } from './review'
 import type { RunAction, RunDraft, RunStartRequest, RunView } from './runs'
-import type { NewTask, NewTaskResult, RepoSetupSuggestion, TaskDraft, TaskInfo } from './tasks'
+import type {
+  CleanupApplyResult,
+  CleanupCandidate,
+  CleanupSelection,
+  NewTask,
+  NewTaskResult,
+  RepoSetupSuggestion,
+  TaskDraft,
+  TaskInfo
+} from './tasks'
 import type { ThemeDefinition } from './theme'
 import type {
   PaneLabel,
@@ -59,7 +69,10 @@ export const IPC = {
   systemWatch: 'system:watch',
   systemSample: 'system:sample',
   dirsList: 'dirs:list',
+  sshList: 'ssh:list',
   widgetsList: 'widgets:list',
+  widgetsReload: 'widgets:reload',
+  widgetsOpenDir: 'widgets:open-dir',
   widgetsChanged: 'widgets:changed',
   widgetCall: 'widget:call',
   widgetEvent: 'widget:event',
@@ -90,6 +103,8 @@ export const IPC = {
   tasksCreate: 'tasks:create',
   tasksRemove: 'tasks:remove',
   tasksCleanUp: 'tasks:cleanup',
+  tasksListCleanup: 'tasks:list-cleanup',
+  tasksApplyCleanup: 'tasks:apply-cleanup',
   tasksOpen: 'tasks:open',
   tasksDraft: 'tasks:draft',
   tasksDetectSetup: 'tasks:detect-setup',
@@ -372,8 +387,16 @@ export interface CockpitApi {
   dirs: {
     list(): Promise<DirListing>
   }
+  ssh: {
+    /** Concrete Host entries discovered from ~/.ssh/config (including Include files). */
+    list(): Promise<SshHostEntry[]>
+  }
   widgets: {
     list(): Promise<WidgetInfo[]>
+    /** Force a rescan of the widgets folder and return the refreshed widget list. */
+    reload(): Promise<WidgetInfo[]>
+    /** Open the widgets folder (~/.cockpit/widgets or $COCKPIT_HOME/widgets) in Finder. */
+    openDir(): Promise<void>
     onChange(cb: (widgets: WidgetInfo[]) => void): () => void
     /** Run a widget's API call. The caller must have identified the widget. */
     call(widgetId: string, method: WidgetMethod, params: unknown): Promise<WidgetCallResult>
@@ -418,6 +441,10 @@ export interface CockpitApi {
     remove(path: string): Promise<boolean>
     /** Removes every task whose pull request merged with nothing newer, after asking. How many went. */
     cleanUp(): Promise<number>
+    /** Scans known repositories for finished worktrees, prunable metadata, and merged local branches. */
+    listCleanup(): Promise<CleanupCandidate[]>
+    /** Safely removes user-selected cleanup candidates after re-verifying safety checks. */
+    applyCleanup(selected: CleanupSelection[]): Promise<CleanupApplyResult>
     /** Opens a tab in a task in the window with terminals the user last worked in. */
     open(req: TaskOpenRequest): void
     /** Another window asked this one to open a tab in a task. */

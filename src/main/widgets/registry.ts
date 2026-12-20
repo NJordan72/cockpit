@@ -55,7 +55,7 @@ export class WidgetRegistry {
         if (this.rescanTimer) clearTimeout(this.rescanTimer)
         this.rescanTimer = setTimeout(() => {
           this.rescanTimer = null
-          if (this.rescan()) this.onChange(this.list())
+          this.rescan(true)
         }, RELOAD_DELAY_MS)
       })
       watcher.on('error', (err) => {
@@ -88,12 +88,16 @@ export class WidgetRegistry {
     return [...this.widgets.values()].map((w) => w.info).sort((a, b) => a.id.localeCompare(b.id))
   }
 
+  loaded(): LoadedWidget[] {
+    return [...this.widgets.values()].sort((a, b) => a.info.id.localeCompare(b.info.id))
+  }
+
   get(id: string): LoadedWidget | undefined {
     return this.widgets.get(id)
   }
 
   /** Re-read the folder list. Returns whether anything changed. */
-  private rescan(): boolean {
+  rescan(notify = false): boolean {
     let names: string[]
     try {
       names = fs.readdirSync(this.dir).filter((n) => !n.startsWith('.'))
@@ -112,8 +116,10 @@ export class WidgetRegistry {
         JSON.stringify(prev.info) !== JSON.stringify(next.info) ||
         prev.root !== next.root
       ) {
-        // A retargeted symlink is a new widget as far as the iframe is concerned.
-        if (prev && prev.root !== next.root) next.info.revision = prev.info.revision + 1
+        // A retargeted symlink or updated manifest gets a new revision so the iframe remounts.
+        if (prev && (prev.root !== next.root || prev.info.manifest !== null)) {
+          next.info.revision = prev.info.revision + 1
+        }
         this.widgets.set(name, next)
         changed = true
       }
@@ -125,6 +131,7 @@ export class WidgetRegistry {
       this.watchFolder(id, null)
       changed = true
     }
+    if (changed && notify) this.onChange(this.list())
     return changed
   }
 

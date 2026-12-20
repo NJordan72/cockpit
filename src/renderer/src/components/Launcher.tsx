@@ -13,12 +13,6 @@ import type { DirEntry } from '@shared/ipc'
 import { formatAgo } from '../sessions'
 import { rankDirs, type DirItem } from './rankDirs'
 
-type CockpitWithSsh = typeof window.cockpit & {
-  ssh?: {
-    list?: () => Promise<SshHostEntry[]>
-  }
-}
-
 export interface LauncherItem {
   path: string
   label: string
@@ -96,9 +90,9 @@ export function Launcher({
     void window.cockpit.dirs.list().then((l) => {
       if (!cancelled) setListing({ dirs: l.dirs, at: Date.now() })
     })
-    const listSsh = (window.cockpit as CockpitWithSsh).ssh?.list
-    if (!sshHosts && listSsh) {
-      void listSsh()
+    if (!sshHosts) {
+      void window.cockpit.ssh
+        .list()
         .then((hosts) => {
           if (!cancelled) setDiscoveredHosts(hosts)
         })
