@@ -852,4 +852,60 @@ describe('plans', () => {
     expect(kept[0]?.title).toBe(`Plan ${String(ACTIVITY_MAX_PLANS + 2)}`)
     expect(kept.at(-1)?.title).toBe('Plan 3')
   })
+
+  it('records hand-started agent lifecycle and Codex tools/files without duplicating Ended', () => {
+    log.started('sh', null)
+    log.setCwd('sh', CWD)
+    expect(log.cwd('sh')).toBe(CWD)
+    log.agentStarted('sh', 'codex')
+    log.codexTool('sh', {
+      label: 'Shell',
+      text: 'bun test',
+      detail: null,
+      command: { text: 'bun test', cwd: CWD },
+      file: null
+    })
+    log.codexTool('sh', {
+      label: 'Edit',
+      text: 'src/a.ts',
+      detail: null,
+      command: null,
+      file: `${CWD}/src/a.ts`
+    })
+    log.codexFiles(
+      'sh',
+      [
+        { path: `${CWD}/src/a.ts`, change: 'read', added: 0, removed: 0 },
+        { path: `${CWD}/src/a.ts`, change: 'edited', added: 5, removed: 2 },
+        { path: `${CWD}/src/new.ts`, change: 'created', added: 10, removed: 0 }
+      ],
+      CWD
+    )
+    log.codexToolFailed('sh', 'Shell', 'Exited with code 1')
+    log.agentEnded('sh')
+    log.agentEnded('sh') // second Ended is suppressed
+
+    const snap = log.snapshot('sh')
+    expect(snap.entries.map((e) => [e.kind, e.label, e.text])).toEqual([
+      ['session', 'Started', 'Codex'],
+      ['tool', 'Shell', 'bun test'],
+      ['tool', 'Edit', 'src/a.ts'],
+      ['fail', 'Shell', 'Exited with code 1'],
+      ['session', 'Ended', '']
+    ])
+    expect(snap.entries[1]?.command).toEqual({ text: 'bun test', cwd: CWD })
+    expect(snap.entries[2]?.file).toBe(`${CWD}/src/a.ts`)
+    expect(snap.files).toMatchObject([
+      { path: `${CWD}/src/new.ts`, display: 'src/new.ts', change: 'created', edits: 1, added: 10 },
+      {
+        path: `${CWD}/src/a.ts`,
+        display: 'src/a.ts',
+        change: 'edited',
+        reads: 1,
+        edits: 1,
+        added: 5,
+        removed: 2
+      }
+    ])
+  })
 })

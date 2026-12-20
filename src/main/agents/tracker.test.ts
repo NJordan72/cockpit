@@ -450,4 +450,37 @@ describe('with hooks', () => {
     ])
     t.close()
   })
+
+  it('promotes a Shell pane to an agent and demotes back to output heuristic cleanly', () => {
+    tracker.spawn('sh1', 'tok-sh', null)
+    expect(state('sh1').agent).toBeNull()
+
+    tracker.promote('sh1', 'codex')
+    expect(state('sh1').agent).toBe('codex')
+    tracker.reportPane('sh1', report({ kind: 'working', clears: true }, 'Fix bug', 's-1'))
+    tracker.recordToolCall('sh1', 3)
+    expect(state('sh1')).toMatchObject({
+      status: 'working',
+      agent: 'codex',
+      title: 'Fix bug',
+      sessionId: 's-1',
+      toolCalls: 3
+    })
+
+    // Demoting restores plain Shell state and the output-silence heuristic.
+    tracker.demote('sh1')
+    expect(state('sh1')).toMatchObject({
+      status: 'idle',
+      agent: null,
+      title: null,
+      tokens: null,
+      sessionId: null,
+      activeMs: 0,
+      toolCalls: 0
+    })
+    stream(1200, 'sh1')
+    expect(status('sh1')).toBe('working')
+    vi.advanceTimersByTime(DEFAULT_TIMINGS.quietMs + 50)
+    expect(status('sh1')).toBe('idle')
+  })
 })

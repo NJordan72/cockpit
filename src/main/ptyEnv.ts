@@ -40,7 +40,8 @@ const INHERITED_TERMINAL_VARS = new RegExp(
       'CLAUDE_CODE_SESSION_.*',
       'CLAUDE_CODE_MESSAGING_.*',
       'COCKPIT_SESSION_ID',
-      'COCKPIT_SOCKET'
+      'COCKPIT_SOCKET',
+      'COCKPIT_CLAUDE_SETTINGS'
     ].join('|') +
     ')$'
 )
@@ -63,18 +64,70 @@ export function paneEnv(parent: NodeJS.ProcessEnv): Record<string, string> {
  */
 export const SYNC_OUTPUT_ENV = { CLAUDE_CODE_FORCE_SYNC_OUTPUT: '1' }
 
+/**
+ * Tells Antigravity CLI (agy) to emit OSC 7501 Program Status reports without
+ * requiring a terminal probe reply. Only agy reads it, so every pane gets it
+ * (including Shell panes, where a user may start `agy` by hand).
+ */
+export const AGY_OSC7501_ENV = { AGY_CLI_OSC7501: 'on' }
+
+/** Prepends non-empty directories to a colon-separated PATH, dropping duplicates. */
+export function prependPath(current: string | undefined, dirs: readonly string[]): string {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const d of dirs) {
+    if (!d || seen.has(d)) continue
+    seen.add(d)
+    out.push(d)
+  }
+  if (current) {
+    for (const d of current.split(':')) {
+      if (!d || seen.has(d)) continue
+      seen.add(d)
+      out.push(d)
+    }
+  }
+  return out.join(':')
+}
+
+/** Removes exact occurrences of `dir` from a colon-separated PATH. */
+export function stripPathDir(current: string | undefined, dir: string): string {
+  if (!current) return ''
+  return current
+    .split(':')
+    .filter((d) => d.length > 0 && d !== dir)
+    .join(':')
+}
+
+export interface SpawnEnvOptions {
+  /** Cockpit pane session token, injected when provided. */
+  sessionId?: string
+  /** Cockpit event socket path, injected when provided. */
+  socket?: string
+  /** Directories prepended to PATH (e.g. ~/.cockpit/agents/bin for local Shell panes). */
+  prependPath?: readonly string[]
+}
+
 /** A local pane's whole environment. `extra`, from the agent monitor, wins over the rest. */
 export function spawnEnv(
   parent: NodeJS.ProcessEnv,
-  extra: Record<string, string> = {}
+  extra: Record<string, string> = {},
+  opts: SpawnEnvOptions = {}
 ): Record<string, string> {
-  return {
+  const env: Record<string, string> = {
     ...paneEnv(parent),
     TERM: 'xterm-256color',
     COLORTERM: 'truecolor',
     TERM_PROGRAM: 'Cockpit',
     ...SYNC_OUTPUT_ENV,
+    ...AGY_OSC7501_ENV,
     LANG: parent.LANG ?? 'en_US.UTF-8',
+    ...(opts.sessionId ? { COCKPIT_SESSION_ID: opts.sessionId } : {}),
+    ...(opts.socket ? { COCKPIT_SOCKET: opts.socket } : {}),
     ...extra
   }
+  if (opts.prependPath && opts.prependPath.length > 0) {
+    env.PATH = prependPath(env.PATH, opts.prependPath)
+  }
+  return env
 }
