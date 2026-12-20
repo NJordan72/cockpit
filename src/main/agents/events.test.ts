@@ -139,6 +139,46 @@ describe('parseClaudeHook', () => {
     expect(parseClaudeHook('SessionStart', { session_id: '  ' }).sessionId).toBeNull()
   })
 
+  it('ends the turn on an interrupted main-thread tool failure, but keeps subagent failures working', () => {
+    const input = { command: 'sleep 30' }
+    expect(
+      parseClaudeHook('PostToolUseFailure', {
+        ...base,
+        tool_name: 'Bash',
+        tool_input: input,
+        tool_use_id: 'toolu_1',
+        is_interrupt: true
+      }).signal
+    ).toEqual({ kind: 'idle' })
+    expect(
+      parseClaudeHook('PostToolUseFailure', {
+        ...base,
+        agent_id: 'a1',
+        tool_name: 'Bash',
+        tool_input: input,
+        tool_use_id: 'toolu_2',
+        is_interrupt: true
+      }).signal
+    ).toEqual({
+      kind: 'working',
+      resolves: toolKey('Bash', input),
+      ends: { id: 'toolu_2', scope: 'Bash@a1' }
+    })
+    expect(
+      parseClaudeHook('PostToolUseFailure', {
+        ...base,
+        tool_name: 'Bash',
+        tool_input: input,
+        tool_use_id: 'toolu_3',
+        error: 'exit 1'
+      }).signal
+    ).toEqual({
+      kind: 'working',
+      resolves: toolKey('Bash', input),
+      ends: { id: 'toolu_3', scope: 'Bash@main' }
+    })
+  })
+
   it('falls back to the event name from the URL when the payload is unreadable', () => {
     expect(parseClaudeHook('Stop', null).signal).toEqual({ kind: 'done', message: null })
     expect(parseClaudeHook('PostToolUse', 'not json').signal).toMatchObject({ kind: 'working' })

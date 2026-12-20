@@ -64,6 +64,8 @@ interface Watched {
   watcher: TerminalWatcher
   /** Claude's hooks got through, so they drive the status and its terminal reports don't. */
   hooked: boolean
+  /** Last signal kind emitted by the terminal watcher. */
+  lastSignal: AgentSignal['kind'] | null
 }
 
 interface Transcript {
@@ -85,6 +87,8 @@ export class AgentMonitor {
   private remote = new Set<string>()
   private transcripts = new Map<string, Transcript>()
   private focused: string | null = null
+  /** True while tracker.report() is processing a Claude hook that activity.claude() will handle next. */
+  private inClaudeHook = false
 
   private readonly onChange: (paneId: string) => void
   private readonly reply: (paneId: string, data: string) => void
@@ -95,12 +99,22 @@ export class AgentMonitor {
     this.files = installAgentFiles(opts.home)
     this.activity = new ActivityLog(opts.onActivity)
     this.notifier = new Notifier({ ...opts, status: (id) => this.tracker.get(id) })
-    this.tracker = new StatusTracker((paneId, prev, next) => {
-      this.notifier.changed(paneId, prev, next)
-      opts.onChange(paneId)
-      // A turn that ends while the user is looking at it has been seen.
-      if (next.status === 'done' && paneId === this.focused) this.tracker.seen(paneId)
-    })
+    this.tracker = new StatusTracker(
+      (paneId, prev, next) => {
+        if (
+          !this.inClaudeHook &&
+          prev &&
+          (prev.status === 'working' || prev.status === 'needs-input') &&
+          next.status === 'idle'
+        ) {
+          this.activity.idle(paneId)
+        }
+        this.notifier.changed(paneId, prev, next)
+        opts.onChange(paneId)
+      },
+      undefined,
+      (paneId) => paneId === this.focused
+    )
     this.server = new EventServer(socketPath(opts.home), (e) => this.onEvent(e), opts.runRequests)
   }
 
@@ -144,11 +158,14 @@ export class AgentMonitor {
     const watcher =
       agent === 'codex'
         ? new CodexWatcher(prompted, reply)
-        : agent === 'agy' || (agent === 'claude' && remote)
+        : agent === 'agy' || agent === 'claude'
           ? new ProgramStatusWatcher(agent, reply)
           : null
-    if (agent && watcher) this.watchers.set(paneId, { agent, watcher, hooked: false })
-    else this.watchers.delete(paneId)
+    if (agent && watcher) {
+      this.watchers.set(paneId, { agent, watcher, hooked: false, lastSignal: null })
+    } else {
+      this.watchers.delete(paneId)
+    }
     this.tracker.spawn(paneId, token, agent)
     this.activity.started(paneId, agent)
     // cockpit-run is in the agents folder. A login shell's path_helper moves
@@ -197,8 +214,19 @@ export class AgentMonitor {
     const watched = this.watchers.get(paneId)
     if (!watched) return
     const reports = watched.watcher.feed(data)
-    if (watched.hooked) return
     for (const r of reports) {
+      const prevSignal = watched.lastSignal
+      watched.lastSignal = r.signal.kind
+      if (watched.hooked) {
+        // Hooks drive working/waiting/done, but Claude sends no hook on Esc
+        // interrupt or refused dialog — OSC 7501 idle clears stuck state.
+        // Skip idle that follows OSC done so it cannot race the next turn.
+        if (r.signal.kind === 'idle' && prevSignal !== 'done') {
+          logReport(paneId, `${watched.agent}:osc`, r.signal)
+          this.tracker.reportPane(paneId, r)
+        }
+        continue
+      }
       logReport(paneId, watched.agent, r.signal)
       this.tracker.reportPane(paneId, r)
       this.activity.terminal(paneId, r.signal)
@@ -246,7 +274,15 @@ export class AgentMonitor {
     const report = parseClaudeHook(e.event, e.payload)
     const paneId = this.tracker.paneFor(e.token)
     logReport(paneId, `claude:${e.event}`, report.signal)
-    if (!paneId || !this.tracker.report(e.token, report)) return false
+    if (!paneId) return false
+    this.inClaudeHook = true
+    let ok: boolean
+    try {
+      ok = this.tracker.report(e.token, report)
+    } finally {
+      this.inClaudeHook = false
+    }
+    if (!ok) return false
     const watched = this.watchers.get(paneId)
     if (watched) watched.hooked = true
     this.activity.claude(paneId, e.event, e.payload)

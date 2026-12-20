@@ -75,7 +75,7 @@ describe('AgentMonitor', () => {
   it('ends a Codex turn the user sent when Codex goes back to its prompt', () => {
     const osc = (state: string): string => `\x1b]7501;state=${state}:app=codex\x1b\\`
     const launch = monitor.launch('codex', { prompt: 'fix it' })
-    expect(launch).toEqual({ command: `codex 'fix it'`, agent: 'codex', prompted: true })
+    expect(launch).toEqual({ command: `codex -- 'fix it'`, agent: 'codex', prompted: true })
     monitor.spawn('cx', 'codex', false, launch.prompted)
     monitor.output('cx', osc('idle') + osc('working'))
     expect(monitor.status('cx')?.status).toBe('working')
@@ -119,16 +119,57 @@ describe('AgentMonitor', () => {
     expect(path.dirname(monitor.files.run)).toBe(monitor.files.dir)
   })
 
-  it("leaves a finished turn done until it's seen, and idles one the user is watching", async () => {
+  it("leaves a finished turn done until it's seen, and idles one the user is watching without flashing done", async () => {
     const a = monitor.spawn('pane-a', 'claude')
     const b = monitor.spawn('pane-b', 'claude')
     monitor.setFocused('pane-b')
+    await hook(b, 'UserPromptSubmit', { prompt: 'work' })
+    const observedB: string[] = []
+    changed = []
+    const origCheck = monitor.status('pane-b')?.status
+    expect(origCheck).toBe('working')
     expect(await hook(a, 'Stop', { last_assistant_message: 'ok' })).toBe(204)
     expect(await hook(b, 'Stop', { last_assistant_message: 'ok' })).toBe(204)
+    observedB.push(...changed.filter((id) => id === 'pane-b'))
     expect(monitor.status('pane-a')?.status).toBe('done')
     expect(monitor.status('pane-b')?.status).toBe('idle')
+    // Focused pane transitioned working -> idle in one change, never flashing done.
+    expect(observedB).toEqual(['pane-b'])
     monitor.setFocused('pane-a')
     expect(monitor.status('pane-a')?.status).toBe('idle')
+  })
+
+  it('clears stuck Claude state and settles pending permissions/plans on OSC 7501 idle', async () => {
+    const osc = (state: string): string => `\x1b]7501;state=${state}:app=claude-code\x1b\\`
+    const env = monitor.spawn('pane-c', 'claude')
+    monitor.output('pane-c', '\x1b]7501;?\x1b\\')
+    expect(replies).toEqual([['pane-c', '\x1b]7501;?\x1b\\']])
+
+    await hook(env, 'UserPromptSubmit', { prompt: 'plan it' })
+    monitor.output('pane-c', osc('working'))
+    await hook(env, 'PreToolUse', {
+      tool_name: 'ExitPlanMode',
+      tool_use_id: 't1',
+      tool_input: { plan: '# Plan A\n- step', planFilePath: '/tmp/plan-a.md' }
+    })
+    await hook(env, 'PermissionRequest', {
+      tool_name: 'ExitPlanMode',
+      tool_input: { plan: '# Plan A\n- step', planFilePath: '/tmp/plan-a.md' }
+    })
+    expect(monitor.status('pane-c')?.status).toBe('needs-input')
+
+    // User cancels with Esc; Claude emits OSC 7501 idle with no hook.
+    monitor.output('pane-c', osc('idle'))
+    expect(monitor.status('pane-c')?.status).toBe('idle')
+    const snap = monitor.activity.snapshot('pane-c')
+    expect(snap.plans[0]?.status).toBe('rejected')
+    expect(snap.entries.at(-1)).toMatchObject({ kind: 'fail', label: 'ExitPlanMode denied' })
+
+    // Normal OSC done -> idle sequence must not race a newly submitted prompt.
+    await hook(env, 'UserPromptSubmit', { prompt: 'turn 2' })
+    monitor.output('pane-c', osc('done'))
+    monitor.output('pane-c', osc('idle'))
+    expect(monitor.status('pane-c')?.status).toBe('working')
   })
 
   it('refuses events from a token it no longer knows', async () => {

@@ -88,8 +88,9 @@ export interface SubagentRun {
 export const PLAN_TOOL = 'ExitPlanMode'
 
 /**
- * A plan Claude Code put to the user with ExitPlanMode. There's no hook for
- * the user turning one down, so a plan that wasn't approved stays proposed.
+ * A plan Claude Code put to the user with ExitPlanMode. A plan is proposed
+ * while waiting for approval, approved on PostToolUse, or rejected when the
+ * turn ends, a new prompt is sent, or the dialog is denied without approval.
  */
 export interface AgentPlan {
   /**
@@ -98,14 +99,14 @@ export interface AgentPlan {
    * name one, as Claude Code 1.x didn't.
    */
   file: string | null
-  /** The plan, in Markdown, as last proposed or approved. */
+  /** The plan, in Markdown, as last proposed, approved, or rejected. */
   text: string
   /** Its first heading, or its first line. */
   title: string
-  status: 'proposed' | 'approved'
+  status: 'proposed' | 'approved' | 'rejected'
   /** When it was first proposed (ms since the epoch). */
   proposed: number
-  /** When it was last proposed or approved. */
+  /** When it was last proposed, approved, or rejected. */
   at: number
   /** How many times it was proposed. Claude proposes again after the user asks for changes. */
   rounds: number
