@@ -1,8 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { PaneSession } from '@shared/ipc'
+import { useFrameActions } from './hudContext'
 import {
+  annunciatorRect,
   annunciators,
+  annunciatorTooltip,
   attitudeAt,
+  blipHitRect,
   blips,
   formatTokens,
   headingTicks,
@@ -10,17 +14,28 @@ import {
   PITCH_RUNGS,
   planTraffic,
   totalTokens,
-  type Blip
+  type Blip,
+  type TrafficPlan
 } from './hudModel'
 
-interface Props {
+export interface HudProps {
   sessions: readonly PaneSession[]
   /** It moves only while it's on screen. */
   visible: boolean
+  /** Jump straight to a concrete session when its traffic blip is clicked. */
+  onFocusSession?: (paneId: string) => void
+  /** Jump to the next session waiting on user input when the INPUT pill is clicked. */
+  onNextAttention?: () => void
 }
 
 /** About 30 frames a second: the motion is slow, so more buys nothing. */
 const FRAME_MS = 33
+
+const NO_DRAG_HIT_STYLE: React.CSSProperties = {
+  pointerEvents: 'auto',
+  cursor: 'pointer',
+  WebkitAppRegion: 'no-drag'
+} as React.CSSProperties
 
 function useReducedMotion(): boolean {
   const [reduce, setReduce] = useState(
@@ -42,14 +57,24 @@ function useReducedMotion(): boolean {
 /**
  * The built-in banner: a head-up display in the theme's colors. The heading
  * tape and horizon drift through a calm flight, each agent session is a
- * traffic blip, and the lights along the bottom show what needs you.
+ * clickable traffic blip, and the lights along the bottom show what needs you.
  */
-export function Hud({ sessions, visible }: Props): React.JSX.Element {
+export function Hud({
+  sessions,
+  visible,
+  onFocusSession,
+  onNextAttention
+}: HudProps): React.JSX.Element {
+  const frameActions = useFrameActions()
+  const focusSession = onFocusSession ?? frameActions.onFocusSession
+  const nextAttention = onNextAttention ?? frameActions.onNextAttention
   const box = useRef<HTMLDivElement>(null)
   const tape = useRef<SVGGElement>(null)
   const horizon = useRef<SVGGElement>(null)
   const readout = useRef<SVGTextElement>(null)
   const [size, setSize] = useState<{ w: number; h: number } | null>(null)
+  const [hoveredBlip, setHoveredBlip] = useState<string | null>(null)
+  const [hoveredInput, setHoveredInput] = useState(false)
   const reduce = useReducedMotion()
   const uid = `hud${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`
 
@@ -109,94 +134,197 @@ export function Hud({ sessions, visible }: Props): React.JSX.Element {
   const traffic = blips(sessions)
   const lights = annunciators(sessions)
   const tokens = totalTokens(sessions)
+  const plan = m && size ? planTraffic(traffic.length, m, size.w) : null
+  const inputIndex = lights.findIndex((a) => a.id === 'needs-input')
+  const inputLight = inputIndex >= 0 ? lights[inputIndex] : undefined
+  const inputClickable = inputLight !== undefined && inputLight.count > 0
+  const inputRect = inputClickable && m && size ? annunciatorRect(inputIndex, m, size.h) : null
 
   return (
-    <div className="hud" ref={box} aria-hidden="true">
-      {m && size && (
-        <svg width={size.w} height={size.h} viewBox={`0 0 ${String(size.w)} ${String(size.h)}`}>
-          <defs>
-            <linearGradient id={`${uid}-fade`}>
-              <stop offset="0" stopColor="#fff" stopOpacity="0" />
-              <stop offset="0.16" stopColor="#fff" />
-              <stop offset="0.84" stopColor="#fff" />
-              <stop offset="1" stopColor="#fff" stopOpacity="0" />
-            </linearGradient>
-            <mask
-              id={`${uid}-mask`}
-              maskUnits="userSpaceOnUse"
-              x="0"
-              y="0"
-              width={size.w}
-              height={size.h}
-            >
-              <rect width={size.w} height={size.h} fill={`url(#${uid}-fade)`} />
-            </mask>
-            <clipPath id={`${uid}-sky`}>
-              <rect x="0" y={34 * m.s} width={size.w} height={size.h - 34 * m.s} />
-            </clipPath>
-          </defs>
+    <div className="hud" ref={box} style={{ position: 'relative' }}>
+      {m && size && plan && (
+        <>
+          <svg width={size.w} height={size.h} viewBox={`0 0 ${String(size.w)} ${String(size.h)}`}>
+            <defs>
+              <linearGradient id={`${uid}-fade`}>
+                <stop offset="0" stopColor="#fff" stopOpacity="0" />
+                <stop offset="0.16" stopColor="#fff" />
+                <stop offset="0.84" stopColor="#fff" />
+                <stop offset="1" stopColor="#fff" stopOpacity="0" />
+              </linearGradient>
+              <mask
+                id={`${uid}-mask`}
+                maskUnits="userSpaceOnUse"
+                x="0"
+                y="0"
+                width={size.w}
+                height={size.h}
+              >
+                <rect width={size.w} height={size.h} fill={`url(#${uid}-fade)`} />
+              </mask>
+              <clipPath id={`${uid}-sky`}>
+                <rect x="0" y={34 * m.s} width={size.w} height={size.h - 34 * m.s} />
+              </clipPath>
+            </defs>
 
-          <g mask={`url(#${uid}-mask)`}>
-            <HeadingTape ticks={ticks} m={m} tapeRef={tape} />
-            <g clipPath={`url(#${uid}-sky)`}>
-              <g ref={horizon}>
-                <Horizon m={m} width={size.w} />
+            <g aria-hidden="true">
+              <g mask={`url(#${uid}-mask)`}>
+                <HeadingTape ticks={ticks} m={m} tapeRef={tape} />
+                <g clipPath={`url(#${uid}-sky)`}>
+                  <g ref={horizon}>
+                    <Horizon m={m} width={size.w} />
+                  </g>
+                </g>
               </g>
+
+              {/* The heading readout, over the middle of the tape. */}
+              <rect
+                className="hud-box"
+                x={m.cx - 16 * m.s}
+                y={1.5 * m.s}
+                width={32 * m.s}
+                height={13 * m.s}
+                rx={2 * m.s}
+              />
+              <text
+                ref={readout}
+                className="hud-readout"
+                x={m.cx}
+                y={11.5 * m.s}
+                fontSize={10.5 * m.s}
+                textAnchor="middle"
+              />
+              <path
+                className="hud-fill"
+                d={`M${String(m.cx)} ${String(24 * m.s)} l${String(-4 * m.s)} ${String(6 * m.s)} h${String(8 * m.s)} z`}
+              />
+
+              <FlightPathMarker m={m} />
             </g>
-          </g>
 
-          {/* The heading readout, over the middle of the tape. */}
-          <rect
-            className="hud-box"
-            x={m.cx - 16 * m.s}
-            y={1.5 * m.s}
-            width={32 * m.s}
-            height={13 * m.s}
-            rx={2 * m.s}
-          />
-          <text
-            ref={readout}
-            className="hud-readout"
-            x={m.cx}
-            y={11.5 * m.s}
-            fontSize={10.5 * m.s}
-            textAnchor="middle"
-          />
-          <path
-            className="hud-fill"
-            d={`M${String(m.cx)} ${String(24 * m.s)} l${String(-4 * m.s)} ${String(6 * m.s)} h${String(8 * m.s)} z`}
-          />
+            <Traffic
+              blips={traffic}
+              plan={plan}
+              m={m}
+              hoveredId={hoveredBlip}
+              onFocusSession={focusSession}
+            />
 
-          <FlightPathMarker m={m} />
-          <Traffic blips={traffic} m={m} width={size.w} />
+            {lights.map((a, i) => {
+              const rect = annunciatorRect(i, m, size.h)
+              const clickable = a.id === 'needs-input' && a.count > 0
+              const tip = annunciatorTooltip(a)
+              return (
+                <g
+                  key={a.id}
+                  className={`hud-ann ${a.id}${a.count > 0 ? ' on' : ''}`}
+                  data-hud-ann={a.id}
+                  style={
+                    clickable
+                      ? {
+                          ...NO_DRAG_HIT_STYLE,
+                          ...(hoveredInput ? { filter: 'brightness(1.15)' } : {})
+                        }
+                      : undefined
+                  }
+                  onClick={clickable ? () => nextAttention?.() : undefined}
+                >
+                  <title>{tip}</title>
+                  <rect
+                    x={rect.x}
+                    y={rect.y}
+                    width={rect.width}
+                    height={rect.height}
+                    rx={1.5 * m.s}
+                  />
+                  <text
+                    x={rect.x + rect.width / 2}
+                    y={rect.y + 10 * m.s}
+                    fontSize={8 * m.s}
+                    textAnchor="middle"
+                  >
+                    {a.count > 0 ? `${a.label} ${String(a.count)}` : a.label}
+                  </text>
+                </g>
+              )
+            })}
 
-          {lights.map((a, i) => {
-            const w = 50 * m.s
-            const x = 10 * m.s + i * (w + 5 * m.s)
-            const y = size.h - 21 * m.s
+            {tokens !== null && (
+              <text
+                className="hud-ctx"
+                x={size.w - 10 * m.s}
+                y={size.h - 10.5 * m.s}
+                fontSize={9 * m.s}
+                textAnchor="end"
+              >
+                <tspan className="hud-ctx-label">CTX </tspan>
+                {formatTokens(tokens)}
+              </text>
+            )}
+          </svg>
+
+          {/* HTML hit-target overlays punch reliable no-drag cutouts inside Electron's
+              top-edge window drag region while keeping surrounding HUD chrome draggable. */}
+          {traffic.slice(0, plan.xs.length).map((b, i) => {
+            const x = plan.xs[i]
+            if (x === undefined) return null
+            const hit = blipHitRect(x, m)
             return (
-              <g key={a.id} className={`hud-ann ${a.id}${a.count > 0 ? ' on' : ''}`}>
-                <rect x={x} y={y} width={w} height={14 * m.s} rx={1.5 * m.s} />
-                <text x={x + w / 2} y={y + 10 * m.s} fontSize={8 * m.s} textAnchor="middle">
-                  {a.count > 0 ? `${a.label} ${String(a.count)}` : a.label}
-                </text>
-              </g>
+              <button
+                key={b.paneId}
+                type="button"
+                data-hud-blip={b.paneId}
+                title={b.tooltip}
+                aria-label={b.tooltip}
+                onMouseEnter={() => setHoveredBlip(b.paneId)}
+                onMouseLeave={() => setHoveredBlip((cur) => (cur === b.paneId ? null : cur))}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  focusSession?.(b.paneId)
+                }}
+                style={{
+                  ...NO_DRAG_HIT_STYLE,
+                  position: 'absolute',
+                  left: hit.x,
+                  top: hit.y,
+                  width: hit.width,
+                  height: hit.height,
+                  padding: 0,
+                  border: 0,
+                  background: 'transparent',
+                  borderRadius: 'var(--radius)'
+                }}
+              />
             )
           })}
 
-          {tokens !== null && (
-            <text
-              className="hud-ctx"
-              x={size.w - 10 * m.s}
-              y={size.h - 10.5 * m.s}
-              fontSize={9 * m.s}
-              textAnchor="end"
-            >
-              <tspan className="hud-ctx-label">CTX </tspan>
-              {formatTokens(tokens)}
-            </text>
+          {inputClickable && inputRect && (
+            <button
+              type="button"
+              data-hud-action="next-attention"
+              title={annunciatorTooltip(inputLight)}
+              aria-label={annunciatorTooltip(inputLight)}
+              onMouseEnter={() => setHoveredInput(true)}
+              onMouseLeave={() => setHoveredInput(false)}
+              onClick={(e) => {
+                e.stopPropagation()
+                nextAttention?.()
+              }}
+              style={{
+                ...NO_DRAG_HIT_STYLE,
+                position: 'absolute',
+                left: inputRect.x,
+                top: inputRect.y,
+                width: inputRect.width,
+                height: inputRect.height,
+                padding: 0,
+                border: 0,
+                background: 'transparent',
+                borderRadius: 'var(--radius)'
+              }}
+            />
           )}
-        </svg>
+        </>
       )}
     </div>
   )
@@ -327,14 +455,17 @@ function FlightPathMarker({
 
 function Traffic({
   blips: list,
+  plan,
   m,
-  width
+  hoveredId,
+  onFocusSession
 }: {
   blips: Blip[]
+  plan: TrafficPlan
   m: NonNullable<ReturnType<typeof hudMetrics>>
-  width: number
+  hoveredId: string | null
+  onFocusSession?: (paneId: string) => void
 }): React.JSX.Element {
-  const plan = planTraffic(list.length, m, width)
   const y = m.cy - 46 * m.s
   const r = 5 * m.s
   return (
@@ -345,28 +476,38 @@ function Traffic({
         const diamond = `M${String(x)} ${String(y - r)} L${String(x + r)} ${String(y)} L${String(x)} ${String(y + r)} L${String(x - r)} ${String(y)} Z`
         const c = 9 * m.s
         const k = 3.5 * m.s
+        const hovered = hoveredId === b.paneId
+        const brackets = [
+          [-1, -1],
+          [1, -1],
+          [1, 1],
+          [-1, 1]
+        ]
+          .map(
+            ([sx = 0, sy = 0]) =>
+              `M${String(x + sx * c)} ${String(y + sy * c - sy * k)} V${String(y + sy * c)} H${String(x + sx * c - sx * k)}`
+          )
+          .join(' ')
         return (
-          <g key={b.id} className={`hud-blip ${b.status}`}>
+          <g
+            key={b.paneId}
+            className={`hud-blip ${b.status}`}
+            data-pane-id={b.paneId}
+            style={NO_DRAG_HIT_STYLE}
+            onClick={() => onFocusSession?.(b.paneId)}
+          >
+            <title>{b.tooltip}</title>
             {b.status === 'needs-input' ? (
               <circle className="hud-glyph" cx={x} cy={y} r={r} />
             ) : (
               <path className="hud-glyph" d={diamond} strokeWidth={1.4 * m.s} />
             )}
-            {b.focused && (
+            {(b.focused || hovered) && (
               <path
                 className="hud-target"
-                d={[
-                  [-1, -1],
-                  [1, -1],
-                  [1, 1],
-                  [-1, 1]
-                ]
-                  .map(
-                    ([sx = 0, sy = 0]) =>
-                      `M${String(x + sx * c)} ${String(y + sy * c - sy * k)} V${String(y + sy * c)} H${String(x + sx * c - sx * k)}`
-                  )
-                  .join(' ')}
+                d={brackets}
                 strokeWidth={1.1 * m.s}
+                style={!b.focused && hovered ? { opacity: 0.45 } : undefined}
               />
             )}
             {b.tag && (
