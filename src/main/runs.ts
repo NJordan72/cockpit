@@ -104,12 +104,14 @@ export class RunStore {
   /** Long-running git/gh I/O detached from `this.serial`. */
   private readonly inflight = new Set<Promise<void>>()
   private readonly prs = new Map<string, { state: TaskPr['state'] | null; at: number }>()
+  private readonly loaded: Promise<void>
   private chain: Promise<unknown>
   private queued = false
   private sent = ''
 
   constructor(private readonly opts: RunStoreOptions) {
-    this.chain = this.load()
+    this.loaded = this.load()
+    this.chain = this.loaded
   }
 
   private now(): number {
@@ -133,6 +135,11 @@ export class RunStore {
       this.queued = false
       await this.evaluate()
     })
+  }
+
+  /** Waits only for the initial persisted runs load (never blocks on in-flight git/gh I/O). */
+  ready(): Promise<void> {
+    return this.loaded
   }
 
   /** Waits for every queued change, check, and in-flight I/O task. */
@@ -435,9 +442,9 @@ export class RunStore {
             changed = true
           } else if (
             rec.error !== undefined &&
-            (facts[item.id]?.agent !== null || facts[item.id]?.task?.pr !== null)
+            (facts[item.id]?.agent !== null || s?.phase === 'review')
           ) {
-            // Started manually after an earlier open() failure.
+            // Started manually or opened a new PR after an earlier open() failure.
             this.deferred.delete(key)
             const next = { ...rec, startedAt: rec.startedAt ?? this.now() }
             delete next.error

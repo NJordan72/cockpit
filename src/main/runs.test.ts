@@ -655,6 +655,71 @@ describe('RunStore', () => {
     expect(phases(s.list()[0])).toEqual({ a: 'working' })
   })
 
+  it('keeps an item stuck when retry hits open() === false on a branch with an ignored closed PR', async () => {
+    let allowOpen = true
+    const s = store({
+      open: (r) => {
+        if (!allowOpen) return false
+        opened.push(r)
+        return true
+      }
+    })
+    const id = await started(s, graph([item('a')]))
+    setPr('me/a', pr('closed', { number: 7 }))
+    s.poke()
+    await s.idle()
+    expect(phases(s.list()[0])).toEqual({ a: 'stuck' })
+
+    // Retry while open() fails: ignored closed PR #7 must not clear the open() error.
+    allowOpen = false
+    expect(await s.act(id, 'retry', 'a')).toEqual({ ok: true })
+    await s.idle()
+    s.poke()
+    await s.idle()
+    expect(phases(s.list()[0])).toEqual({ a: 'stuck' })
+    expect(s.list()[0]?.items[0]?.state.reason).toBe("Couldn't open a tab for this item")
+  })
+
+  it('ready() resolves once initial load finishes without waiting on slow create I/O', async () => {
+    const first = store()
+    const id = await started(first, graph([item('a')]))
+
+    let releaseCreate = (): void => undefined
+    let createStarted = (): void => undefined
+    const createInFlight = new Promise<void>((r) => (createStarted = r))
+    createDelay = new Promise<void>((r) => (releaseCreate = r))
+    const restored = store({
+      create: async (req): Promise<NewTaskResult> => {
+        created.push(req)
+        createStarted()
+        if (createDelay) await createDelay
+        const t = task(req)
+        tasks.push(t)
+        return { ok: true, path: t.path, existing: false }
+      }
+    })
+    await restored.ready()
+    expect(restored.list().map((r) => r.id)).toEqual([id])
+
+    // Start a second run whose create() is blocked; ready() still resolves immediately.
+    const sub2 = restored.submit(graph([item('b')]), { kind: 'script' }, 'x')
+    if (!sub2.ok) throw new Error('not submitted')
+    await restored.confirm({
+      id: sub2.id,
+      mode: 'merge',
+      maxParallel: 1,
+      presetId: 'claude',
+      repo: '~/dev/app'
+    })
+    await createInFlight
+    await restored.ready()
+    expect(restored.list().map((r) => r.id)).toContain(sub2.id)
+
+    createDelay = null
+    releaseCreate()
+    await restored.idle()
+  })
+
   it('aborts fixCi delivery if PR checks recover while readPrDetail is in flight', async () => {
     let releaseDetail = (): void => undefined
     let detailStarted = (): void => undefined
