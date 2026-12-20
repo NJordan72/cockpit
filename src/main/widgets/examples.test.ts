@@ -29,6 +29,14 @@ describe('example widgets', () => {
     const { permissions } = parseManifest(raw, 'shortcut-stories').manifest
     expect(sessionsAllow(permissions.sessions, 'label')).toBe(true)
   })
+
+  it('respect theme color-scheme in example widget stylesheets', () => {
+    for (const rel of ['hello/hello.css', 'shortcut-stories/style.css']) {
+      const css = fs.readFileSync(path.join(EXAMPLES, rel), 'utf8')
+      expect(css, rel).toMatch(/html\s*\{[^}]*color-scheme:\s*var\(--color-scheme\)/)
+      expect(css, rel).not.toMatch(/color-scheme:\s*dark/)
+    }
+  })
 })
 
 describe("Shortcut Stories' branch matching", () => {
