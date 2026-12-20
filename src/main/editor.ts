@@ -9,6 +9,12 @@ import { shQuote } from './agents/launch'
 /** Editor CLIs hand the path to the app and exit; one that waits is cut off here. */
 const TIMEOUT_MS = 15_000
 
+/** Login shell used to run editor commands, falling back when SHELL is unset or blank. */
+export function editorShell(env: NodeJS.ProcessEnv = process.env): string {
+  const s = env.SHELL?.trim() ?? ''
+  return s.length > 0 ? s : '/bin/zsh'
+}
+
 /** The shell command that opens `target` in `editor` ("zed", "code -g"). */
 export function editorCommand(editor: string, target: string): string {
   return `${editor} ${shQuote(target)}`
@@ -19,7 +25,7 @@ export function openInEditor(editor: string | null, target: string): Promise<str
   if (!editor) return shell.openPath(target).then((err) => (err ? err : null))
   return new Promise((resolve) => {
     execFile(
-      process.env.SHELL ?? '/bin/zsh',
+      editorShell(),
       ['-l', '-c', editorCommand(editor, target)],
       { cwd: os.homedir(), timeout: TIMEOUT_MS },
       (err, _stdout, stderr) => {
