@@ -141,10 +141,16 @@ export function TaskDialog({
   }
 
   return (
-    <div className="picker-backdrop">
+    <div
+      className="picker-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !busy) onCancel()
+      }}
+    >
       <form
         className="secret-prompt task-dialog"
         role="dialog"
+        aria-modal="true"
         aria-label="New task"
         onSubmit={(e) => {
           e.preventDefault()

@@ -22,12 +22,14 @@ export function SaveCommandDialog({ prompt, paneId, onClose }: Props): React.JSX
     nameRef.current?.select()
   }, [])
 
+  const canSaveRepo = paneId !== null
+  const effectiveScope: CommandScope = canSaveRepo ? scope : 'global'
   const valid = COMMAND_NAME.test(name) && body.trim() !== ''
 
   const save = async (overwrite: boolean): Promise<void> => {
     const r = await window.cockpit.commands.save(paneId, {
       name,
-      scope,
+      scope: effectiveScope,
       body,
       description,
       overwrite
@@ -41,10 +43,16 @@ export function SaveCommandDialog({ prompt, paneId, onClose }: Props): React.JSX
   }
 
   return (
-    <div className="picker-backdrop">
+    <div
+      className="picker-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose(false)
+      }}
+    >
       <form
         className="secret-prompt save-command"
         role="dialog"
+        aria-modal="true"
         aria-label="Save as command"
         onSubmit={(e) => {
           e.preventDefault()
@@ -104,12 +112,27 @@ export function SaveCommandDialog({ prompt, paneId, onClose }: Props): React.JSX
         />
         <div className="save-command-scope" role="radiogroup" aria-label="Where">
           <label>
-            <input type="radio" checked={scope === 'global'} onChange={() => setScope('global')} />{' '}
+            <input
+              type="radio"
+              checked={effectiveScope === 'global'}
+              onChange={() => setScope('global')}
+            />{' '}
             Everywhere <code>~/.claude/commands/</code>
           </label>
-          <label>
-            <input type="radio" checked={scope === 'repo'} onChange={() => setScope('repo')} /> This
-            repo <code>.claude/commands/</code>
+          <label
+            title={
+              canSaveRepo ? undefined : 'Focus a pane in a repository to save a repo-scoped command'
+            }
+            style={canSaveRepo ? undefined : { opacity: 0.5, cursor: 'not-allowed' }}
+          >
+            <input
+              type="radio"
+              checked={effectiveScope === 'repo'}
+              disabled={!canSaveRepo}
+              onChange={() => setScope('repo')}
+            />{' '}
+            This repo <code>.claude/commands/</code>
+            {!canSaveRepo && <span className="save-command-optional"> (no active pane)</span>}
           </label>
         </div>
         {error && <p className="save-command-error">{error}</p>}

@@ -116,10 +116,16 @@ export function RunDialog({
       : 'the default branch'
 
   return (
-    <div className="picker-backdrop">
+    <div
+      className="picker-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) cancel()
+      }}
+    >
       <form
         className="secret-prompt task-dialog run-dialog"
         role="dialog"
+        aria-modal="true"
         aria-label="Start a run"
         onSubmit={(e) => {
           e.preventDefault()
