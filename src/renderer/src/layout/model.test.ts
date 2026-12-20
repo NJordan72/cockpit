@@ -3,10 +3,22 @@ import type { LayoutNode, PaneNode, SplitNode } from '@shared/config'
 import {
   allPanes,
   arrange,
+  DEFAULT_TERMINAL_PADDING_X,
+  DEFAULT_TERMINAL_PADDING_Y,
+  DEFAULT_TERMINAL_SCROLLBAR_W,
   dragSizes,
+  estimatePaneGridSize,
   findWebPane,
+  LABEL_ROW_HEIGHT,
+  LABEL_STRIP_BORDER,
+  labelStripHeight,
   makeWebPane,
+  MIN_TERMINAL_COLS,
+  MIN_TERMINAL_ROWS,
   neighbor,
+  paneGridSize,
+  paneInnerSize,
+  panePixelRects,
   removePane,
   splitPane
 } from './model'
@@ -117,5 +129,161 @@ describe('findWebPane', () => {
     expect(findWebPane(root, 'http://localhost:5173')).toEqual(web)
     expect(findWebPane(root, 'http://localhost:5173/settings')).toEqual(web)
     expect(findWebPane(root, 'http://localhost:3000')).toBeNull()
+  })
+})
+
+describe('panePixelRects', () => {
+  it('fills the entire workspace for a single pane', () => {
+    const rects = panePixelRects(pane('a'), { width: 1000, height: 700 })
+    expect(rects.get('a')).toEqual({ x: 0, y: 0, w: 1000, h: 700 })
+  })
+
+  it('computes nested split rects honoring uneven ratios', () => {
+    const root: SplitNode = {
+      type: 'split',
+      id: 's1',
+      direction: 'row',
+      sizes: [0.3, 0.7],
+      children: [
+        pane('left'),
+        {
+          type: 'split',
+          id: 's2',
+          direction: 'column',
+          sizes: [0.25, 0.75],
+          children: [pane('top'), pane('bottom')]
+        }
+      ]
+    }
+    const rects = panePixelRects(root, { width: 1000, height: 800 })
+    expect(rects.get('left')).toEqual({ x: 0, y: 0, w: 300, h: 800 })
+    expect(rects.get('top')).toEqual({ x: 300, y: 0, w: 700, h: 200 })
+    expect(rects.get('bottom')).toEqual({ x: 300, y: 200, w: 700, h: 600 })
+  })
+
+  it('subtracts divider thickness along each split axis', () => {
+    const root: SplitNode = {
+      type: 'split',
+      id: 's1',
+      direction: 'row',
+      sizes: [0.5, 0.5],
+      children: [
+        pane('a'),
+        {
+          type: 'split',
+          id: 's2',
+          direction: 'column',
+          sizes: [0.25, 0.5, 0.25],
+          children: [pane('b1'), pane('b2'), pane('b3')]
+        }
+      ]
+    }
+    // Row usable width = 1004 - 4 = 1000 -> 500 each, b starts at x = 504.
+    // Column usable height = 808 - 2*4 = 800 -> 200, 400, 200 with 4px gaps.
+    const rects = panePixelRects(root, { width: 1004, height: 808 }, { dividerThickness: 4 })
+    expect(rects.get('a')).toEqual({ x: 0, y: 0, w: 500, h: 808 })
+    expect(rects.get('b1')).toEqual({ x: 504, y: 0, w: 500, h: 200 })
+    expect(rects.get('b2')).toEqual({ x: 504, y: 204, w: 500, h: 400 })
+    expect(rects.get('b3')).toEqual({ x: 504, y: 608, w: 500, h: 200 })
+  })
+
+  it('clamps zero, negative, non-finite bounds and oversized dividers safely', () => {
+    const split: SplitNode = {
+      type: 'split',
+      id: 's',
+      direction: 'row',
+      sizes: [0.5, 0.5],
+      children: [pane('a'), pane('b')]
+    }
+    expect(panePixelRects(split, { width: 0, height: -20 }).get('a')).toEqual({
+      x: 0,
+      y: 0,
+      w: 0,
+      h: 0
+    })
+    expect(panePixelRects(split, { width: Number.NaN, height: 400 }).get('b')).toEqual({
+      x: 0,
+      y: 0,
+      w: 0,
+      h: 400
+    })
+    // Divider larger than workspace width clamps usable space to 0 without negative widths.
+    const cramped = panePixelRects(split, { width: 5, height: 100 }, { dividerThickness: 20 })
+    expect(cramped.get('a')?.w).toBe(0)
+    expect(cramped.get('b')?.w).toBe(0)
+  })
+})
+
+describe('labelStripHeight and paneInnerSize', () => {
+  it('computes label strip height for 0, positive, and invalid counts', () => {
+    expect(labelStripHeight(0)).toBe(0)
+    expect(labelStripHeight(-3)).toBe(0)
+    expect(labelStripHeight(Number.NaN)).toBe(0)
+    expect(labelStripHeight(1)).toBe(LABEL_ROW_HEIGHT + LABEL_STRIP_BORDER)
+    expect(labelStripHeight(2)).toBe(2 * LABEL_ROW_HEIGHT + LABEL_STRIP_BORDER)
+  })
+
+  it('subtracts terminal padding, scrollbar width, and extra chrome height', () => {
+    expect(paneInnerSize({ w: 800, h: 600 })).toEqual({
+      width: 800 - DEFAULT_TERMINAL_PADDING_X - DEFAULT_TERMINAL_SCROLLBAR_W,
+      height: 600 - DEFAULT_TERMINAL_PADDING_Y
+    })
+    expect(
+      paneInnerSize(
+        { w: 800, h: 600 },
+        { paddingX: 10, paddingY: 8, scrollbarWidth: 0, extraHeight: 23 }
+      )
+    ).toEqual({ width: 790, height: 569 })
+    // Clamps to 0 when chrome exceeds pane size.
+    expect(paneInnerSize({ w: 10, h: 5 })).toEqual({ width: 0, height: 0 })
+  })
+})
+
+describe('paneGridSize and estimatePaneGridSize', () => {
+  const cell = { width: 8, height: 17 }
+
+  it('matches FitAddon col/row calculation', () => {
+    // 1000 - 12 (paddingX) - 14 (scrollbar) = 974 -> floor(974 / 8) = 121 cols
+    // 700 - 10 (paddingY) = 690 -> floor(690 / 17) = 40 rows
+    expect(paneGridSize({ w: 1000, h: 700 }, cell)).toEqual({ cols: 121, rows: 40 })
+    // Without scrollbar (scrollback = 0): 1000 - 12 = 988 -> floor(988 / 8) = 123 cols
+    expect(paneGridSize({ w: 1000, h: 700 }, cell, { scrollbarWidth: 0 })).toEqual({
+      cols: 123,
+      rows: 40
+    })
+  })
+
+  it('clamps tiny positive panes to minimum grid dimensions', () => {
+    expect(paneGridSize({ w: 10, h: 10 }, cell)).toEqual({
+      cols: MIN_TERMINAL_COLS,
+      rows: MIN_TERMINAL_ROWS
+    })
+  })
+
+  it('returns null when rect or cell dimensions are zero or invalid', () => {
+    expect(paneGridSize({ w: 0, h: 700 }, cell)).toBeNull()
+    expect(paneGridSize({ w: 1000, h: 0 }, cell)).toBeNull()
+    expect(paneGridSize({ w: 1000, h: 700 }, { width: 0, height: 17 })).toBeNull()
+    expect(paneGridSize({ w: 1000, h: 700 }, { width: 8, height: Number.NaN })).toBeNull()
+  })
+
+  it('estimates split panes accurately with and without label strips', () => {
+    const root: SplitNode = {
+      type: 'split',
+      id: 's1',
+      direction: 'row',
+      sizes: [0.4, 0.6],
+      children: [pane('a'), pane('b')]
+    }
+    const ws = { width: 1000, height: 700 }
+    // Pane a: w = 400 -> innerW = 374 -> floor(374 / 8) = 46; innerH = 690 -> floor(690 / 17) = 40
+    expect(estimatePaneGridSize(root, 'a', ws, cell)).toEqual({ cols: 46, rows: 40 })
+    // Pane b: w = 600 -> innerW = 574 -> floor(574 / 8) = 71; with 2 labels: innerH = 690 - 45 = 645 -> floor(645 / 17) = 37
+    expect(estimatePaneGridSize(root, 'b', ws, cell, { labelCount: 2 })).toEqual({
+      cols: 71,
+      rows: 37
+    })
+    // Missing pane id returns null.
+    expect(estimatePaneGridSize(root, 'missing', ws, cell)).toBeNull()
   })
 })
