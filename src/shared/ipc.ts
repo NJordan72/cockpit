@@ -27,6 +27,21 @@ import type {
   TaskDraft,
   TaskInfo
 } from './tasks'
+import type {
+  PaneTeamInfo,
+  TeamAction,
+  TeamBoardPaneRequest,
+  TeamCreateRequest,
+  TeamCreateResult,
+  TeamDeliveryMode,
+  TeamLaunchPane,
+  TeamPostRequest,
+  TeamPostResult,
+  TeamRef,
+  TeamReopenResult,
+  TeamResult,
+  TeamView
+} from './teams'
 import type { ThemeDefinition } from './theme'
 import type {
   PaneLabel,
@@ -114,6 +129,17 @@ export const IPC = {
   runsStart: 'runs:start',
   runsDiscard: 'runs:discard',
   runsAct: 'runs:act',
+  teamsList: 'teams:list',
+  teamsChanged: 'teams:changed',
+  teamsCreate: 'teams:create',
+  teamsPost: 'teams:post',
+  teamsSetLeader: 'teams:set-leader',
+  teamsSetDelivery: 'teams:set-delivery',
+  teamsNudge: 'teams:nudge',
+  teamsAct: 'teams:act',
+  teamsReopen: 'teams:reopen',
+  teamsOpenBoard: 'teams:open-board',
+  teamsOpenMember: 'teams:open-member',
   panesClose: 'panes:close',
   commandsList: 'commands:list',
   commandsSave: 'commands:save',
@@ -156,6 +182,8 @@ export interface PaneSession extends SessionInfo {
   model: string | null
   /** Local dev-server URLs detected in the pane's output. */
   ports: LocalServer[]
+  /** Team membership metadata when this pane belongs to a cross-harness team. */
+  team?: PaneTeamInfo | null
 }
 
 export interface PtyCreateOptions {
@@ -179,6 +207,8 @@ export interface PtyCreateOptions {
   prompt?: string
   /** The quick command the pane runs, by id; main passes on its model and effort. */
   quick?: string
+  /** Team membership binding so main injects COCKPIT_TEAM_* env vars and tracks delivery. */
+  team?: TeamRef
 }
 
 /** A widget asks for a new agent session that starts with a prompt. */
@@ -226,6 +256,13 @@ export interface ReviewPaneRequest {
 export interface WebPaneRequest {
   paneId: string
   url: string
+}
+
+/** Asks a terminal window to open a reopened team member pane. */
+export interface TeamOpenMemberRequest {
+  teamId: string
+  teamTitle: string
+  launch: TeamLaunchPane
 }
 
 /** A native context menu. The chosen item's id comes back, or null. */
@@ -465,6 +502,33 @@ export interface CockpitApi {
     /** The user closed the dialog without starting the run. */
     discard(id: string): void
     act(id: string, action: RunAction, itemId?: string): Promise<RunResult>
+  }
+  teams: {
+    /** Every cross-harness team, newest first, with live roster status and board messages. */
+    list(): Promise<TeamView[]>
+    onChange(cb: (teams: TeamView[]) => void): () => void
+    /** Creates a team, its shared board and instructions, and returns pane launch specs. */
+    create(req: TeamCreateRequest): Promise<TeamCreateResult>
+    /** Posts a user message or steering directive to a team's shared board. */
+    post(req: TeamPostRequest): Promise<TeamPostResult>
+    /** Delegates team leadership to another member. */
+    setLeader(teamId: string, memberId: string): Promise<TeamResult>
+    /** Updates automated PTY delivery mode for a team. */
+    setDelivery(teamId: string, mode: TeamDeliveryMode): Promise<TeamResult>
+    /** Immediately nudges an idle member to check unread board messages. */
+    nudge(teamId: string, memberId: string): Promise<TeamResult>
+    /** Pauses, resumes, completes, stops, or removes a team. */
+    act(teamId: string, action: TeamAction, summary?: string): Promise<TeamResult>
+    /** Prepares a fresh pane launch to bring an offline member back into the team. */
+    reopen(teamId: string, memberId: string): Promise<TeamReopenResult>
+    /** Opens a team's shared message board pane in the terminal window. */
+    openBoard(req: TeamBoardPaneRequest): void
+    /** Another window asked this one to open a team board pane. */
+    onOpenBoard(cb: (req: TeamBoardPaneRequest) => void): () => void
+    /** Opens a reopened team member pane in the terminal window. */
+    openMember(req: TeamOpenMemberRequest): void
+    /** Another window asked this one to open a reopened team member pane. */
+    onOpenMember(cb: (req: TeamOpenMemberRequest) => void): () => void
   }
   prs: {
     /** Open pull requests for the pane's repository, through gh. */

@@ -14,11 +14,13 @@ import {
   type PtyCreateOptions,
   type PtyExitInfo,
   type SystemSample,
+  type TeamOpenMemberRequest,
   type WebPaneRequest,
   type WindowInfo
 } from '@shared/ipc'
 import type { RunDraft, RunView } from '@shared/runs'
 import type { TaskDraft, TaskInfo } from '@shared/tasks'
+import type { TeamBoardPaneRequest, TeamView } from '@shared/teams'
 import type { ThemeDefinition } from '@shared/theme'
 import type { SecretPrompt, WidgetEventTopic, WidgetInfo } from '@shared/widgets'
 
@@ -79,6 +81,9 @@ const onTaskOpen: Subscribe<[TaskOpenRequest]> = channel(IPC.tasksOpen)
 const onTaskDraft: Subscribe<[TaskDraft]> = channel(IPC.tasksDraft)
 const onRunsChanged: Subscribe<[RunView[]]> = channel(IPC.runsChanged)
 const onRunDraft: Subscribe<[RunDraft]> = channel(IPC.runsDraft)
+const onTeamsChanged: Subscribe<[TeamView[]]> = channel(IPC.teamsChanged)
+const onTeamOpenBoard: Subscribe<[TeamBoardPaneRequest]> = channel(IPC.teamsOpenBoard)
+const onTeamOpenMember: Subscribe<[TeamOpenMemberRequest]> = channel(IPC.teamsOpenMember)
 const onPrPane: Subscribe<[PrPaneRequest]> = channel(IPC.prsPane)
 const onReviewPane: Subscribe<[ReviewPaneRequest]> = channel(IPC.reviewPane)
 const onWebOpenPane: Subscribe<[WebPaneRequest]> = channel(IPC.webOpenPane)
@@ -190,6 +195,21 @@ const api: CockpitApi = {
     start: (req) => ipcRenderer.invoke(IPC.runsStart, req),
     discard: (id) => ipcRenderer.send(IPC.runsDiscard, id),
     act: (id, action, itemId) => ipcRenderer.invoke(IPC.runsAct, id, action, itemId)
+  },
+  teams: {
+    list: () => ipcRenderer.invoke(IPC.teamsList),
+    onChange: onTeamsChanged,
+    create: (req) => ipcRenderer.invoke(IPC.teamsCreate, req),
+    post: (req) => ipcRenderer.invoke(IPC.teamsPost, req),
+    setLeader: (teamId, memberId) => ipcRenderer.invoke(IPC.teamsSetLeader, teamId, memberId),
+    setDelivery: (teamId, mode) => ipcRenderer.invoke(IPC.teamsSetDelivery, teamId, mode),
+    nudge: (teamId, memberId) => ipcRenderer.invoke(IPC.teamsNudge, teamId, memberId),
+    act: (teamId, action, summary) => ipcRenderer.invoke(IPC.teamsAct, teamId, action, summary),
+    reopen: (teamId, memberId) => ipcRenderer.invoke(IPC.teamsReopen, teamId, memberId),
+    openBoard: (req) => ipcRenderer.send(IPC.teamsOpenBoard, req),
+    onOpenBoard: onTeamOpenBoard,
+    openMember: (req) => ipcRenderer.send(IPC.teamsOpenMember, req),
+    onOpenMember: onTeamOpenMember
   },
   prs: {
     list: (paneId) => ipcRenderer.invoke(IPC.prsList, paneId),

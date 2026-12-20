@@ -19,13 +19,13 @@ const widgetsGroup = (): FrameSplit => ({
   children: []
 })
 
-/** Pull requests, tasks, runs, and saved commands, one at a time. */
+/** Pull requests, tasks, runs, teams, and saved commands, one at a time. */
 const reposGroup = (size?: number): FrameTabs => ({
   type: 'tabs',
   id: 'repo',
   ...(size === undefined ? {} : { size }),
   active: 'prs',
-  children: [panel('prs'), panel('tasks'), panel('runs'), panel('commands')]
+  children: [panel('prs'), panel('tasks'), panel('runs'), panel('teams'), panel('commands')]
 })
 
 /** Tab bar across the top, terminals, and a sidebar on the right. */

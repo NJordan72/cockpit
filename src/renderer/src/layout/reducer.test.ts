@@ -393,4 +393,29 @@ describe('background runs', () => {
     expect(findPane(l.tabs[0]?.root ?? pane('x'), 'a')?.resume).toBeUndefined()
     expect(findPane(l.tabs[0]?.root ?? pane('x'), 'a')?.sessionId).toBeUndefined()
   })
+
+  it('opens named colored team tabs and updates team board titles', () => {
+    const board: PaneNode = {
+      type: 'pane',
+      id: 'b1',
+      presetId: 'shell',
+      cwd: '~/dev/app',
+      teamBoard: 't1',
+      title: 'Old'
+    }
+    let l = layoutReducer(
+      { tabs: [], activeTabId: null },
+      {
+        type: 'newTeamTab',
+        root: board,
+        activePaneId: 'b1',
+        name: 'Team · OAuth',
+        color: 'cyan'
+      }
+    )
+    expect(l.tabs[0]?.name).toBe('Team · OAuth')
+    expect(l.tabs[0]?.color).toBe('cyan')
+    l = layoutReducer(l, { type: 'setTeamBoardTitle', paneId: 'b1', title: 'Updated OAuth' })
+    expect(findPane(l.tabs[0]?.root ?? board, 'b1')?.title).toBe('Updated OAuth')
+  })
 })

@@ -79,6 +79,18 @@ import {
   type TaskDraft,
   type TaskInfo
 } from '@shared/tasks'
+import {
+  isMemberId,
+  isTeamId,
+  isTeamRef,
+  TEAM_DELIVERY_MODES,
+  type TeamCreateResult,
+  type TeamDeliveryMode,
+  type TeamPostResult,
+  type TeamReopenResult,
+  type TeamResult,
+  type TeamView
+} from '@shared/teams'
 import { BUILT_IN_LAYOUTS, DEFAULT_LAYOUT_ID, layoutChoices } from '@shared/layouts'
 import {
   MAX_PARALLEL,
@@ -124,6 +136,7 @@ import { runRequests, RunStore } from './runs'
 import { registerSchemes } from './schemes'
 import { SystemMonitor } from './system'
 import { defaultBranch, detectRepoSetup, mainCheckout, TaskStore, withSetup } from './tasks'
+import { isTeamAction, teamRequests, TeamStore } from './teams'
 import { ThemeStore } from './themes'
 import { restartPrompt, signedWithDeveloperId, Updates } from './updater'
 import { TreeWatcher } from './watch'
@@ -145,11 +158,13 @@ const ptys = new PtyManager({
     cancelPromptQueue(id)
     ports.clear(id)
     agents.exited(id)
+    teams?.paneExited(id)
   },
   killed: (id) => {
     cancelPromptQueue(id)
     ports.clear(id)
     agents.killed(id)
+    teams?.paneClosed(id)
   }
 })
 let config: ConfigStore
@@ -165,7 +180,9 @@ let tasks: TaskStore
 let tasksTimer: NodeJS.Timeout | null = null
 /** Null until startup makes it, since session changes can arrive before then. */
 let runs: RunStore | null = null
-/** Run notifications, kept so a click still reaches them. */
+/** Null until startup makes it, since session changes can arrive before then. */
+let teams: TeamStore | null = null
+/** Run and team notifications, kept so a click still reaches them. */
 const runNotices = new Set<Notification>()
 const branches = new BranchTracker(branchDir, () => sessionsChanged())
 let branchesTimer: NodeJS.Timeout | null = null
@@ -296,7 +313,8 @@ function sessions(): PaneSession[] {
       status: (id) => agents.status(id),
       branch: (id) => branches.get(id),
       labels: (id) => widgets.labels.of(id),
-      ports: (id) => ports.get(id)
+      ports: (id) => ports.get(id),
+      team: (id) => teams?.paneTeamInfo(id) ?? null
     },
     focusedPaneId()
   )
@@ -502,6 +520,7 @@ const PROMPT_SUBMIT_MS = 150
 
 interface PromptQueue {
   pid: number
+  allowCustom: boolean
   pending: string[]
   timer: NodeJS.Timeout | null
 }
@@ -527,7 +546,7 @@ function flushNextPrompt(paneId: string): void {
     return
   }
   const status = agents.status(paneId)
-  if (!status?.agent || status.status === 'exited') {
+  if (!status || (!q.allowCustom && !status.agent) || status.status === 'exited') {
     cancelPromptQueue(paneId)
     return
   }
@@ -545,7 +564,7 @@ function flushNextPrompt(paneId: string): void {
       return
     }
     const now = agents.status(paneId)
-    if (!now?.agent || now.status === 'exited') {
+    if (!now || (!q.allowCustom && !now.agent) || now.status === 'exited') {
       cancelPromptQueue(paneId)
       return
     }
@@ -561,19 +580,14 @@ function flushNextPrompt(paneId: string): void {
   }, PROMPT_SUBMIT_MS)
 }
 
-/**
- * Types a prompt into a pane running Claude Code, Codex, or agy, as a bracketed
- * paste so newlines stay in the prompt, then presses Enter. Concurrent sends to
- * the same pane are serialized so pastes never interleave, and pending submits
- * abort if the pane exits, restarts, or enters kids mode.
- */
-function sendPrompt(paneId: string, prompt: string): boolean {
+function enqueuePrompt(paneId: string, prompt: string, allowCustom: boolean): boolean {
   if (kidsActive) return false
   const status = agents.status(paneId)
   const pid = ptys.pid(paneId)
   const text = prompt.trim()
   if (
-    !status?.agent ||
+    !status ||
+    (!allowCustom && !status.agent) ||
     status.status === 'exited' ||
     pid === null ||
     !text ||
@@ -587,12 +601,29 @@ function sendPrompt(paneId: string, prompt: string): boolean {
     q = undefined
   }
   if (!q) {
-    q = { pid, pending: [], timer: null }
+    q = { pid, allowCustom, pending: [], timer: null }
     promptQueues.set(paneId, q)
+  } else if (allowCustom) {
+    q.allowCustom = true
   }
   q.pending.push(text)
   flushNextPrompt(paneId)
   return true
+}
+
+/**
+ * Types a prompt into a pane running Claude Code, Codex, or agy, as a bracketed
+ * paste so newlines stay in the prompt, then presses Enter. Concurrent sends to
+ * the same pane are serialized so pastes never interleave, and pending submits
+ * abort if the pane exits, restarts, or enters kids mode.
+ */
+function sendPrompt(paneId: string, prompt: string): boolean {
+  return enqueuePrompt(paneId, prompt, false)
+}
+
+/** Delivers a team board update or steering directive to a bound team pane (including custom CLIs). */
+function deliverTeamPrompt(paneId: string, prompt: string): boolean {
+  return enqueuePrompt(paneId, prompt, true)
 }
 
 /** Asks the chrome of the terminal window to open a new agent session that starts with `prompt`. */
@@ -652,6 +683,17 @@ function runNotice(title: string, body: string, worktree: string | null): void {
   n.on('click', () => {
     const pane = worktree ? panesIn(worktree)[0] : undefined
     if (pane) revealPane(pane)
+  })
+  n.on('close', () => runNotices.delete(n))
+  n.show()
+}
+
+function teamNotice(title: string, body: string, paneId: string | null): void {
+  if (kidsActive || !Notification.isSupported()) return
+  const n = new Notification({ title, body })
+  runNotices.add(n)
+  n.on('click', () => {
+    if (paneId) revealPane(paneId)
   })
   n.on('close', () => runNotices.delete(n))
   n.show()
@@ -1092,9 +1134,10 @@ function setKids(active: boolean, from: CockpitWindow | null = null): void {
   windowsChanged()
   applyMenu()
   updateFocus()
-  // Run items and deferred update offers wait while kids mode is on.
+  // Run items, team deliveries, and deferred update offers wait while kids mode is on.
   if (!active) {
     runs?.poke()
+    teams?.onPaneStatusChanged()
     if (!quitting) updates?.nudge()
   }
   if (target) send(target, IPC.kidsChanged, active)
@@ -1459,13 +1502,19 @@ function registerIpc(): void {
       },
       host !== undefined
     )
-    const env = agents.spawn(
+    const baseEnv = agents.spawn(
       opts.id,
       launch.agent,
       host !== undefined,
       launch.prompted,
       host ? undefined : cwd
     )
+    const teamRef = isTeamRef(opts.team) ? opts.team : null
+    if (teamRef && teams) {
+      teams.bindPane(teamRef.teamId, teamRef.memberId, opts.id)
+    }
+    const teamEnv = teamRef && teams ? teams.memberEnv(teamRef.teamId, teamRef.memberId) : null
+    const env = teamEnv ? { ...baseEnv, ...teamEnv } : baseEnv
     ports.clear(opts.id)
     // A new task's worktree runs its repository's setup first, once.
     // Keep it in pendingSetups if PTY spawn fails so it isn't lost.
@@ -1836,6 +1885,156 @@ function registerIpc(): void {
     }
     return runs.act(id, action as RunAction, itemId)
   })
+  ipcMain.handle(IPC.teamsList, async (e): Promise<TeamView[]> => {
+    if (!trusted(e)) throw new Error('untrusted sender')
+    if (!teams) return []
+    await teams.ready()
+    return teams.list()
+  })
+  ipcMain.handle(IPC.teamsCreate, async (e, req: unknown): Promise<TeamCreateResult> => {
+    if (!trusted(e) || !teams) return { ok: false, error: 'untrusted sender' }
+    if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+    await teams.ready()
+    return teams.create(req)
+  })
+  ipcMain.handle(IPC.teamsPost, async (e, req: unknown): Promise<TeamPostResult> => {
+    if (!trusted(e) || !teams || typeof req !== 'object' || req === null) {
+      return { ok: false, error: 'untrusted sender' }
+    }
+    if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+    const r = req as Record<string, unknown>
+    if (!isTeamId(r.teamId) || typeof r.body !== 'string') {
+      return { ok: false, error: 'Invalid team message request' }
+    }
+    const to = Array.isArray(r.to)
+      ? r.to.filter((t): t is string => typeof t === 'string')
+      : undefined
+    const kind =
+      r.kind === 'directive' || r.kind === 'status' || r.kind === 'post' ? r.kind : 'post'
+    const replyTo =
+      typeof r.replyTo === 'number' && Number.isInteger(r.replyTo) ? r.replyTo : undefined
+    await teams.ready()
+    return teams.post({
+      teamId: r.teamId,
+      caller: { kind: 'user' },
+      body: r.body,
+      to,
+      kind,
+      replyTo
+    })
+  })
+  ipcMain.handle(
+    IPC.teamsSetLeader,
+    async (e, teamId: unknown, memberId: unknown): Promise<TeamResult> => {
+      if (!trusted(e) || !teams || !isTeamId(teamId) || !isMemberId(memberId)) {
+        return { ok: false, error: 'Invalid team leader request' }
+      }
+      if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+      await teams.ready()
+      return teams.setLeader(teamId, memberId)
+    }
+  )
+  ipcMain.handle(
+    IPC.teamsSetDelivery,
+    async (e, teamId: unknown, mode: unknown): Promise<TeamResult> => {
+      if (
+        !trusted(e) ||
+        !teams ||
+        !isTeamId(teamId) ||
+        !TEAM_DELIVERY_MODES.includes(mode as TeamDeliveryMode)
+      ) {
+        return { ok: false, error: 'Invalid delivery mode' }
+      }
+      if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+      await teams.ready()
+      return teams.setDeliveryMode(teamId, mode as TeamDeliveryMode)
+    }
+  )
+  ipcMain.handle(
+    IPC.teamsNudge,
+    async (e, teamId: unknown, memberId: unknown): Promise<TeamResult> => {
+      if (!trusted(e) || !teams || !isTeamId(teamId) || !isMemberId(memberId)) {
+        return { ok: false, error: 'Invalid nudge request' }
+      }
+      if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+      await teams.ready()
+      return teams.nudge(teamId, memberId, { kind: 'user' })
+    }
+  )
+  ipcMain.handle(
+    IPC.teamsAct,
+    async (e, teamId: unknown, action: unknown, summary: unknown): Promise<TeamResult> => {
+      if (!trusted(e) || !teams || !isTeamId(teamId) || !isTeamAction(action)) {
+        return { ok: false, error: 'Invalid team action' }
+      }
+      if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+      await teams.ready()
+      return teams.act(teamId, action, {
+        summary: typeof summary === 'string' ? summary : undefined,
+        caller: { kind: 'user' }
+      })
+    }
+  )
+  ipcMain.handle(
+    IPC.teamsReopen,
+    async (e, teamId: unknown, memberId: unknown): Promise<TeamReopenResult> => {
+      if (!trusted(e) || !teams || !isTeamId(teamId) || !isMemberId(memberId)) {
+        return { ok: false, error: 'Invalid reopen request' }
+      }
+      if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+      await teams.ready()
+      return teams.prepareReopen(teamId, memberId)
+    }
+  )
+  ipcMain.on(IPC.teamsOpenBoard, (e, req: unknown) => {
+    const target = terminalWindow()
+    if (!trusted(e) || !target || typeof req !== 'object' || req === null) return
+    const { teamId, title, where } = req as Record<string, unknown>
+    if (!isTeamId(teamId)) return
+    raise(target)
+    send(target, IPC.teamsOpenBoard, {
+      teamId,
+      ...(typeof title === 'string' ? { title: title.slice(0, 200) } : {}),
+      where: where === 'row' ? 'row' : 'tab'
+    })
+  })
+  ipcMain.on(IPC.teamsOpenMember, (e, req: unknown) => {
+    const target = terminalWindow()
+    if (!trusted(e) || !target || typeof req !== 'object' || req === null) return
+    const { teamId, teamTitle, launch } = req as Record<string, unknown>
+    if (!isTeamId(teamId) || typeof teamTitle !== 'string' || typeof launch !== 'object' || !launch)
+      return
+    const l = launch as Record<string, unknown>
+    if (
+      !isMemberId(l.memberId) ||
+      typeof l.name !== 'string' ||
+      typeof l.presetId !== 'string' ||
+      (l.role !== 'leader' && l.role !== 'worker') ||
+      typeof l.cwd !== 'string' ||
+      typeof l.paneId !== 'string' ||
+      typeof l.prompt !== 'string'
+    ) {
+      return
+    }
+    raise(target)
+    send(target, IPC.teamsOpenMember, {
+      teamId,
+      teamTitle: teamTitle.slice(0, 200),
+      launch: {
+        memberId: l.memberId,
+        name: l.name.slice(0, 80),
+        presetId: l.presetId,
+        role: l.role,
+        harness:
+          l.harness === 'claude' || l.harness === 'codex' || l.harness === 'agy'
+            ? l.harness
+            : 'custom',
+        cwd: l.cwd.slice(0, 1024),
+        paneId: l.paneId,
+        prompt: l.prompt.slice(0, MAX_PROMPT)
+      }
+    })
+  })
   ipcMain.on(IPC.openGitHub, (e, url: unknown) => {
     if (trusted(e) && typeof url === 'string' && url.startsWith('https://github.com/')) {
       void shell.openExternal(url)
@@ -2196,6 +2395,28 @@ async function startup(): Promise<void> {
       widgets.notifyRuns()
     }
   })
+  teams = new TeamStore({
+    dir: join(cockpitHome(), 'teams'),
+    cliPath: join(cockpitHome(), 'agents', 'cockpit-team'),
+    presets: () => config.get().presets,
+    createWorktree: (req) => tasks.create(req),
+    mainCheckout: async (dir) => {
+      const found = await mainCheckout(dir)
+      return found.ok ? { ok: true, path: abbreviateHome(found.path) } : found
+    },
+    paneStatus: (paneId) => {
+      const s = agents.status(paneId)
+      if (!s) return null
+      return { status: s.status, message: s.message, agent: s.agent }
+    },
+    deliverToPane: deliverTeamPrompt,
+    canDeliver: () => !kidsActive,
+    notify: teamNotice,
+    onChange: (list) => {
+      broadcast(IPC.teamsChanged, list)
+      if (windows.length > 0) sessionsChanged()
+    }
+  })
   void tasks.refresh()
   tasksTimer = setInterval(() => {
     // A run left going with no window on screen still sees its merges.
@@ -2211,10 +2432,12 @@ async function startup(): Promise<void> {
     onChange: (paneId) => {
       persistSessionId(paneId)
       sessionsChanged()
+      teams?.onPaneStatusChanged(paneId)
       void branches.refresh([paneId])
     },
     onActivity: (update) => broadcast(IPC.activityUpdate, update),
     runRequests: runRequests(runs),
+    teamRequests: teamRequests(teams, (token) => agents.paneForToken(token)),
     reply: (paneId, data) => ptys.reply(paneId, data),
     paneCwd: (id) => {
       const pid = ptys.pid(id)
@@ -2327,7 +2550,7 @@ app.on('will-quit', () => {
   if (branchesTimer) clearInterval(branchesTimer)
   if (awakeBlocker !== null) powerSaveBlocker.stop(awakeBlocker)
   // A startup that failed partway leaves some of these unset.
-  const parts = [config, themes, images, system, widgets, agents, updates] as (
+  const parts = [config, themes, images, system, widgets, agents, teams, updates] as (
     { close: () => void } | undefined
   )[]
   for (const part of parts) part?.close()

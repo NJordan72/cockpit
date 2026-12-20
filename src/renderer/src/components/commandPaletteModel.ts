@@ -6,6 +6,7 @@ import type { PaneSession } from '@shared/ipc'
 import type { QuickCommand } from '@shared/quickCommands'
 import type { RunItemView, RunView } from '@shared/runs'
 import { mergedAndClean, prLabel, taskAt, type TaskInfo } from '@shared/tasks'
+import { distinctHarnesses, teamLeader, type TeamView } from '@shared/teams'
 import type { ThemeDefinition } from '@shared/theme'
 import type { SessionStatus } from '@shared/widgets'
 import { chordLabel } from '../keybindings'
@@ -14,7 +15,7 @@ import { attentionQueue, STATUS_LABEL } from '../sessions'
 import { prChip, sessionsByTask, taskMeta } from '../tasks/model'
 
 export type PaletteCategory =
-  'session' | 'task' | 'run' | 'quick' | 'command' | 'action' | 'layout' | 'theme'
+  'session' | 'task' | 'run' | 'team' | 'quick' | 'command' | 'action' | 'layout' | 'theme'
 
 export type PaletteScope = 'all' | 'sessions' | 'commands' | 'tasks' | 'runs' | 'appearance'
 
@@ -32,7 +33,7 @@ const SCOPE_CATEGORIES: Record<PaletteScope, readonly PaletteCategory[] | null> 
   sessions: ['session'],
   commands: ['action', 'quick', 'command'],
   tasks: ['task'],
-  runs: ['run'],
+  runs: ['run', 'team'],
   appearance: ['layout', 'theme']
 }
 
@@ -41,6 +42,7 @@ export type PaletteEffect =
   | { type: 'task'; task: TaskInfo }
   | { type: 'runItem'; run: RunView; item: RunItemView }
   | { type: 'runToggle'; runId: string; action: 'pause' | 'resume' }
+  | { type: 'teamBoard'; team: TeamView }
   | { type: 'quickCommand'; command: QuickCommand }
   | { type: 'slashCommand'; command: SavedCommand }
   | { type: 'action'; action: Action }
@@ -74,6 +76,7 @@ export interface PaletteSource {
   sessions: readonly PaneSession[]
   tasks: readonly TaskInfo[]
   runs: readonly RunView[]
+  teams?: readonly TeamView[]
   quickCommands: readonly QuickCommand[]
   slashCommands: readonly SavedCommand[]
   presets: readonly Preset[]
@@ -106,6 +109,7 @@ const CATEGORY_LABEL: Record<PaletteCategory, string> = {
   session: 'session',
   task: 'task',
   run: 'run',
+  team: 'team',
   quick: 'quick',
   command: 'slash',
   action: 'action',
@@ -117,6 +121,7 @@ const CATEGORY_PRIORITY: Record<PaletteCategory, number> = {
   session: 10,
   task: 20,
   run: 30,
+  team: 35,
   quick: 40,
   command: 50,
   action: 60,
@@ -362,6 +367,33 @@ export function buildPaletteItems(source: PaletteSource): PaletteItem[] {
     }
   }
 
+  // 3b. Cross-harness teams
+  for (const team of source.teams ?? []) {
+    const leader = teamLeader(team.members)
+    const harnesses = distinctHarnesses(team.members)
+    items.push({
+      id: `team:${team.id}`,
+      category: 'team',
+      label: `Team board: ${team.title}`,
+      detail: `${String(team.members.length)} agents · ${String(harnesses)} harnesses · ★ @${leader?.id ?? '?'} · ${String(team.messageCount)} msgs`,
+      keywords: [
+        'team',
+        'board',
+        'message board',
+        'swarm',
+        'goal',
+        team.id,
+        team.title,
+        team.status,
+        ...team.members.flatMap((m) => [m.id, m.harness, m.presetName])
+      ],
+      tag: team.status,
+      dot: team.status === 'active' ? 'working' : team.status === 'completed' ? 'done' : 'idle',
+      priority: CATEGORY_PRIORITY.team + (team.status === 'active' ? 0 : 1),
+      effect: { type: 'teamBoard', team }
+    })
+  }
+
   // 4. Quick commands
   for (const cmd of source.quickCommands) {
     const preset = presetMap.get(cmd.preset)
@@ -444,6 +476,24 @@ export function buildPaletteItems(source: PaletteSource): PaletteItem[] {
       keywords: ['task', 'worktree', 'branch', 'git'],
       shortcut: key('newTask'),
       effect: { type: 'action', action: 'newTask' }
+    },
+    {
+      id: 'action:newTeam',
+      label: 'New agent team',
+      detail: 'Launch agents across harnesses with a shared message board and leader',
+      keywords: [
+        'team',
+        'swarm',
+        'goal',
+        'board',
+        'message board',
+        'leader',
+        'multi-agent',
+        'harness',
+        'collaborate'
+      ],
+      shortcut: key('newTeam'),
+      effect: { type: 'action', action: 'newTeam' }
     },
     {
       id: 'action:cleanUpMerged',

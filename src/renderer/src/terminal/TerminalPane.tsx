@@ -118,6 +118,7 @@ export function TerminalPane({
     sessionId: pane.sessionId,
     prompt: pane.prompt,
     quick: pane.quick,
+    team: pane.team,
     initialCols,
     initialRows,
     estimateInitialSize,
@@ -142,6 +143,7 @@ export function TerminalPane({
       sessionId: pane.sessionId,
       prompt: pane.prompt,
       quick: pane.quick,
+      team: pane.team,
       initialCols,
       initialRows,
       estimateInitialSize,
@@ -316,7 +318,7 @@ export function TerminalPane({
           term.resize(estimated.cols, estimated.rows)
         }
       }
-      const { presetId, cwd, resume, sessionId, prompt, quick } = spawnArgs.current
+      const { presetId, cwd, resume, sessionId, prompt, quick, team } = spawnArgs.current
       const run = pending
       pending = undefined
       typing?.dispose()
@@ -337,6 +339,7 @@ export function TerminalPane({
           sessionId,
           prompt,
           quick,
+          team,
           strictCwd: run?.strictCwd
         })
         .then((created) => {

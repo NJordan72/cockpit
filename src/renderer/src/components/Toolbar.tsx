@@ -118,6 +118,14 @@ const BUTTONS: readonly ToolbarButton[] = [
     minTier: 'medium'
   },
   {
+    action: 'newTeam',
+    label: '◈ Team',
+    menuLabel: 'New agent team',
+    title: 'New agent team across harnesses with a shared message board',
+    needsPane: false,
+    minTier: 'medium'
+  },
+  {
     action: 'openUrl',
     label: '◍ Web',
     menuLabel: 'Open web page',
@@ -519,6 +527,14 @@ function FocusedPane({
         <span className={`status-dot ${session.status}`} aria-hidden />
         {label}
       </span>
+      {session.team && (
+        <span
+          className={`team-session-badge${session.team.role === 'leader' ? ' leader' : ''}`}
+          title={`Team: ${session.team.teamTitle} (${session.team.role})`}
+        >
+          {session.team.role === 'leader' ? '★ ' : ''}@{session.team.memberId}
+        </span>
+      )}
       <span
         className="toolbar-name"
         title={tabName && session.title ? `${tabName} · ${session.title}` : undefined}

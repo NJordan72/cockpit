@@ -7,6 +7,7 @@ import {
 } from '@shared/config'
 import type { PaneSession } from '@shared/ipc'
 import type { LocalServer } from '@shared/ports'
+import type { PaneTeamInfo } from '@shared/teams'
 import type { PaneLabel, SessionInfo } from '@shared/widgets'
 import type { PaneStatus } from '../agents/tracker'
 
@@ -24,6 +25,7 @@ export function widgetSession({
   toolCalls: _toolCalls,
   model: _model,
   ports: _ports,
+  team: _team,
   ...info
 }: PaneSession): SessionInfo {
   return info
@@ -35,6 +37,7 @@ export interface PaneLookup {
   branch: (paneId: string) => string | null
   labels: (paneId: string) => PaneLabel[]
   ports?: (paneId: string) => LocalServer[]
+  team?: (paneId: string) => PaneTeamInfo | null
 }
 
 /** The active tab's focused pane. */
@@ -81,7 +84,8 @@ export function listSessions(
           activeMs: s?.activeMs ?? 0,
           toolCalls: s?.toolCalls ?? 0,
           model: s?.model ?? null,
-          ports: lookup.ports?.(p.id) ?? []
+          ports: lookup.ports?.(p.id) ?? [],
+          team: lookup.team?.(p.id) ?? null
         }
       })
   })

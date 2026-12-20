@@ -81,7 +81,7 @@ export interface FrameViewProps {
 const NO_EDGES: Edges = { top: false, left: false }
 
 /** Panels that get the frame's title row, unless they sit in a tab group. */
-const TITLED: readonly PanelKind[] = ['monitor', 'prs', 'tasks', 'runs', 'commands']
+const TITLED: readonly PanelKind[] = ['monitor', 'prs', 'tasks', 'runs', 'teams', 'commands']
 
 /** Panels without a header bar that get a subtle hover drag grip when standalone. */
 const HEADERLESS_DRAGGABLE: readonly PanelKind[] = ['clock', 'image']

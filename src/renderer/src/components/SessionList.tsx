@@ -291,6 +291,14 @@ function SessionRow({
           <span className={`status-dot ${s.status}`} />
           <span className="session-main">
             <span className="session-name">
+              {s.team && (
+                <span
+                  className={`team-session-badge${s.team.role === 'leader' ? ' leader' : ''}`}
+                  title={`Team: ${s.team.teamTitle} (${s.team.role})`}
+                >
+                  {s.team.role === 'leader' ? '★ ' : ''}@{s.team.memberId}
+                </span>
+              )}
               {displayName}{' '}
               <span className="session-dir">
                 · {multiPaneTab ? `${s.name} · ${placeLabel}` : placeLabel}
