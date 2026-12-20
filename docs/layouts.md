@@ -1,8 +1,8 @@
 # Layouts
 
 A layout says where the window's panels go: the terminals, the tab bar, the
-session list, Activity, Pull requests, Tasks, Runs, Commands, widgets, and the
-clock, image, and System panels. Pick one from View > Layout or from
+session list, Activity, Pull requests, Tasks, Runs, Teams, Commands, widgets,
+and the clock, image, and System panels. Pick one from View > Layout or from
 **Settings > Appearance** (`Cmd+,`). Moving a panel, dragging the line between
 two panels, folding a panel, or switching a group between stacked and tabs
 saves your own copy of that layout in `config.json`. View > Layout > Reset
@@ -61,10 +61,12 @@ stacked (`"direction": "column"`).
 | `prs`       | Open pull requests of the focused pane's repository, through `gh`.                                                                               | –                                                                 |
 | `tasks`     | Tasks: branches in worktrees of their own, with their pull requests.                                                                             | –                                                                 |
 | `runs`      | Runs: sets of tasks started in dependency order.                                                                                                 | –                                                                 |
+| `teams`     | Teams: cross-harness agent teams with a shared message board and delegated leader.                                                               | –                                                                 |
 | `commands`  | Claude Code slash commands for the focused pane's repository and everywhere.                                                                     | –                                                                 |
 
-Web pages, pull request panes, and diff review panes (`review`) open as tabs or
-splits inside `workspace` rather than as separate layout panels.
+Web pages, pull request panes, diff review panes (`review`), and team board
+panes (`teamBoard`) open as tabs or splits inside `workspace` rather than as
+separate layout panels.
 
 An image's `src` is a file in `~/.cockpit/images/`, or `theme:<file>` for one
 in the current theme's folder. Without an extension, Cockpit tries `.gif`,

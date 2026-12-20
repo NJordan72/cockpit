@@ -187,6 +187,7 @@ the pane exits or is cleared.
 | Cmd+T               | New tab (picker)                           |
 | Cmd+Shift+T         | New shell tab, no agent, in the same dir   |
 | Cmd+Shift+N         | New task (see [Tasks](#tasks))             |
+| Cmd+Shift+M         | New agent team (see [Teams](#teams))       |
 | Cmd+Shift+J         | Run a [quick command](#quick-commands)     |
 | Cmd+P               | Open the command palette                   |
 | Cmd+Shift+U         | Jump to next waiting or done agent         |
@@ -213,13 +214,14 @@ context-window pressure bar (with token count and percentage, shifting amber at
 70% and red at 85%, plus one-click **Compact** and **Fresh** actions when
 elevated), and a Plan button once its agent has proposed a plan (see
 [Plans](#plans)). Its buttons open a new tab, a plain shell tab (no agent) in
-the focused pane's directory, a new [task](#tasks), a [quick
-command](#quick-commands), the command palette (`Cmd+P`, which fuzzy-searches
-open sessions, tasks, runs, quick commands, slash commands, layouts, themes,
-and app actions including **Open settings**, **Review diff**, **Find in pane**,
-**Next attention**, **Reload page**, and **Compare agents**, with optional `>`
-commands and `@` sessions prefixes), split right or down, clear the pane,
-settings (`Cmd+,`), and hide or show the panels, and its menu switches layouts.
+the focused pane's directory, a new [task](#tasks), a new [agent team](#teams),
+a [quick command](#quick-commands), the command palette (`Cmd+P`, which
+fuzzy-searches open sessions, tasks, runs, teams, quick commands, slash
+commands, layouts, themes, and app actions including **Open settings**,
+**New agent team**, **Review diff**, **Find in pane**, **Next attention**,
+**Reload page**, and **Compare agents**, with optional `>` commands and `@`
+sessions prefixes), split right or down, clear the pane, settings (`Cmd+,`),
+and hide or show the panels, and its menu switches layouts.
 When the window narrows, secondary toolbar buttons collapse into a **⋯**
 overflow menu. Clear ends the pane's process and starts its preset again in
 the same directory, with a new terminal and an empty status, activity log, and
@@ -760,6 +762,58 @@ to it, drops the folder; call `~/.cockpit/agents/cockpit-run` by its full path
 then. Outside a Cockpit pane, `cockpit-run` talks to the one Cockpit that's
 running, or to the one `COCKPIT_SOCKET` names.
 
+## Teams
+
+A team runs two to eight agents across different CLI harnesses (Claude Code,
+Codex, Antigravity CLI, custom CLI presets, or SSH presets) toward one goal,
+with a shared message board and one delegated leader who steers the other
+agents.
+
+Press `Cmd+Shift+M`, click **◈ Team** in the toolbar, or click **+ New team**
+in the **Teams** panel. Set the goal, pick the working directory (either one
+shared directory or one isolated git worktree per agent), add agents across
+whichever harnesses you want, and mark one agent as the leader.
+
+When a team launches, Cockpit creates `~/.cockpit/teams/<id>/` with:
+
+- `BOARD.md` and `board.jsonl`: the shared message board, updated on every post
+  and readable by every harness and by you.
+- `instructions/<handle>.md`: per-agent instructions written for that agent's
+  role (leader or worker) and harness (Claude Code hooks, Codex shell and
+  board fallback, Antigravity CLI shell commands, or `curl --unix-socket` for
+  SSH panes).
+- `COCKPIT_TEAM_*` environment variables and `cockpit-team` on every pane's
+  `PATH` (and a forwarded event socket for remote SSH team panes).
+
+Each harness talks to the shared board through `cockpit-team`:
+
+```sh
+cockpit-team info                                # goal, roster, and live agent states
+cockpit-team read [--unread] [--since N]         # read messages on the shared board
+cockpit-team post [--to handle|all] "Message"    # post and wake @mentioned teammates
+cockpit-team report "Finished parser; tests ok"  # worker: report progress to the leader
+cockpit-team block "Blocked on API schema"       # worker: alert the leader and notify you
+cockpit-team steer <handle|all> "Directive"      # leader: steer a worker or everyone
+cockpit-team nudge <handle>                      # leader: wake an idle teammate
+cockpit-team complete "Summary of verified work" # leader: mark the goal complete
+```
+
+Cockpit identifies each calling pane from its `COCKPIT_SESSION_ID` token on the
+event socket, so only the delegated leader (or you) can run `steer`, `nudge`,
+or `complete`. When a message `@mentions` an agent, reports to the leader, or
+steers a worker, Cockpit delivers the update into that agent's terminal once
+the agent finishes its turn and becomes idle (skipping panes that are working
+or waiting on a permission prompt, and skipping messages the agent already read
+with `cockpit-team read`). A burst guardrail pauses automatic delivery if two
+agents enter a rapid loop.
+
+The **Teams** panel sits in the tab group with Pull requests, Tasks, Runs, and
+Commands. Clicking a team opens its **Board** pane in the workspace, where you
+can read the full Markdown message feed, filter by kind or agent, jump to any
+agent's terminal, reopen closed panes, promote another agent to leader, switch
+delivery mode (**Auto-deliver**, **Leader only**, or **Manual**), and post or
+steer directly.
+
 ## Widgets
 
 Widgets are small HTML pages, each in its own sandboxed iframe, that reach the network, secrets, and storage only through an
@@ -835,8 +889,8 @@ split divider resets its panels to equal shares. Panels in a column fold from
 their title. Changes are saved as your own copy of that layout; View > Layout >
 Reset Layout (or **Reset layout** in Settings) goes back to the built-in one.
 Layouts can also be written in `config.json`, from these panels: the terminals,
-the tab bar, Sessions, Activity, Pull requests, Tasks, Runs, Commands, any
-widget, a clock, an image or GIF from `~/.cockpit/images/`, and a System
+the tab bar, Sessions, Activity, Pull requests, Tasks, Runs, Teams, Commands,
+any widget, a clock, an image or GIF from `~/.cockpit/images/`, and a System
 monitor (CPU, memory, load, disk, uptime). Hand edits apply while Cockpit
 runs, and terminals and widgets keep running when the layout changes.
 [docs/layouts.md](docs/layouts.md) has the format.
