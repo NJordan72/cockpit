@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { AgentMonitor } from './monitor'
+import type { SshRunOptions, SshRunner, SshRunResult } from './remoteTranscript'
 
 let home: string
 let codexDir: string
@@ -12,6 +13,8 @@ let changed: string[]
 let replies: [string, string][]
 let inViewValue: boolean
 let notifications: string[]
+let sshCalls: { args: string[]; opts: SshRunOptions }[]
+let sshHandler: SshRunner
 
 function hook(env: Record<string, string>, event: string, payload: object): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -39,11 +42,19 @@ beforeEach(async () => {
   replies = []
   inViewValue = true
   notifications = []
+  sshCalls = []
+  sshHandler = () =>
+    Promise.resolve({ ok: false, code: 1, stdout: '', stdoutBytes: 0, stderr: 'stubbed' })
   monitor = new AgentMonitor({
     reply: (id, data) => replies.push([id, data]),
     home,
     codexHome: codexDir,
     codexPollMs: 0,
+    remoteTranscriptPollMs: 0,
+    remoteTranscriptRunner: (args, opts) => {
+      sshCalls.push({ args, opts })
+      return sshHandler(args, opts)
+    },
     onChange: (id) => changed.push(id),
     onActivity: () => undefined,
     inView: () => inViewValue,
@@ -472,5 +483,165 @@ describe('AgentMonitor', () => {
     } finally {
       mon.close()
     }
+  })
+
+  it('fetches remote Claude title and token counts over SSH using the host from remoteCommand', async () => {
+    const jsonl = [
+      JSON.stringify({ type: 'ai-title', aiTitle: 'Deploy pipeline fix' }),
+      JSON.stringify({
+        type: 'assistant',
+        isSidechain: false,
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-6',
+          usage: {
+            input_tokens: 150,
+            cache_creation_input_tokens: 400,
+            cache_read_input_tokens: 2000,
+            output_tokens: 50
+          }
+        }
+      })
+    ].join('\n')
+    sshHandler = () =>
+      Promise.resolve({
+        ok: true,
+        code: 0,
+        stdout: jsonl,
+        stdoutBytes: Buffer.byteLength(jsonl, 'utf8'),
+        stderr: ''
+      })
+
+    const launch = monitor.launch('claude', {}, true)
+    const env = monitor.spawn('rem-1', 'claude', true)
+    monitor.remoteCommand('nick@devbox', '~/app', launch, env)
+
+    changed = []
+    expect(
+      await hook(env, 'Stop', {
+        transcript_path: "/home/nick/.claude/projects/my app/it's.jsonl",
+        last_assistant_message: 'Done'
+      })
+    ).toBe(204)
+    await monitor.waitForRemoteTranscript('rem-1')
+
+    expect(sshCalls).toHaveLength(1)
+    expect(sshCalls[0]?.args).toContain('BatchMode=yes')
+    expect(sshCalls[0]?.args.at(-2)).toBe('nick@devbox')
+    expect(sshCalls[0]?.args.at(-1)).toBe(
+      `tail -c 524288 -- '/home/nick/.claude/projects/my app/it'\\''s.jsonl'`
+    )
+    expect(monitor.status('rem-1')).toMatchObject({
+      status: 'done',
+      title: 'Deploy pipeline fix',
+      tokens: 2600
+    })
+    expect(changed).toContain('rem-1')
+  })
+
+  it('supports passing remote host directly to spawn() and handles /clear without stale repopulation', async () => {
+    const resolvers: ((res: SshRunResult) => void)[] = []
+    const signals: AbortSignal[] = []
+    sshHandler = (_args, opts) => {
+      if (opts.signal) signals.push(opts.signal)
+      return new Promise<SshRunResult>((resolve) => {
+        resolvers.push(resolve)
+      })
+    }
+
+    const env = monitor.spawn('rem-2', 'claude', true, false, undefined, 'gpu-box')
+    expect(await hook(env, 'Stop', { transcript_path: '/home/u/.claude/old.jsonl' })).toBe(204)
+    expect(sshCalls).toHaveLength(1)
+    expect(signals[0]?.aborted).toBe(false)
+
+    // /clear cancels the in-flight old transcript fetch and starts reading the new session.
+    expect(
+      await hook(env, 'SessionStart', {
+        source: 'clear',
+        transcript_path: '/home/u/.claude/fresh.jsonl'
+      })
+    ).toBe(204)
+    expect(signals[0]?.aborted).toBe(true)
+    expect(sshCalls).toHaveLength(2)
+
+    // Even if the cancelled old read resolves first, it must not overwrite the cleared pane.
+    const oldOut = [
+      JSON.stringify({ type: 'custom-title', customTitle: 'Stale title' }),
+      JSON.stringify({
+        type: 'assistant',
+        isSidechain: false,
+        message: { role: 'assistant', usage: { input_tokens: 9999, output_tokens: 1 } }
+      })
+    ].join('\n')
+    resolvers[0]?.({
+      ok: true,
+      code: 0,
+      stdout: oldOut,
+      stdoutBytes: Buffer.byteLength(oldOut),
+      stderr: ''
+    })
+    const freshOut = JSON.stringify({ type: 'custom-title', customTitle: 'Fresh session' })
+    resolvers[1]?.({
+      ok: true,
+      code: 0,
+      stdout: freshOut,
+      stdoutBytes: Buffer.byteLength(freshOut),
+      stderr: ''
+    })
+    await monitor.waitForRemoteTranscript('rem-2')
+
+    expect(monitor.status('rem-2')).toMatchObject({
+      title: 'Fresh session',
+      tokens: null
+    })
+  })
+
+  it('aborts in-flight remote transcript SSH work on exited(), killed(), and close()', async () => {
+    const signals: AbortSignal[] = []
+    const resolvers: ((res: SshRunResult) => void)[] = []
+    sshHandler = (_args, opts) => {
+      if (opts.signal) signals.push(opts.signal)
+      return new Promise<SshRunResult>((resolve) => {
+        resolvers.push(resolve)
+      })
+    }
+
+    // 1. exited() aborts in-flight SSH and ignores late completion.
+    const env1 = monitor.spawn('rem-exit', 'claude', true, false, undefined, 'box1')
+    await hook(env1, 'Stop', { transcript_path: '/home/u/.claude/e1.jsonl' })
+    expect(signals[0]?.aborted).toBe(false)
+    monitor.exited('rem-exit')
+    expect(signals[0]?.aborted).toBe(true)
+    const late = JSON.stringify({ type: 'ai-title', aiTitle: 'Too late' })
+    resolvers[0]?.({
+      ok: true,
+      code: 0,
+      stdout: late,
+      stdoutBytes: Buffer.byteLength(late),
+      stderr: ''
+    })
+    await Promise.resolve()
+    expect(monitor.status('rem-exit')?.title).toBeNull()
+
+    // 2. killed() aborts in-flight SSH.
+    const env2 = monitor.spawn('rem-kill', 'claude', true, false, undefined, 'box2')
+    await hook(env2, 'Stop', { transcript_path: '/home/u/.claude/e2.jsonl' })
+    expect(signals[1]?.aborted).toBe(false)
+    monitor.killed('rem-kill')
+    expect(signals[1]?.aborted).toBe(true)
+
+    // 3. close() aborts remaining in-flight SSH.
+    const env3 = monitor.spawn('rem-close', 'claude', true, false, undefined, 'box3')
+    await hook(env3, 'Stop', { transcript_path: '/home/u/.claude/e3.jsonl' })
+    expect(signals[2]?.aborted).toBe(false)
+    monitor.close()
+    expect(signals[2]?.aborted).toBe(true)
+  })
+
+  it('never invokes remote SSH transcript reads for local Claude panes', async () => {
+    const env = monitor.spawn('local-c', 'claude', false)
+    await hook(env, 'Stop', { transcript_path: '/tmp/nonexistent-local.jsonl' })
+    await monitor.waitForRemoteTranscript('local-c')
+    expect(sshCalls).toHaveLength(0)
   })
 })
