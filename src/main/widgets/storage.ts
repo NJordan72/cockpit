@@ -1,6 +1,7 @@
 // cockpit.storage: one JSON object per widget in ~/.cockpit/data/<id>.json.
 // Writes are atomic. Edits made to the file by something else (a script, an
 // editor) are picked up and reported key by key, like the widget's own sets.
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { WidgetCallError } from './errors'
@@ -26,6 +27,9 @@ const isObj = (v: unknown): v is Data => typeof v === 'object' && v !== null && 
 /** Own properties only, so keys like "toString" and "__proto__" are plain keys. */
 const own = (data: Data, key: string): unknown => (Object.hasOwn(data, key) ? data[key] : undefined)
 
+const jsonWidgetId = (name: string | null | undefined): string | null =>
+  name && !name.startsWith('.') && name.endsWith('.json') ? name.slice(0, -5) : null
+
 function checkKey(key: unknown): string {
   if (typeof key !== 'string' || key.length === 0 || key.length > MAX_KEY_LENGTH) {
     throw new WidgetCallError(
@@ -40,6 +44,7 @@ export class WidgetStorage {
   /** What each widget's file held when last read or written. */
   private cache = new Map<string, Entry>()
   private watcher: fs.FSWatcher | null = null
+  private watching = false
   private timers = new Map<string, NodeJS.Timeout>()
 
   constructor(
@@ -88,26 +93,64 @@ export class WidgetStorage {
   }
 
   watch(): void {
+    this.watching = true
     fs.mkdirSync(this.dir, { recursive: true })
-    this.watcher = fs.watch(this.dir, (_event, name) => {
-      const id = name?.endsWith('.json') ? name.slice(0, -5) : null
-      // Widgets that haven't used storage yet have nothing to compare against.
-      if (!id || !this.cache.has(id)) return
-      clearTimeout(this.timers.get(id))
-      this.timers.set(
-        id,
-        setTimeout(() => {
-          this.timers.delete(id)
-          this.current(id, false)
-        }, 100)
-      )
-    })
+    // Seed existing files so the first external edit diffs accurately even if
+    // the widget subscribed before calling get/set/keys.
+    try {
+      for (const entry of fs.readdirSync(this.dir, { withFileTypes: true })) {
+        if (!entry.isFile() && !entry.isSymbolicLink()) continue
+        const id = jsonWidgetId(entry.name)
+        if (id && !this.cache.has(id)) this.current(id, false)
+      }
+    } catch {
+      // directory disappeared before scan
+    }
+    this.startWatch()
   }
 
   close(): void {
-    this.watcher?.close()
+    this.watching = false
+    if (this.watcher) {
+      try {
+        this.watcher.close()
+      } catch {
+        // already closed
+      }
+      this.watcher = null
+    }
     for (const t of this.timers.values()) clearTimeout(t)
     this.timers.clear()
+  }
+
+  private startWatch(): void {
+    if (this.watcher) return
+    try {
+      const watcher = fs.watch(this.dir, (_event, name) => {
+        const id = jsonWidgetId(name)
+        if (!id) return
+        clearTimeout(this.timers.get(id))
+        this.timers.set(
+          id,
+          setTimeout(() => {
+            this.timers.delete(id)
+            this.current(id, false, true)
+          }, 100)
+        )
+      })
+      watcher.on('error', (err) => {
+        console.warn(`widget storage watcher error (${this.dir}):`, err)
+        try {
+          watcher.close()
+        } catch {
+          // already closed
+        }
+        if (this.watcher === watcher) this.watcher = null
+      })
+      this.watcher = watcher
+    } catch (err) {
+      console.warn(`could not watch widget storage ${this.dir}:`, err)
+    }
   }
 
   private file(widgetId: string): string {
@@ -120,7 +163,7 @@ export class WidgetStorage {
    * that isn't a JSON object is refused when `strict` (so a write can't
    * replace it) and otherwise read as the last good data.
    */
-  private current(widgetId: string, strict: boolean): Entry {
+  private current(widgetId: string, strict: boolean, emitInitial = false): Entry {
     const before = this.cache.get(widgetId)
     let text = ''
     try {
@@ -145,9 +188,10 @@ export class WidgetStorage {
     }
     const entry = { data, text }
     this.cache.set(widgetId, entry)
-    if (before) {
-      for (const key of new Set([...Object.keys(before.data), ...Object.keys(data)])) {
-        if (JSON.stringify(own(before.data, key)) !== JSON.stringify(own(data, key))) {
+    if (before || emitInitial) {
+      const prev = before?.data ?? {}
+      for (const key of new Set([...Object.keys(prev), ...Object.keys(data)])) {
+        if (JSON.stringify(own(prev, key)) !== JSON.stringify(own(data, key))) {
           this.onChange(widgetId, key, own(data, key))
         }
       }
@@ -158,8 +202,18 @@ export class WidgetStorage {
   private write(widgetId: string, text: string): void {
     fs.mkdirSync(this.dir, { recursive: true })
     const file = this.file(widgetId)
-    const tmp = `${file}.tmp`
-    fs.writeFileSync(tmp, text, { mode: 0o600 })
-    fs.renameSync(tmp, file)
+    const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+    try {
+      fs.writeFileSync(tmp, text, { mode: 0o600 })
+      fs.renameSync(tmp, file)
+    } catch (err) {
+      try {
+        fs.rmSync(tmp, { force: true })
+      } catch {
+        // best-effort cleanup
+      }
+      throw err
+    }
+    if (this.watching && !this.watcher) this.startWatch()
   }
 }

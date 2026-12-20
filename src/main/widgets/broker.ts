@@ -22,12 +22,12 @@ import { checkGraph, MAX_GRAPH_BYTES, type WidgetRun } from '@shared/runs'
 /** Longest prompt a widget may fill the New task dialog with, as for sessions.send. */
 const MAX_PROMPT = 20_000
 
-export interface BrokerDeps {
+export interface BrokerDeps<TCaller = undefined> {
   widget: (id: string) => LoadedWidget | undefined
   storage: WidgetStorage
   secrets: SecretStore
   /** Ask the user for a secret in the host's own UI. null if they cancel. */
-  promptSecret: (widget: LoadedWidget, name: string) => Promise<string | null>
+  promptSecret: (widget: LoadedWidget, name: string, caller?: TCaller) => Promise<string | null>
   sessions: () => SessionInfo[]
   /** Open a new agent session that starts with the prompt. False if it couldn't. */
   startSession: (prompt: string) => boolean
@@ -92,10 +92,15 @@ export function openableUrl(raw: string, parsed: ParsedManifest): string {
   return url.href
 }
 
-export class WidgetBroker {
-  constructor(private readonly deps: BrokerDeps) {}
+export class WidgetBroker<TCaller = undefined> {
+  constructor(private readonly deps: BrokerDeps<TCaller>) {}
 
-  async call(widgetId: string, method: unknown, params: unknown): Promise<WidgetCallResult> {
+  async call(
+    widgetId: string,
+    method: unknown,
+    params: unknown,
+    caller?: TCaller
+  ): Promise<WidgetCallResult> {
     try {
       const widget = this.deps.widget(widgetId)
       if (!widget?.parsed)
@@ -103,14 +108,24 @@ export class WidgetBroker {
       if (typeof method !== 'string' || !(WIDGET_METHODS as readonly string[]).includes(method)) {
         throw new WidgetCallError('invalid_argument', `unknown method ${JSON.stringify(method)}`)
       }
-      const value = await this.run(widget, method as WidgetMethod, isObj(params) ? params : {})
+      const value = await this.run(
+        widget,
+        method as WidgetMethod,
+        isObj(params) ? params : {},
+        caller
+      )
       return { ok: true, value }
     } catch (err) {
       return { ok: false, error: toWidgetError(err) }
     }
   }
 
-  private async run(widget: LoadedWidget, method: WidgetMethod, params: Obj): Promise<unknown> {
+  private async run(
+    widget: LoadedWidget,
+    method: WidgetMethod,
+    params: Obj,
+    caller?: TCaller
+  ): Promise<unknown> {
     const parsed = widget.parsed
     if (!parsed) throw new WidgetCallError('not_found', 'widget is not loaded')
     const { permissions } = parsed.manifest
@@ -156,7 +171,7 @@ export class WidgetBroker {
         const name = secretName()
         const stored = await this.deps.secrets.get(id, name)
         if (stored !== null || params.prompt === false) return stored
-        const entered = await this.deps.promptSecret(widget, name)
+        const entered = await this.deps.promptSecret(widget, name, caller)
         if (entered === null) {
           throw new WidgetCallError('cancelled', `the prompt for secret "${name}" was dismissed`)
         }

@@ -26,6 +26,14 @@ const RELOAD_DELAY_MS = 150
 const ignoredChange = (name: string): boolean =>
   name.split(path.sep).some((part) => part.startsWith('.')) || name.endsWith('~')
 
+function closeWatcher(watcher: fs.FSWatcher): void {
+  try {
+    watcher.close()
+  } catch {
+    // already closed
+  }
+}
+
 export class WidgetRegistry {
   private widgets = new Map<string, LoadedWidget>()
   private folders = new Map<string, Folder>()
@@ -41,20 +49,38 @@ export class WidgetRegistry {
   start(): void {
     fs.mkdirSync(this.dir, { recursive: true })
     this.rescan()
-    this.dirWatcher = fs.watch(this.dir, () => {
-      if (this.rescanTimer) clearTimeout(this.rescanTimer)
-      this.rescanTimer = setTimeout(() => {
-        this.rescanTimer = null
-        if (this.rescan()) this.onChange(this.list())
-      }, RELOAD_DELAY_MS)
-    })
+    if (this.dirWatcher) return
+    try {
+      const watcher = fs.watch(this.dir, () => {
+        if (this.rescanTimer) clearTimeout(this.rescanTimer)
+        this.rescanTimer = setTimeout(() => {
+          this.rescanTimer = null
+          if (this.rescan()) this.onChange(this.list())
+        }, RELOAD_DELAY_MS)
+      })
+      watcher.on('error', (err) => {
+        console.warn(`widget dir watcher error (${this.dir}):`, err)
+        closeWatcher(watcher)
+        if (this.dirWatcher === watcher) this.dirWatcher = null
+      })
+      this.dirWatcher = watcher
+    } catch (err) {
+      console.warn(`could not watch widgets folder ${this.dir}:`, err)
+    }
   }
 
   close(): void {
-    this.dirWatcher?.close()
-    if (this.rescanTimer) clearTimeout(this.rescanTimer)
+    if (this.dirWatcher) {
+      closeWatcher(this.dirWatcher)
+      this.dirWatcher = null
+    }
+    if (this.rescanTimer) {
+      clearTimeout(this.rescanTimer)
+      this.rescanTimer = null
+    }
     for (const t of this.reloadTimers.values()) clearTimeout(t)
-    for (const f of this.folders.values()) f.watcher.close()
+    this.reloadTimers.clear()
+    for (const f of this.folders.values()) closeWatcher(f.watcher)
     this.folders.clear()
   }
 
@@ -132,7 +158,17 @@ export class WidgetRegistry {
     }
     if (!stat.isDirectory()) return null
 
-    const root = fs.realpathSync(full)
+    let root: string
+    try {
+      root = fs.realpathSync(full)
+    } catch {
+      if (!isLink) return null
+      try {
+        return fail(`broken symlink (points to ${fs.readlinkSync(full)})`)
+      } catch {
+        return null
+      }
+    }
     if (!WIDGET_ID.test(name)) {
       return fail(
         'folder name must be lowercase letters, digits, and dashes, starting with a letter',
@@ -176,7 +212,7 @@ export class WidgetRegistry {
   private watchFolder(id: string, root: string | null): void {
     const current = this.folders.get(id)
     if (current?.root === root) return
-    current?.watcher.close()
+    if (current) closeWatcher(current.watcher)
     this.folders.delete(id)
     if (!root) return
     try {
@@ -190,6 +226,11 @@ export class WidgetRegistry {
             this.reloadOne(id)
           }, RELOAD_DELAY_MS)
         )
+      })
+      watcher.on('error', (err) => {
+        console.warn(`widget folder watcher error (${root}):`, err)
+        closeWatcher(watcher)
+        if (this.folders.get(id)?.watcher === watcher) this.folders.delete(id)
       })
       this.folders.set(id, { root, watcher })
     } catch (err) {
