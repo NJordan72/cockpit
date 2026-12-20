@@ -363,6 +363,26 @@ describe('board Markdown and harness-specific instructions', () => {
     expect(md).toContain('Build the token exchange endpoint.')
   })
 
+  it('escapes backslashes, pipes, and line breaks in roster table cells', () => {
+    const first = team.members[0]
+    if (!first) throw new Error('expected at least one member')
+    const escapedTeam: Team = {
+      ...team,
+      members: [
+        {
+          ...first,
+          cwd: '~/dev/a\\|b',
+          branch: undefined,
+          focus: 'auth\\|sso\nline2'
+        }
+      ]
+    }
+    const md = renderBoardMarkdown(escapedTeam, [])
+    expect(md).toContain(
+      '| `@lead` | Leader | Claude Code | ~/dev/a\\\\\\|b | auth\\\\\\|sso line2 |'
+    )
+  })
+
   it('builds distinct leader, worker, harness-specific, and remote SSH instructions', () => {
     const paths = {
       boardPath: '/tmp/teams/t1abc/BOARD.md',

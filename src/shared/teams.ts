@@ -646,6 +646,10 @@ function kindTag(kind: BoardMessageKind): string {
   }
 }
 
+function escapeMarkdownTableCell(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
+}
+
 /**
  * Renders the canonical Markdown mirror of a team's shared message board
  * (`~/.cockpit/teams/<id>/BOARD.md`), readable by every harness and by humans.
@@ -681,9 +685,9 @@ export function renderBoardMarkdown(team: Team, messages: readonly BoardMessage[
   for (const m of team.members) {
     const role = m.role === 'leader' ? 'Leader' : 'Worker'
     const harness = m.remote ? `${harnessLabel(m.harness)} (SSH)` : harnessLabel(m.harness)
-    const ws = m.branch ? `${m.cwd} (\`${m.branch}\`)` : m.cwd
-    const focus = (m.focus ?? '—').replace(/\|/g, '\\|')
-    lines.push(`| \`@${m.id}\` | ${role} | ${harness} | ${ws.replace(/\|/g, '\\|')} | ${focus} |`)
+    const ws = escapeMarkdownTableCell(m.branch ? `${m.cwd} (\`${m.branch}\`)` : m.cwd)
+    const focus = escapeMarkdownTableCell(m.focus ?? '—')
+    lines.push(`| \`@${m.id}\` | ${role} | ${harness} | ${ws} | ${focus} |`)
   }
 
   lines.push('', '## Messages', '')
