@@ -16,6 +16,7 @@ export interface AgentFiles {
   claudeSettings: string
   claudeShim: string
   run: string
+  team: string
 }
 
 /**
@@ -93,6 +94,264 @@ case "\${1:-}" in
   done)
     [ $# -eq 3 ] || usage
     req -X POST "http://cockpit/v1/runs/$2/items/$3/done"
+    ;;
+  *)
+    usage
+    ;;
+esac
+`
+
+/**
+ * Cross-harness CLI for reading and posting to a team's shared message board,
+ * checking live teammate status, steering workers (leader only), and marking
+ * a goal complete. Installed on every pane's PATH alongside cockpit-run.
+ */
+export const TEAM_SCRIPT = `#!/bin/sh
+# Written by Cockpit, which replaces it at every launch.
+#
+#   cockpit-team [--team <id>] list
+#   cockpit-team [--team <id>] info | status | members
+#   cockpit-team [--team <id>] read [--unread] [--all] [--since <seq>] [--limit <n>]
+#   cockpit-team [--team <id>] post [--to <handles>] [--reply <seq>] [--kind <post|status>] [message... | -]
+#   cockpit-team [--team <id>] report [--reply <seq>] [message... | -]
+#   cockpit-team [--team <id>] block [--reply <seq>] [message... | -]
+#   cockpit-team [--team <id>] steer <handle|all> [--reply <seq>] [message... | -]
+#   cockpit-team [--team <id>] nudge <handle>
+#   cockpit-team [--team <id>] complete [summary... | -]
+usage() {
+  cat >&2 <<'EOF'
+usage: cockpit-team [--team <id>] <command> [args]
+  list                                           List teams
+  info | status | members                        Show goal, roster, and live agent states
+  read [--unread] [--all] [--since N] [--limit N] Read shared board messages
+  post [--to H] [--reply N] [--kind K] [msg|-]   Post a message to the board
+  report [--reply N] [msg|-]                     Report progress/completion to the leader
+  block [--reply N] [msg|-]                      Alert the leader to a blocker
+  steer <handle|all> [--reply N] [msg|-]         Leader: steer a worker (or all)
+  nudge <handle>                                 Leader: wake an idle teammate
+  complete [summary|-]                           Leader: mark the goal complete
+EOF
+  exit 2
+}
+
+clean_hdr() {
+  printf '%s' "$1" | tr -d '\\r\\n'
+}
+
+team=\${COCKPIT_TEAM_ID:-}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --team)
+      [ $# -ge 2 ] || usage
+      team=$2
+      shift 2
+      ;;
+    --team=*)
+      team=\${1#--team=}
+      shift
+      ;;
+    -h|--help)
+      usage
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+cmd=\${1:-}
+[ -n "$cmd" ] || usage
+shift
+
+sock=\${COCKPIT_SOCKET:-}
+if [ -z "$sock" ]; then
+  for s in "\${COCKPIT_HOME:-$HOME/.cockpit}"/run/cockpit-*.sock; do
+    [ -S "$s" ] || continue
+    if [ -n "$sock" ]; then
+      echo 'cockpit-team: more than one Cockpit is running; set COCKPIT_SOCKET to one of their sockets' >&2
+      exit 1
+    fi
+    sock=$s
+  done
+fi
+
+need_team() {
+  if [ -z "$team" ]; then
+    echo 'cockpit-team: no team selected; run inside a team pane or pass --team <id>' >&2
+    exit 2
+  fi
+}
+
+req() {
+  if [ -z "$sock" ]; then
+    echo 'cockpit-team: Cockpit is not running' >&2
+    return 12
+  fi
+  if [ -n "\${COCKPIT_SESSION_ID:-}" ]; then
+    /usr/bin/curl -q -s --fail-with-body --max-time 30 --unix-socket "$sock" \\
+      -H "X-Cockpit-Session: $(clean_hdr "$COCKPIT_SESSION_ID")" "$@"
+  else
+    /usr/bin/curl -q -s --fail-with-body --max-time 30 --unix-socket "$sock" "$@"
+  fi
+  code=$?
+  [ "$code" -eq 0 ] && return 0
+  if [ "$code" -ne 22 ]; then
+    echo "cockpit-team: could not reach Cockpit at $sock" >&2
+    return 12
+  fi
+  return 1
+}
+
+read_body() {
+  if [ $# -eq 1 ] && [ "$1" = "-" ]; then
+    cat
+    return 0
+  fi
+  if [ $# -gt 0 ]; then
+    printf '%s' "$*"
+    return 0
+  fi
+  if [ ! -t 0 ]; then
+    cat
+    return 0
+  fi
+  return 1
+}
+
+send_message() {
+  kind=$1
+  to_hdr=$2
+  reply_hdr=$3
+  shift 3
+  need_team
+  body=$(read_body "$@") || {
+    echo "cockpit-team: provide a message argument or pipe text on stdin" >&2
+    exit 2
+  }
+  if [ -z "$body" ]; then
+    echo "cockpit-team: message cannot be empty" >&2
+    exit 2
+  fi
+  set -- -X POST -H 'Content-Type: text/plain; charset=utf-8' -H "X-Cockpit-Kind: $(clean_hdr "$kind")"
+  if [ -n "$to_hdr" ]; then
+    set -- "$@" -H "X-Cockpit-To: $(clean_hdr "$to_hdr")"
+  fi
+  if [ -n "$reply_hdr" ]; then
+    set -- "$@" -H "X-Cockpit-Reply-To: $(clean_hdr "$reply_hdr")"
+  fi
+  printf '%s' "$body" | req "$@" --data-binary @- "http://cockpit/v1/teams/$team/messages" || exit 1
+}
+
+case "$cmd" in
+  list)
+    req http://cockpit/v1/teams || exit 1
+    ;;
+  info|members)
+    need_team
+    req "http://cockpit/v1/teams/$team/info" || exit 1
+    ;;
+  status)
+    need_team
+    req "http://cockpit/v1/teams/$team/status" || exit 1
+    ;;
+  read)
+    need_team
+    qs=""
+    add_q() {
+      if [ -n "$qs" ]; then qs="$qs&$1"; else qs="?$1"; fi
+    }
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --unread) add_q "unread=1"; shift ;;
+        --all) add_q "all=1"; shift ;;
+        --since) [ $# -ge 2 ] || usage; add_q "since=$2"; shift 2 ;;
+        --since=*) add_q "since=\${1#--since=}"; shift ;;
+        --limit) [ $# -ge 2 ] || usage; add_q "limit=$2"; shift 2 ;;
+        --limit=*) add_q "limit=\${1#--limit=}"; shift ;;
+        *) usage ;;
+      esac
+    done
+    rc=0
+    req "http://cockpit/v1/teams/$team/messages$qs" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      exit 0
+    fi
+    if [ "$rc" -eq 12 ] && [ -n "\${COCKPIT_TEAM_BOARD:-}" ] && [ -r "$COCKPIT_TEAM_BOARD" ]; then
+      echo "cockpit-team: socket unavailable; showing $COCKPIT_TEAM_BOARD" >&2
+      cat "$COCKPIT_TEAM_BOARD"
+      exit 0
+    fi
+    exit 1
+    ;;
+  post)
+    to_hdr=""
+    reply_hdr=""
+    kind="post"
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --to) [ $# -ge 2 ] || usage; to_hdr=$2; shift 2 ;;
+        --to=*) to_hdr=\${1#--to=}; shift ;;
+        --reply) [ $# -ge 2 ] || usage; reply_hdr=$2; shift 2 ;;
+        --reply=*) reply_hdr=\${1#--reply=}; shift ;;
+        --kind) [ $# -ge 2 ] || usage; kind=$2; shift 2 ;;
+        --kind=*) kind=\${1#--kind=}; shift ;;
+        --) shift; break ;;
+        -*)
+          if [ "$1" = "-" ]; then break; fi
+          usage
+          ;;
+        *) break ;;
+      esac
+    done
+    send_message "$kind" "$to_hdr" "$reply_hdr" "$@"
+    ;;
+  report|block)
+    reply_hdr=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --reply) [ $# -ge 2 ] || usage; reply_hdr=$2; shift 2 ;;
+        --reply=*) reply_hdr=\${1#--reply=}; shift ;;
+        --) shift; break ;;
+        -*)
+          if [ "$1" = "-" ]; then break; fi
+          usage
+          ;;
+        *) break ;;
+      esac
+    done
+    kind="report"
+    [ "$cmd" = "block" ] && kind="blocker"
+    send_message "$kind" "" "$reply_hdr" "$@"
+    ;;
+  steer)
+    [ $# -ge 1 ] || usage
+    target=\${1#@}
+    shift
+    reply_hdr=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --reply) [ $# -ge 2 ] || usage; reply_hdr=$2; shift 2 ;;
+        --reply=*) reply_hdr=\${1#--reply=}; shift ;;
+        --) shift; break ;;
+        -*)
+          if [ "$1" = "-" ]; then break; fi
+          usage
+          ;;
+        *) break ;;
+      esac
+    done
+    send_message "directive" "$target" "$reply_hdr" "$@"
+    ;;
+  nudge)
+    need_team
+    [ $# -eq 1 ] || usage
+    target=\${1#@}
+    req -X POST "http://cockpit/v1/teams/$team/nudge/$target" || exit 1
+    ;;
+  complete)
+    need_team
+    summary=$(read_body "$@") || summary=""
+    printf '%s' "$summary" | req -X POST -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- "http://cockpit/v1/teams/$team/complete" || exit 1
     ;;
   *)
     usage
@@ -223,9 +482,11 @@ export function installAgentFiles(home: string): AgentFiles {
   const settings = path.join(dir, 'claude-settings.json')
   const claudeShim = path.join(binDir, 'claude')
   const run = path.join(dir, 'cockpit-run')
+  const team = path.join(dir, 'cockpit-team')
   writeIfChanged(hook, HOOK_SCRIPT, 0o755)
   writeIfChanged(settings, JSON.stringify(claudeSettings(hook), null, 2) + '\n', 0o644)
   writeIfChanged(claudeShim, CLAUDE_SHIM_SCRIPT, 0o755)
   writeIfChanged(run, RUN_SCRIPT, 0o755)
-  return { dir, binDir, hook, claudeSettings: settings, claudeShim, run }
+  writeIfChanged(team, TEAM_SCRIPT, 0o755)
+  return { dir, binDir, hook, claudeSettings: settings, claudeShim, run, team }
 }
