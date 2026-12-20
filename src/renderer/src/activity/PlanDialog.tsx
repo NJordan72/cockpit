@@ -167,7 +167,7 @@ export function PlanDialog({
   }
 
   useLayoutEffect(() => {
-    if (!plan) {
+    if (!place) {
       emptyCloseRef.current?.focus()
       return
     }
@@ -176,7 +176,7 @@ export function PlanDialog({
     el.scrollTop = scrolled.get(place) ?? 0
     // The text takes the keyboard, so arrows, Page Down, and Space scroll it.
     el.focus()
-  }, [plan, place])
+  }, [place])
 
   const onScroll = (): void => {
     const el = scrollRef.current

@@ -300,24 +300,21 @@ export function ReviewPane({
 
     const hiddenByFilter =
       filterQuery.trim() !== '' && filterDiffFiles([match], filterQuery).length === 0
-    let innerFrame: number | null = null
     const frame = requestAnimationFrame(() => {
+      if (hiddenByFilter) {
+        setFilterQuery('')
+        return
+      }
       if (fromBusSeq !== null) {
         handledBusSeq.current = fromBusSeq
         if (focusFile === requested) handledPropFocus.current = focusFile
       } else {
         handledPropFocus.current = requested
       }
-      if (hiddenByFilter) {
-        setFilterQuery('')
-        innerFrame = requestAnimationFrame(() => scrollToFile(match.path))
-      } else {
-        scrollToFile(match.path)
-      }
+      scrollToFile(match.path)
     })
     return () => {
       cancelAnimationFrame(frame)
-      if (innerFrame !== null) cancelAnimationFrame(innerFrame)
     }
   }, [focusFile, busFocusReq, diff, filterQuery, scrollToFile])
 
