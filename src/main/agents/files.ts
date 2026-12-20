@@ -10,8 +10,11 @@ import { shQuote } from './launch'
 export interface AgentFiles {
   /** The folder the files are in. */
   dir: string
+  /** Folder holding interactive agent shims (prepended to PATH in local Shell panes only). */
+  binDir: string
   hook: string
   claudeSettings: string
+  claudeShim: string
   run: string
 }
 
@@ -98,6 +101,92 @@ esac
 `
 
 /**
+ * Interactive `claude` shim placed in ~/.cockpit/agents/bin/claude and
+ * prepended to PATH only in local Cockpit Shell panes. Strips its own folder
+ * from PATH before resolving the real `claude` binary, passes non-interactive,
+ * meta, subcommand, or explicit-`--settings` invocations through untouched,
+ * and otherwise execs `claude --settings "$COCKPIT_CLAUDE_SETTINGS" "$@"`.
+ */
+export const CLAUDE_SHIM_SCRIPT = `#!/bin/sh
+# Written by Cockpit, which replaces it at every launch.
+#
+# Prepended to PATH in local Cockpit Shell panes so hand-started interactive
+# \`claude\` sessions get Cockpit's hooks without touching ~/.claude/settings.json.
+
+raw_dir=$(dirname -- "$0")
+self_dir=$(CDPATH='' cd -- "$raw_dir" 2>/dev/null && pwd -P) || self_dir=""
+
+# Strip this shim's folder from PATH before resolving the real binary.
+rest=\${PATH:-}
+new_path=""
+while :; do
+  case "$rest" in
+    *:*)
+      dir=\${rest%%:*}
+      rest=\${rest#*:}
+      ;;
+    *)
+      dir=$rest
+      rest=""
+      ;;
+  esac
+  if [ -n "$dir" ]; then
+    resolved=$(CDPATH='' cd -- "$dir" 2>/dev/null && pwd -P) || resolved=$dir
+    if [ "$dir" != "$raw_dir" ] && { [ -z "$self_dir" ] || [ "$resolved" != "$self_dir" ]; }; then
+      if [ -n "$new_path" ]; then
+        new_path="$new_path:$dir"
+      else
+        new_path=$dir
+      fi
+    fi
+  fi
+  [ -n "$rest" ] || break
+done
+
+PATH=$new_path
+export PATH
+
+real_claude=$(command -v claude 2>/dev/null) || {
+  echo 'claude: command not found' >&2
+  exit 127
+}
+
+pass_through=0
+
+if [ ! -t 0 ] || [ ! -t 1 ] || [ -z "\${COCKPIT_CLAUDE_SETTINGS:-}" ] || [ ! -f "$COCKPIT_CLAUDE_SETTINGS" ] || [ -z "\${COCKPIT_SOCKET:-}" ] || [ -z "\${COCKPIT_SESSION_ID:-}" ]; then
+  pass_through=1
+fi
+
+if [ "$pass_through" -eq 0 ] && [ $# -gt 0 ]; then
+  case "$1" in
+    mcp|doctor|config|update|install|setup-token|auth|plugin)
+      pass_through=1
+      ;;
+  esac
+fi
+
+if [ "$pass_through" -eq 0 ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      --)
+        break
+        ;;
+      -p|--print|-h|--help|-v|--version|--settings|--settings=*)
+        pass_through=1
+        break
+        ;;
+    esac
+  done
+fi
+
+if [ "$pass_through" -eq 1 ]; then
+  exec "$real_claude" "$@"
+fi
+
+exec "$real_claude" --settings "$COCKPIT_CLAUDE_SETTINGS" "$@"
+`
+
+/**
  * Hooks for every event the status needs. They run synchronously (not
  * `async`) so they reach Cockpit in the order Claude fires them; each one
  * takes a few milliseconds.
@@ -128,12 +217,15 @@ function writeIfChanged(file: string, text: string, mode: number): void {
 
 export function installAgentFiles(home: string): AgentFiles {
   const dir = path.join(home, 'agents')
-  fs.mkdirSync(dir, { recursive: true })
+  const binDir = path.join(dir, 'bin')
+  fs.mkdirSync(binDir, { recursive: true })
   const hook = path.join(dir, 'cockpit-hook')
   const settings = path.join(dir, 'claude-settings.json')
+  const claudeShim = path.join(binDir, 'claude')
   const run = path.join(dir, 'cockpit-run')
   writeIfChanged(hook, HOOK_SCRIPT, 0o755)
   writeIfChanged(settings, JSON.stringify(claudeSettings(hook), null, 2) + '\n', 0o644)
+  writeIfChanged(claudeShim, CLAUDE_SHIM_SCRIPT, 0o755)
   writeIfChanged(run, RUN_SCRIPT, 0o755)
-  return { dir, hook, claudeSettings: settings, run }
+  return { dir, binDir, hook, claudeSettings: settings, claudeShim, run }
 }

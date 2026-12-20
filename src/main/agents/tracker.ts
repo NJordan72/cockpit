@@ -229,6 +229,44 @@ export class StatusTracker {
     if (pane && pane.state.status !== 'exited') this.apply(pane, report)
   }
 
+  /**
+   * Promotes a Shell pane to an agent once hooks or OSC 7501 reports arrive
+   * from a hand-started Claude, Codex, or Antigravity CLI session.
+   */
+  promote(paneId: string, agent: AgentKind): void {
+    const pane = this.panes.get(paneId)
+    if (!pane || pane.state.status === 'exited' || pane.state.agent === agent) return
+    this.update(pane, { agent })
+  }
+
+  /**
+   * Reverts a Shell pane back to plain shell mode (output heuristic) when a
+   * hand-started agent exits back to the shell prompt.
+   */
+  demote(paneId: string): void {
+    const pane = this.panes.get(paneId)
+    if (!pane || pane.state.status === 'exited') return
+    this.endTurn(pane)
+    pane.hooked = false
+    pane.lastOutput = 0
+    pane.streakStart = 0
+    this.set(pane, 'idle', {
+      agent: null,
+      title: null,
+      tokens: null,
+      sessionId: null,
+      activeMs: 0,
+      toolCalls: 0
+    })
+  }
+
+  /** Increments tool-call telemetry for agents whose tool calls arrive outside hooks (e.g. Codex JSONL). */
+  recordToolCall(paneId: string, count = 1): void {
+    const pane = this.panes.get(paneId)
+    if (!pane || pane.state.status === 'exited' || count <= 0) return
+    this.update(pane, { toolCalls: pane.state.toolCalls + count })
+  }
+
   private apply(pane: Pane, report: AgentReport): void {
     pane.hooked = true
     const extra: Partial<PaneStatus> = {}

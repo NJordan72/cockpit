@@ -6,9 +6,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { AgentMonitor } from './monitor'
 
 let home: string
+let codexDir: string
 let monitor: AgentMonitor
 let changed: string[]
 let replies: [string, string][]
+let inViewValue: boolean
+let notifications: string[]
 
 function hook(env: Record<string, string>, event: string, payload: object): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -30,18 +33,29 @@ function hook(env: Record<string, string>, event: string, payload: object): Prom
 }
 
 beforeEach(async () => {
-  home = fs.mkdtempSync(path.join(os.tmpdir(), 'ck-mon-'))
+  home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ck-mon-')))
+  codexDir = path.join(home, 'codex')
   changed = []
   replies = []
+  inViewValue = true
+  notifications = []
   monitor = new AgentMonitor({
     reply: (id, data) => replies.push([id, data]),
     home,
+    codexHome: codexDir,
+    codexPollMs: 0,
     onChange: (id) => changed.push(id),
     onActivity: () => undefined,
-    inView: () => true,
-    describe: () => ({ name: 'Claude Code', place: 'x' }),
+    inView: () => inViewValue,
+    describe: () => ({ name: 'Shell', place: 'x' }),
     onClick: () => undefined,
-    onFailed: () => undefined
+    onFailed: () => undefined,
+    settleMs: 10,
+    createNotification: (spec) => ({
+      show: () => notifications.push(`${spec.title}: ${spec.body}`),
+      close: () => undefined,
+      on: () => undefined
+    })
   })
   await monitor.start()
 })
@@ -97,26 +111,38 @@ describe('AgentMonitor', () => {
     expect(cmd).not.toContain('COCKPIT_SESSION_ID')
   })
 
-  it('passes synchronized output to every remote pane, since ssh leaves the local env behind', () => {
+  it('passes synchronized output and AGY OSC 7501 to every remote pane, since ssh leaves the local env behind', () => {
     const shell = monitor.launch(undefined, {}, true)
     const env = monitor.spawn('p3', null, true)
-    expect(monitor.remoteCommand('box', '~', shell, env)).toContain(
-      'CLAUDE_CODE_FORCE_SYNC_OUTPUT=1'
-    )
+    const remote = monitor.remoteCommand('box', '~', shell, env)
+    expect(remote).toContain('CLAUDE_CODE_FORCE_SYNC_OUTPUT=1')
+    expect(remote).toContain('AGY_CLI_OSC7501=on')
+    expect(env.PATH?.split(':')).not.toContain(monitor.files.binDir)
+    expect(env.COCKPIT_CLAUDE_SETTINGS).toBeUndefined()
   })
 
-  it('writes the hook script and settings, and launches Claude with them', () => {
+  it('writes the hook script, shim, and settings, and launches Claude with them', () => {
     expect(fs.statSync(monitor.files.hook).mode & 0o777).toBe(0o755)
     expect(fs.statSync(monitor.files.run).mode & 0o777).toBe(0o755)
+    expect(fs.statSync(monitor.files.claudeShim).mode & 0o777).toBe(0o755)
     expect(monitor.launch('claude').command).toBe(
       `claude --settings ${monitor.files.claudeSettings}`
     )
   })
 
-  it("puts cockpit-run's folder first on a pane's PATH", () => {
-    const env = monitor.spawn('pane-p', null)
-    expect(env.PATH?.split(':')[0]).toBe(monitor.files.dir)
+  it('prepends the claude shim and agents folder on local Shell panes only, and sets AGY_CLI_OSC7501=on', () => {
+    const shellEnv = monitor.spawn('pane-shell', null)
+    const shellPath = shellEnv.PATH?.split(':') ?? []
+    expect(shellPath.slice(0, 2)).toEqual([monitor.files.binDir, monitor.files.dir])
+    expect(shellEnv.COCKPIT_CLAUDE_SETTINGS).toBe(monitor.files.claudeSettings)
+    expect(shellEnv.AGY_CLI_OSC7501).toBe('on')
     expect(path.dirname(monitor.files.run)).toBe(monitor.files.dir)
+
+    const claudeEnv = monitor.spawn('pane-claude', 'claude')
+    expect(claudeEnv.PATH?.split(':')[0]).toBe(monitor.files.dir)
+    expect(claudeEnv.PATH?.split(':')).not.toContain(monitor.files.binDir)
+    expect(claudeEnv.COCKPIT_CLAUDE_SETTINGS).toBeUndefined()
+    expect(claudeEnv.AGY_CLI_OSC7501).toBe('on')
   })
 
   it("leaves a finished turn done until it's seen, and idles one the user is watching without flashing done", async () => {
@@ -201,5 +227,201 @@ describe('AgentMonitor', () => {
     monitor.killed('pane-a')
     expect(changed).toEqual(['pane-a'])
     expect(monitor.status('pane-a')).toBeNull()
+  })
+
+  it('tracks hand-started Codex and agy via passive OSC 7501 on a Shell pane, and demotes on clear', async () => {
+    const osc = (body: string): string => `\x1b]7501;${body}\x1b\\`
+    const repo = path.join(home, 'proj')
+    fs.mkdirSync(repo, { recursive: true })
+    inViewValue = false
+
+    monitor.spawn('sh1', null, false, false, home)
+    expect(monitor.status('sh1')?.agent).toBeNull()
+
+    // Shell cd reported via OSC 7 updates cwd before Codex starts.
+    monitor.output('sh1', `\x1b]7;file://mac${repo}\x07`)
+
+    // Write a Codex rollout file in that repo before Codex reports OSC 7501.
+    const day = path.join(codexDir, 'sessions', '2026', '10', '17')
+    fs.mkdirSync(day, { recursive: true })
+    const rollout = path.join(day, 'rollout-2026-10-17T12-00-00-sh.jsonl')
+    fs.writeFileSync(
+      rollout,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'sh', cwd: repo } }),
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'exec_command',
+            call_id: 'c1',
+            arguments: JSON.stringify({ cmd: 'bun test' })
+          }
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call',
+            call_id: 'c2',
+            name: 'apply_patch',
+            input: '*** Begin Patch\n*** Update File: src/app.ts\n@@\n-a\n+b\n*** End Patch'
+          }
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call_output',
+            call_id: 'c2',
+            output: JSON.stringify({ output: 'Success.', metadata: { exit_code: 0 } })
+          }
+        })
+      ].join('\n') + '\n'
+    )
+
+    // Hand-started `codex` emits OSC 7501 startup idle -> loading -> idle.
+    monitor.output('sh1', osc('state=idle:app=codex'))
+    expect(monitor.status('sh1')?.agent).toBe('codex')
+    monitor.output('sh1', osc('state=working:app=codex') + osc('state=idle:app=codex'))
+    expect(monitor.status('sh1')?.status).toBe('idle')
+
+    // User submits prompt -> working -> blocked -> working -> done.
+    monitor.input('sh1', 'fix tests\r')
+    monitor.output('sh1', osc('state=working:app=codex'))
+    expect(monitor.status('sh1')?.status).toBe('working')
+    monitor.output('sh1', osc('state=blocked:app=codex'))
+    expect(monitor.status('sh1')?.status).toBe('needs-input')
+    await new Promise((r) => setTimeout(r, 25))
+    expect(notifications.some((n) => n.includes('needs input'))).toBe(true)
+
+    monitor.input('sh1', 'y')
+    monitor.output('sh1', osc('state=working:app=codex'))
+    monitor.output('sh1', osc('state=idle:app=codex'))
+    expect(monitor.status('sh1')?.status).toBe('done')
+
+    // Codex JSONL tailer picked up the command and edited file for the hand-started session!
+    await monitor.pollCodex('sh1')
+    const snap = monitor.activity.snapshot('sh1')
+    expect(
+      snap.entries.some(
+        (e) => e.kind === 'tool' && e.text === 'bun test' && e.command?.cwd === repo
+      )
+    ).toBe(true)
+    expect(snap.files).toMatchObject([
+      { path: path.join(repo, 'src/app.ts'), change: 'edited', added: 1, removed: 1 }
+    ])
+
+    // Codex exits -> clear demotes Shell pane back to plain Shell.
+    monitor.output('sh1', osc('state=clear'))
+    expect(monitor.status('sh1')).toMatchObject({ agent: null, status: 'idle' })
+
+    // Next, user starts `agy` in the same Shell pane.
+    monitor.output(
+      'sh1',
+      '\x1b]7501;?\x1b\\' +
+        osc('state=blocked:kind=auth:app=antigravity:msg=U2lnbiBpbg==') +
+        osc('state=idle:app=antigravity')
+    )
+    expect(replies).toContainEqual(['sh1', '\x1b]7501;?\x1b\\'])
+    expect(monitor.status('sh1')).toMatchObject({ agent: 'agy', status: 'idle' })
+    monitor.output('sh1', osc('state=working:app=antigravity'))
+    expect(monitor.status('sh1')?.status).toBe('working')
+    monitor.output('sh1', osc('state=done:app=antigravity:msg=T0s='))
+    expect(monitor.status('sh1')?.status).toBe('done')
+    monitor.output('sh1', osc('state=clear'))
+    expect(monitor.status('sh1')).toMatchObject({ agent: null, status: 'idle' })
+  })
+
+  it('promotes a Shell pane on Claude hooks, survives /clear, and demotes back to Shell on SessionEnd', async () => {
+    const env = monitor.spawn('sh-claude', null)
+    expect(monitor.status('sh-claude')?.agent).toBeNull()
+
+    expect(
+      await hook(env, 'SessionStart', { source: 'startup', model: 'claude-opus-4-6', cwd: home })
+    ).toBe(204)
+    expect(monitor.status('sh-claude')).toMatchObject({ agent: 'claude', status: 'idle' })
+
+    await hook(env, 'UserPromptSubmit', { prompt: 'hello', cwd: home })
+    expect(monitor.status('sh-claude')?.status).toBe('working')
+    await hook(env, 'PreToolUse', {
+      tool_name: 'Bash',
+      tool_input: { command: 'ls' },
+      tool_use_id: 't1',
+      cwd: home
+    })
+    await hook(env, 'Stop', { last_assistant_message: 'done', cwd: home })
+    expect(monitor.status('sh-claude')?.status).toBe('done')
+
+    // /clear fires SessionEnd(reason=clear) then SessionStart(source=clear): stays claude!
+    await hook(env, 'SessionEnd', { reason: 'clear', cwd: home })
+    expect(monitor.status('sh-claude')?.agent).toBe('claude')
+    await hook(env, 'SessionStart', { source: 'clear', model: 'claude-opus-4-6', cwd: home })
+    expect(monitor.status('sh-claude')?.agent).toBe('claude')
+
+    // Real exit: SessionEnd(reason=prompt_input_exit) demotes back to plain Shell without double Ended.
+    await hook(env, 'SessionEnd', { reason: 'prompt_input_exit', cwd: home })
+    expect(monitor.status('sh-claude')).toMatchObject({ agent: null, status: 'idle' })
+    monitor.output('sh-claude', '\x1b]7501;state=clear\x1b\\')
+    expect(monitor.status('sh-claude')).toMatchObject({ agent: null, status: 'idle' })
+    const endedEntries = monitor.activity
+      .snapshot('sh-claude')
+      .entries.filter((e) => e.kind === 'session' && e.label === 'Ended')
+    expect(endedEntries).toHaveLength(1)
+
+    // Reverse exit order: OSC 7501 state=clear arrives before SessionEnd hook — still no double Ended or re-promotion.
+    await hook(env, 'SessionStart', { source: 'startup', model: 'claude-opus-4-6', cwd: home })
+    expect(monitor.status('sh-claude')?.agent).toBe('claude')
+    monitor.output('sh-claude', '\x1b]7501;state=idle:app=claude-code\x1b\\')
+    monitor.output('sh-claude', '\x1b]7501;state=clear\x1b\\')
+    expect(monitor.status('sh-claude')).toMatchObject({ agent: null, status: 'idle' })
+    await hook(env, 'SessionEnd', { reason: 'other', cwd: home })
+    expect(monitor.status('sh-claude')).toMatchObject({ agent: null, status: 'idle' })
+    const endedAfterSecond = monitor.activity
+      .snapshot('sh-claude')
+      .entries.filter((e) => e.kind === 'session' && e.label === 'Ended')
+    expect(endedAfterSecond).toHaveLength(2)
+  })
+
+  it('tails preset Codex rollout JSONL into Activity log, files, and toolCalls', async () => {
+    const repo = path.join(home, 'codex-repo')
+    fs.mkdirSync(repo, { recursive: true })
+    const day = path.join(codexDir, 'sessions', '2026', '10', '17')
+    fs.mkdirSync(day, { recursive: true })
+    const rollout = path.join(day, 'rollout-2026-10-17T13-00-00-cx.jsonl')
+    fs.writeFileSync(
+      rollout,
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'cx1', cwd: repo } }),
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'shell_command',
+            call_id: 'r1',
+            arguments: JSON.stringify({ command: "sed -n '1,40p' README.md" })
+          }
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'function_call_output',
+            call_id: 'r1',
+            output: JSON.stringify({ output: '# Cockpit', metadata: { exit_code: 0 } })
+          }
+        })
+      ].join('\n') + '\n'
+    )
+
+    monitor.spawn('cx-preset', 'codex', false, false, repo)
+    await monitor.pollCodex('cx-preset')
+    expect(monitor.status('cx-preset')?.toolCalls).toBe(1)
+    const snap = monitor.activity.snapshot('cx-preset')
+    expect(snap.entries.map((e) => [e.kind, e.label, e.text])).toEqual([
+      ['session', 'Started', 'Codex'],
+      ['tool', 'Shell', "sed -n '1,40p' README.md"]
+    ])
+    expect(snap.entries[1]?.command).toEqual({ text: "sed -n '1,40p' README.md", cwd: repo })
+    expect(snap.files).toMatchObject([
+      { path: path.join(repo, 'README.md'), display: 'README.md', change: 'read', reads: 1 }
+    ])
   })
 })

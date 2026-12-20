@@ -11,6 +11,7 @@ import {
   type ActivityEntry,
   type AgentPlan,
   type ActivityUpdate,
+  type BashCommand,
   type FileChange,
   type FileTouch,
   type PaneActivity,
@@ -334,6 +335,31 @@ export class ActivityLog {
   }
 
   /**
+   * A hand-started agent was detected inside a Shell pane. Claude Code logs its
+   * own `SessionStart`, so only Codex and Antigravity CLI add a session entry.
+   */
+  agentStarted(paneId: string, agent: AgentKind): void {
+    const name = agent === 'codex' ? 'Codex' : agent === 'agy' ? 'Antigravity CLI' : null
+    if (name) this.add(this.pane(paneId), { kind: 'session', label: 'Started', text: name })
+  }
+
+  /** A hand-started agent exited back to the shell prompt (OSC 7501 `clear`). */
+  agentEnded(paneId: string): void {
+    const pane = this.panes.get(paneId)
+    if (!pane || pane.seq === 0) return
+    this.settlePending(pane)
+    this.stopRuns(pane, false)
+    const last = pane.entries.at(-1)
+    if (last?.kind === 'session' && last.label === 'Ended') return
+    this.add(pane, { kind: 'session', label: 'Ended', text: '' })
+  }
+
+  /** Records the pane's working directory (from Codex JSONL or OSC 7). */
+  setCwd(paneId: string, cwd: string): void {
+    if (path.isAbsolute(cwd)) this.pane(paneId).cwd = cwd
+  }
+
+  /**
    * The pane returned to its prompt without a hook confirming the turn ended
    * (Esc interrupt, OSC 7501 idle, or quiet timeout after a refused dialog).
    */
@@ -412,7 +438,10 @@ export class ActivityLog {
           this.rejectProposedPlans(pane)
         } else {
           this.settlePending(pane)
-          this.add(pane, { kind: 'session', label: 'Ended', text: '' })
+          const last = pane.entries.at(-1)
+          if (!(last?.kind === 'session' && last.label === 'Ended')) {
+            this.add(pane, { kind: 'session', label: 'Ended', text: '' })
+          }
         }
         this.stopRuns(pane, false)
         break
@@ -581,6 +610,50 @@ export class ActivityLog {
       this.add(pane, { kind: 'fail', label: 'Turn failed', ...clip(signal.message ?? '') })
     } else if (signal.kind === 'done') {
       this.add(pane, { kind: 'stop', label: '', ...clip(signal.message ?? 'Turn complete') })
+    }
+  }
+
+  /** A tool call read from Codex's session JSONL. */
+  codexTool(
+    paneId: string,
+    entry: {
+      label: string
+      text: string
+      detail: string | null
+      command: BashCommand | null
+      file: string | null
+    }
+  ): void {
+    const pane = this.pane(paneId)
+    const command =
+      entry.command?.text.trim() && entry.command.text.length <= MAX_COMMAND ? entry.command : null
+    const file = entry.file && path.isAbsolute(entry.file) ? entry.file : null
+    this.add(pane, {
+      kind: 'tool',
+      label: entry.label,
+      text: entry.text,
+      detail: entry.detail,
+      command,
+      file
+    })
+  }
+
+  /** A Codex tool call finished with a non-zero exit or patch failure. */
+  codexToolFailed(paneId: string, label: string, error: string): void {
+    this.add(this.pane(paneId), { kind: 'fail', label, ...clip(error) })
+  }
+
+  /** Files touched by a Codex tool call (apply_patch, file tools, or read commands). */
+  codexFiles(
+    paneId: string,
+    files: readonly { path: string; change: FileChange; added: number; removed: number }[],
+    cwd: string | null
+  ): void {
+    if (files.length === 0) return
+    const pane = this.pane(paneId)
+    const where = cwd ?? pane.cwd
+    for (const f of files) {
+      this.recordFile(pane, f.path, f.change, f.added, f.removed, where)
     }
   }
 
@@ -873,6 +946,18 @@ export class ActivityLog {
     if (change === 'created' && added === 0 && typeof i.content === 'string' && i.content) {
       added = i.content.replace(/\n$/, '').split('\n').length
     }
+    this.recordFile(pane, file, change, added, patch.removed, cwd)
+  }
+
+  private recordFile(
+    pane: PaneLog,
+    file: string,
+    change: FileChange,
+    added: number,
+    removed: number,
+    cwd: string | null
+  ): void {
+    if (!file || !path.isAbsolute(file)) return
     const prev = pane.files.get(file)
     const touch: FileTouch = prev ?? {
       path: file,
@@ -888,7 +973,7 @@ export class ActivityLog {
     if (change === 'read') touch.reads++
     else touch.edits++
     touch.added += added
-    touch.removed += patch.removed
+    touch.removed += removed
     touch.at = Date.now()
     // Re-inserted, so the map stays in touch order.
     pane.files.delete(file)

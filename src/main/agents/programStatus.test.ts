@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'bun:test'
-import { PROGRAM_STATUS_REPLY, ProgramStatusWatcher } from './programStatus'
+import {
+  agentFromProgramApp,
+  PROGRAM_STATUS_REPLY,
+  ProgramStatusReader,
+  ProgramStatusWatcher
+} from './programStatus'
 
 // Reports captured from agy 1.5.3 with AGY_CLI_OSC7501=on, unless made up for a case it didn't hit.
 const osc = (body: string): string => `\x1b]7501;${body}\x1b\\`
@@ -136,5 +141,32 @@ describe('ProgramStatusWatcher for Claude Code', () => {
     expect(signals(w, osc('state=blocked:kind=permission:app=claude-code'))).toEqual([
       { kind: 'waiting', key: null, ask: 'permission', message: 'Claude needs permission' }
     ])
+  })
+})
+
+describe('agentFromProgramApp and ProgramStatusReader', () => {
+  it('maps OSC 7501 app identifiers to agent kinds', () => {
+    expect(agentFromProgramApp('codex')).toBe('codex')
+    expect(agentFromProgramApp('codex-cli')).toBe('codex')
+    expect(agentFromProgramApp('antigravity')).toBe('agy')
+    expect(agentFromProgramApp('agy')).toBe('agy')
+    expect(agentFromProgramApp('claude-code')).toBe('claude')
+    expect(agentFromProgramApp('Claude')).toBe('claude')
+    expect(agentFromProgramApp('brew')).toBeNull()
+    expect(agentFromProgramApp(null)).toBeNull()
+  })
+
+  it('captures OSC 7 cwd notifications and resets deduplication on reset()', () => {
+    const cwds: string[] = []
+    const r = new ProgramStatusReader(
+      () => undefined,
+      (dir) => cwds.push(dir)
+    )
+    const first = r.feed('\x1b]7;file://mac/Users/me/proj\x07' + osc('state=idle:app=codex'))
+    expect(cwds).toEqual(['/Users/me/proj'])
+    expect(first).toHaveLength(1)
+    expect(r.feed(osc('state=idle:app=codex'))).toEqual([])
+    r.reset()
+    expect(r.feed(osc('state=idle:app=codex'))).toHaveLength(1)
   })
 })

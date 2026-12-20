@@ -62,6 +62,30 @@ export class OscScanner {
   }
 }
 
+/** The terminal working-directory report's OSC number (`OSC 7 ; file://host/path`). */
+export const CWD_OSC = 7
+
+/** Parses an OSC 7 working-directory URI into an absolute POSIX path, or null if invalid. */
+export function parseOsc7Cwd(text: string): string | null {
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'file:') return null
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(url.pathname)
+  } catch {
+    return null
+  }
+  if (!decoded.startsWith('/')) return null
+  return decoded.length > 1 ? decoded.replace(/\/+$/, '') : decoded
+}
+
 /** The Program Status protocol's OSC number. */
 export const PROGRAM_STATUS_OSC = 7501
 

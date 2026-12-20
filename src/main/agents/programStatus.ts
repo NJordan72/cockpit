@@ -8,7 +8,9 @@
 import type { AgentKind } from '@shared/widgets'
 import type { AgentReport, AgentSignal } from './events'
 import {
+  CWD_OSC,
   OscScanner,
+  parseOsc7Cwd,
   parseProgramStatus,
   PROGRAM_STATUS_OSC,
   type BlockedKind,
@@ -22,8 +24,18 @@ import { agentName } from './tracker'
  */
 export const PROGRAM_STATUS_REPLY = `\x1b]${PROGRAM_STATUS_OSC.toString()};?\x1b\\`
 
+/** Maps an OSC 7501 `app=` field to a known Cockpit agent, or null if unrecognized. */
+export function agentFromProgramApp(app: string | null): AgentKind | null {
+  if (!app) return null
+  const lower = app.toLowerCase()
+  if (lower === 'codex' || lower.startsWith('codex-')) return 'codex'
+  if (lower === 'antigravity' || lower === 'agy' || lower.startsWith('antigravity-')) return 'agy'
+  if (lower === 'claude' || lower === 'claude-code' || lower.startsWith('claude-')) return 'claude'
+  return null
+}
+
 /** Said for a blocked report that carries no message of its own. */
-function blockedMessage(agent: AgentKind, ask: BlockedKind | null): string {
+function blockedMessage(agent: AgentKind | null, ask: BlockedKind | null): string {
   const name = agentName(agent)
   if (ask === 'question') return `${name} has a question`
   if (ask === 'auth') return `${name} needs you to sign in`
@@ -33,7 +45,7 @@ function blockedMessage(agent: AgentKind, ask: BlockedKind | null): string {
 
 /** A report, turned into the signal it means. `last` is the state the agent reported before it. */
 export function programSignal(
-  agent: AgentKind,
+  agent: AgentKind | null,
   report: ProgramStatus,
   last: ProgramStatus | null
 ): AgentSignal {
@@ -66,17 +78,30 @@ const same = (a: ProgramStatus, b: ProgramStatus | null): boolean =>
  * Reads the reports about a program's own state out of its pane's output,
  * leaving out repeats.
  * `reply` writes to the pane's input, as the terminal would, to answer the
- * program's probe.
+ * program's probe. `onCwd`, when given, receives OSC 7 working-directory updates.
  */
 export class ProgramStatusReader {
   private scanner = new OscScanner()
   private last: ProgramStatus | null = null
 
-  constructor(private readonly reply: (data: string) => void = () => undefined) {}
+  constructor(
+    private readonly reply: (data: string) => void = () => undefined,
+    private readonly onCwd?: (cwd: string) => void
+  ) {}
+
+  /** Clears the deduplication memory (e.g. after a hand-started program exits with `clear`). */
+  reset(): void {
+    this.last = null
+  }
 
   feed(chunk: string): ProgramStatus[] {
     const changes: ProgramStatus[] = []
     for (const osc of this.scanner.feed(chunk)) {
+      if (osc.code === CWD_OSC && this.onCwd) {
+        const cwd = parseOsc7Cwd(osc.text)
+        if (cwd) this.onCwd(cwd)
+        continue
+      }
       if (osc.code !== PROGRAM_STATUS_OSC) continue
       if (osc.text.trimStart().startsWith('?')) {
         this.reply(PROGRAM_STATUS_REPLY)
@@ -101,25 +126,32 @@ export class ProgramStatusWatcher {
   private last: ProgramStatus | null = null
 
   constructor(
-    private readonly agent: AgentKind,
-    reply?: (data: string) => void
+    private readonly agent: AgentKind | null,
+    reply?: (data: string) => void,
+    onCwd?: (cwd: string) => void
   ) {
-    this.reader = new ProgramStatusReader(reply)
+    this.reader = new ProgramStatusReader(reply, onCwd)
+  }
+
+  /** Turns one parsed ProgramStatus report into zero or one AgentReport. */
+  handle(report: ProgramStatus): AgentReport[] {
+    // agy says it needs a sign-in for a moment at startup, before it has
+    // loaded the saved one. A pane that truly needs one shows the sign-in
+    // screen to the user who just opened it.
+    if (this.last === null && report.state === 'blocked' && report.kind === 'auth') return []
+    const out: AgentReport = {
+      signal: programSignal(this.agent, report, this.last),
+      transcriptPath: null,
+      title: null
+    }
+    this.last = report
+    return [out]
   }
 
   feed(chunk: string): AgentReport[] {
     const reports: AgentReport[] = []
     for (const report of this.reader.feed(chunk)) {
-      // agy says it needs a sign-in for a moment at startup, before it has
-      // loaded the saved one. A pane that truly needs one shows the sign-in
-      // screen to the user who just opened it.
-      if (this.last === null && report.state === 'blocked' && report.kind === 'auth') continue
-      reports.push({
-        signal: programSignal(this.agent, report, this.last),
-        transcriptPath: null,
-        title: null
-      })
-      this.last = report
+      reports.push(...this.handle(report))
     }
     return reports
   }
