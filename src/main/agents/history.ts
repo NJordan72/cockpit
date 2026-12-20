@@ -6,6 +6,7 @@
 // (~/.gemini/antigravity-cli/conversations/<id>.db) and names each
 // directory's latest one in cache/last_conversations.json. A session writes
 // to its file as it goes, so the file's mtime is when it last ran.
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { validSessionId } from '@shared/config'
@@ -17,10 +18,47 @@ const CODEX_FILES = 500
 const CODEX_HEAD_BYTES = 8192
 /** Open files at once while reading Codex sessions. */
 const BATCH = 32
+/** Cap on cached session-file cwds so long-running sessions stay bounded. */
+export const MAX_CODEX_CWD_CACHE = 2000
+/** Reuse a recent Codex scan across panes restored together. */
+export const CODEX_SCAN_TTL_MS = 2000
+const MAX_CODEX_SCAN_CACHE = 32
 
-/** Claude Code's folder for a working directory: everything but letters and digits becomes '-'. */
-export function claudeProjectDir(cwd: string): string {
+/** Inserts or refreshes a key in a bounded LRU Map. */
+export function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > max) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
+function encodeClaudeDir(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/g, '-')
+}
+
+function realpathOrRaw(cwd: string): string {
+  try {
+    return fsSync.realpathSync(cwd)
+  } catch {
+    return cwd
+  }
+}
+
+/**
+ * Claude Code's folder for a working directory: resolves symlinks (falling back
+ * to `cwd` if missing), then replaces everything but letters and digits with '-'.
+ */
+export function claudeProjectDir(cwd: string): string {
+  return encodeClaudeDir(realpathOrRaw(cwd))
+}
+
+function claudeProjectDirs(cwd: string): string[] {
+  const resolved = claudeProjectDir(cwd)
+  const raw = encodeClaudeDir(cwd)
+  return raw === resolved ? [resolved] : [resolved, raw]
 }
 
 /** The last time Claude Code wrote a transcript in each of `dirs` (absolute paths). */
@@ -31,24 +69,27 @@ export async function claudeLastUsed(
   const used = new Map<string, number>()
   await Promise.all(
     dirs.map(async (dir) => {
-      const folder = path.join(claudeHome, 'projects', claudeProjectDir(dir))
-      let names: string[]
-      try {
-        names = await fs.readdir(folder)
-      } catch {
-        return
-      }
-      const times = await Promise.all(
-        names
-          .filter((n) => n.endsWith('.jsonl'))
-          .map((n) =>
-            fs.stat(path.join(folder, n)).then(
-              (st) => st.mtimeMs,
-              () => 0
+      let last = 0
+      for (const project of claudeProjectDirs(dir)) {
+        const folder = path.join(claudeHome, 'projects', project)
+        let names: string[]
+        try {
+          names = await fs.readdir(folder)
+        } catch {
+          continue
+        }
+        const times = await Promise.all(
+          names
+            .filter((n) => n.endsWith('.jsonl'))
+            .map((n) =>
+              fs.stat(path.join(folder, n)).then(
+                (st) => st.mtimeMs,
+                () => 0
+              )
             )
-          )
-      )
-      const last = Math.max(0, ...times)
+        )
+        last = Math.max(last, ...times)
+      }
       if (last > 0) used.set(dir, last)
     })
   )
@@ -58,7 +99,7 @@ export async function claudeLastUsed(
 /** The cwd in the first line of a Codex session file, which may be cut off. */
 export function parseCodexCwd(head: string): string | null {
   const line = head.split('\n', 1)[0] ?? ''
-  if (!line.includes('"type":"session_meta"')) return null
+  if (!/"type"\s*:\s*"session_meta"/.test(line)) return null
   const quoted = /"cwd"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(line)?.[1]
   if (!quoted) return null
   try {
@@ -69,19 +110,22 @@ export function parseCodexCwd(head: string): string | null {
   }
 }
 
-/** A session file's cwd never changes once written. */
+/** A session file's cwd never changes once written. Bounded LRU to cap memory. */
 const codexCwds = new Map<string, string>()
 
 async function codexCwd(file: string): Promise<string | null> {
   const cached = codexCwds.get(file)
-  if (cached) return cached
+  if (cached !== undefined) {
+    setBounded(codexCwds, file, cached, MAX_CODEX_CWD_CACHE)
+    return cached
+  }
   const fh = await fs.open(file, 'r')
   try {
     const buf = Buffer.alloc(CODEX_HEAD_BYTES)
     const { bytesRead } = await fh.read(buf, 0, CODEX_HEAD_BYTES, 0)
     const cwd = parseCodexCwd(buf.toString('utf8', 0, bytesRead))
     // A file that was just created may not have its first line yet.
-    if (cwd) codexCwds.set(file, cwd)
+    if (cwd) setBounded(codexCwds, file, cwd, MAX_CODEX_CWD_CACHE)
     return cwd
   } finally {
     await fh.close()
@@ -114,11 +158,14 @@ async function newestCodexFiles(sessions: string, limit: number): Promise<string
   return files
 }
 
-/** The last time a recent Codex session ran in each directory, keyed by absolute path. */
-export async function codexLastUsed(
-  codexHome: string,
-  limit = CODEX_FILES
-): Promise<Map<string, number>> {
+interface CachedScan {
+  at: number
+  promise: Promise<Map<string, number>>
+}
+
+const codexScans = new Map<string, CachedScan>()
+
+async function scanCodexLastUsed(codexHome: string, limit: number): Promise<Map<string, number>> {
   const used = new Map<string, number>()
   const files = await newestCodexFiles(path.join(codexHome, 'sessions'), limit)
   for (let i = 0; i < files.length; i += BATCH) {
@@ -134,6 +181,29 @@ export async function codexLastUsed(
     )
   }
   return used
+}
+
+/**
+ * The last time a recent Codex session ran in each directory, keyed by absolute path.
+ * Deduplicates concurrent calls and caches briefly so restoring multiple Codex panes
+ * doesn't re-scan 500 session files per pane.
+ */
+export function codexLastUsed(
+  codexHome: string,
+  limit = CODEX_FILES
+): Promise<Map<string, number>> {
+  const key = `${codexHome}\0${String(limit)}`
+  const now = Date.now()
+  const cached = codexScans.get(key)
+  if (cached && now - cached.at < CODEX_SCAN_TTL_MS) {
+    return cached.promise.then((m) => new Map(m))
+  }
+  const promise = scanCodexLastUsed(codexHome, limit)
+  void promise.catch(() => {
+    if (codexScans.get(key)?.promise === promise) codexScans.delete(key)
+  })
+  setBounded(codexScans, key, { at: now, promise }, MAX_CODEX_SCAN_CACHE)
+  return promise.then((m) => new Map(m))
 }
 
 /** Directory to conversation id, from agy's last_conversations.json. Ids must be plain file names. */
@@ -193,24 +263,33 @@ export async function hasAgentSession(
 ): Promise<boolean> {
   switch (agent) {
     case 'claude': {
-      const folder = path.join(homes.claude, 'projects', claudeProjectDir(cwd))
-      if (sessionId) {
-        if (!validSessionId(sessionId)) return false
-        return fs.stat(path.join(folder, `${sessionId}.jsonl`)).then(
-          (st) => st.isFile(),
-          () => false
-        )
+      if (sessionId && !validSessionId(sessionId)) return false
+      for (const project of claudeProjectDirs(cwd)) {
+        const folder = path.join(homes.claude, 'projects', project)
+        if (sessionId) {
+          const ok = await fs.stat(path.join(folder, `${sessionId}.jsonl`)).then(
+            (st) => st.isFile(),
+            () => false
+          )
+          if (ok) return true
+          continue
+        }
+        try {
+          const names = await fs.readdir(folder)
+          if (names.some((n) => n.endsWith('.jsonl'))) return true
+        } catch {
+          // try next candidate
+        }
       }
-      try {
-        const names = await fs.readdir(folder)
-        return names.some((n) => n.endsWith('.jsonl'))
-      } catch {
-        return false
-      }
+      return false
     }
-    case 'codex':
-      return (await codexLastUsed(homes.codex)).has(cwd)
-    case 'agy':
-      return (await agyLastUsed(homes.agy)).has(cwd)
+    case 'codex': {
+      const used = await codexLastUsed(homes.codex)
+      return used.has(cwd) || used.has(realpathOrRaw(cwd))
+    }
+    case 'agy': {
+      const used = await agyLastUsed(homes.agy)
+      return used.has(cwd) || used.has(realpathOrRaw(cwd))
+    }
   }
 }
