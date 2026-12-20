@@ -824,13 +824,22 @@ function Panel(props: NodeProps & { node: FramePanel }): React.JSX.Element {
     onNextAttention: props.onNextAttention
   }
   const titled = TITLED.includes(node.panel) && !inTabs
-  const showFloatingGrip = HEADERLESS_DRAGGABLE.includes(node.panel) && !inTabs
+  // Sessions renders its own .frame-head (which inherits -webkit-app-region: drag
+  // when at-top); place a no-drag grip left of its hide button so it can always drag.
+  const gripPos =
+    !inTabs && !titled && canDragPanel
+      ? node.panel === 'sessions'
+        ? { top: 5, right: 28 }
+        : HEADERLESS_DRAGGABLE.includes(node.panel)
+          ? { top: 4, right: 4 }
+          : null
+      : null
   return (
     <section
       className={cls}
       data-frame-panel={node.id}
       style={{
-        ...(showFloatingGrip ? { position: 'relative' } : {}),
+        ...(gripPos ? { position: 'relative' } : {}),
         ...(isBeingDragged ? { opacity: 0.55 } : {})
       }}
       onPointerDown={onHeaderPointerDown}
@@ -844,13 +853,21 @@ function Panel(props: NodeProps & { node: FramePanel }): React.JSX.Element {
           onToggle={canCollapse ? toggle : undefined}
         />
       )}
-      {showFloatingGrip && <FloatingDragGrip label={label} />}
+      {gripPos && <FloatingDragGrip label={label} top={gripPos.top} right={gripPos.right} />}
       {!(titled && collapsed) && props.renderPanel(node, place)}
     </section>
   )
 }
 
-function FloatingDragGrip({ label }: { label: string }): React.JSX.Element {
+function FloatingDragGrip({
+  label,
+  top = 4,
+  right = 4
+}: {
+  label: string
+  top?: number
+  right?: number
+}): React.JSX.Element {
   const [hovered, setHovered] = useState(false)
   return (
     <span
@@ -862,8 +879,8 @@ function FloatingDragGrip({ label }: { label: string }): React.JSX.Element {
       style={
         {
           position: 'absolute',
-          top: 4,
-          right: 4,
+          top,
+          right,
           zIndex: 4,
           padding: '1px 5px',
           borderRadius: 'var(--radius)',
