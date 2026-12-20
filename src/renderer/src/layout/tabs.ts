@@ -182,7 +182,7 @@ export function activeTerminalTitle(
 ): string | null {
   if (!terminalTitles) return null
   const pane = findPane(tab.root, tab.activePaneId)
-  if (!pane || pane.url || pane.pr || pane.review) return null
+  if (!pane || pane.url || pane.pr || pane.review || pane.teamBoard) return null
   const raw = terminalTitles.get(pane.id)
   return raw ? normalizeTerminalTitle(raw) : null
 }
@@ -199,6 +199,9 @@ export function tabAutoTitle(tab: Tab, { presets, terminalTitles }: TabTitleOpti
   if (pane.pr) return `#${String(pane.pr.number)}${pane.title ? ` ${pane.title}` : ''}`
   if (pane.review) {
     return `Diff · ${pane.title ?? pane.review.branch ?? pathBasename(pane.review.dir)}`
+  }
+  if (pane.teamBoard) {
+    return `Board · ${pane.title ?? pane.teamBoard}`
   }
   const osc = activeTerminalTitle(tab, terminalTitles)
   if (osc) return osc

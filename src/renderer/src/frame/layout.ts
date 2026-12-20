@@ -117,6 +117,8 @@ export function panelLabel(p: FramePanel, widgets: ReadonlyMap<string, WidgetInf
       return 'Tasks'
     case 'runs':
       return 'Runs'
+    case 'teams':
+      return 'Teams'
     case 'commands':
       return 'Commands'
   }

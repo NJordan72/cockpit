@@ -596,28 +596,33 @@ describe('migrateConfig: tasks (version 5)', () => {
     return repo && repo.type !== 'panel' ? repo.children.map((n) => n.id) : []
   }
 
-  it('puts the Tasks and Runs panels after the pull requests in a layout saved before them, once', () => {
+  it('puts the Tasks, Runs, and Teams panels after the pull requests in a layout saved before them, once', () => {
     const c = migrateConfig({ version: 4, appearance: { layouts: { classic: saved } } })
-    expect(repoTabs(c, 'classic')).toEqual(['prs', 'tasks', 'runs', 'commands'])
+    expect(repoTabs(c, 'classic')).toEqual(['prs', 'tasks', 'runs', 'teams', 'commands'])
     // The group still shows the tab it showed.
     expect(findNode(activeLayout(c.appearance, 'classic'), 'repo')).toMatchObject({
       active: 'commands'
     })
-    // A layout the user took the Tasks panel out of gets the Runs panel after the pull requests.
+    // A layout the user took the Tasks panel out of gets Runs and Teams after the pull requests.
     const five = migrateConfig({ version: 5, appearance: { layouts: { classic: saved } } })
-    expect(repoTabs(five, 'classic')).toEqual(['prs', 'runs', 'commands'])
+    expect(repoTabs(five, 'classic')).toEqual(['prs', 'runs', 'teams', 'commands'])
+    // A layout saved at version 7 gets Teams added once.
+    const seven = migrateConfig({ version: 7, appearance: { layouts: { classic: saved } } })
+    expect(repoTabs(seven, 'classic')).toEqual(['prs', 'teams', 'commands'])
     // A layout the user took them out of afterwards stays without them.
-    const later = migrateConfig({ version: 6, appearance: { layouts: { classic: saved } } })
+    const later = migrateConfig({ version: 8, appearance: { layouts: { classic: saved } } })
     expect(repoTabs(later, 'classic')).toEqual(['prs', 'commands'])
-    expect(c.version).toBe(7)
+    expect(c.version).toBe(8)
   })
 
   it('has them in the built-in layouts', () => {
     const c = defaultConfig()
-    expect(repoTabs(c, 'classic')).toEqual(['prs', 'tasks', 'runs', 'commands'])
+    expect(repoTabs(c, 'classic')).toEqual(['prs', 'tasks', 'runs', 'teams', 'commands'])
     expect(repoTabs(c, 'cockpit')).toContain('tasks')
     expect(repoTabs(c, 'cockpit')).toContain('runs')
+    expect(repoTabs(c, 'cockpit')).toContain('teams')
     expect(c.keybindings.newTask).toBe(DEFAULT_KEYBINDINGS.newTask)
+    expect(c.keybindings.newTeam).toBe(DEFAULT_KEYBINDINGS.newTeam)
   })
 
   it("keeps each repository's setup", () => {

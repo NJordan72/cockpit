@@ -1,19 +1,20 @@
 // The shape of ~/.cockpit/config.json, its defaults, and migration from older
 // or hand-edited files. Pure so it can be unit tested.
 import { ACTIVITY_TABS, type ActivityTab } from './activity'
-import { readFrame, withRunsPanel, withTasksPanel, type FrameNode } from './frame'
+import { readFrame, withRunsPanel, withTasksPanel, withTeamsPanel, type FrameNode } from './frame'
 import { builtInLayout, classicFromSidebar, DEFAULT_LAYOUT_ID } from './layouts'
 import { defaultItemActions, readItemActions, type ItemActions } from './itemActions'
 import { MAX_INPUT, readQuickCommands, type QuickCommand } from './quickCommands'
 import { isPrRef, type PrRef } from './prs'
 import { isReviewRef, type ReviewRef } from './review'
 import { readTaskSettings, type TaskSettings } from './tasks'
+import { isTeamId, isTeamRef, type TeamRef } from './teams'
 import { DEFAULT_THEME_ID, readTokens, type ThemeOverrides } from './theme'
 import { isWebUrl } from './web'
 
 export { ACTIVITY_TABS, type ActivityTab }
 
-export const CONFIG_VERSION = 7
+export const CONFIG_VERSION = 8
 
 export interface Preset {
   id: string
@@ -215,6 +216,7 @@ export type Action =
   | 'newTab'
   | 'newShell'
   | 'newTask'
+  | 'newTeam'
   | 'openUrl'
   | 'reloadPage'
   | 'splitRight'
@@ -272,12 +274,16 @@ export interface PaneNode {
   pr?: PrRef
   /** A diff review shown instead of a terminal. */
   review?: ReviewRef
-  /** The web page's, pull request's, or review's title, for the tab. */
+  /** A cross-harness team shared message board shown instead of a terminal. */
+  teamBoard?: string
+  /** Team membership binding for a terminal pane running as part of a cross-harness team. */
+  team?: TeamRef
+  /** The web page's, pull request's, review's, or team board's title, for the tab. */
   title?: string
 }
 
-/** A pane that runs a process, as opposed to one showing a web page, pull request, or diff review. */
-export const isTerminalPane = (p: PaneNode): boolean => !p.url && !p.pr && !p.review
+/** A pane that runs a process, as opposed to one showing a web page, pull request, diff review, or team board. */
+export const isTerminalPane = (p: PaneNode): boolean => !p.url && !p.pr && !p.review && !p.teamBoard
 
 export interface SplitNode {
   type: 'split'
@@ -499,6 +505,7 @@ export const DEFAULT_KEYBINDINGS: Keybindings = {
   newTab: 'Cmd+T',
   newShell: 'Cmd+Shift+T',
   newTask: 'Cmd+Shift+N',
+  newTeam: 'Cmd+Shift+M',
   openUrl: 'Cmd+L',
   reloadPage: 'Cmd+R',
   splitRight: 'Cmd+D',
@@ -651,9 +658,13 @@ function readNode(v: unknown, seen: Set<string>): LayoutNode | null {
         ? { dir: v.review.dir, branch: v.review.branch }
         : { dir: v.review.dir }
       if (nonEmpty(v.title)) pane.title = v.title.slice(0, MAX_TITLE)
+    } else if (isTeamId(v.teamBoard)) {
+      pane.teamBoard = v.teamBoard
+      if (nonEmpty(v.title)) pane.title = v.title.slice(0, MAX_TITLE)
     } else {
       if (nonEmpty(v.quick)) pane.quick = v.quick
       if (validSessionId(v.sessionId)) pane.sessionId = v.sessionId
+      if (isTeamRef(v.team)) pane.team = { teamId: v.team.teamId, memberId: v.team.memberId }
     }
     return pane
   }
@@ -956,9 +967,10 @@ export function migrateConfig(raw: unknown): CockpitConfig {
   // read. Version 2 added times and presets to recentDirs (readRecentDir).
   // Version 3 moved theme and sidebar into appearance (readAppearance).
   // Version 4 moved the tabs and the layout in use into windows (readWindows).
-  // Version 5 added the Tasks panel to saved layouts (withTasksPanel), and
-  // version 6 the Runs panel (withRunsPanel). Version 7 moved prActions into
-  // itemActions (readItemActions).
+  // Version 5 added the Tasks panel to saved layouts (withTasksPanel),
+  // version 6 the Runs panel (withRunsPanel), version 7 moved prActions into
+  // itemActions (readItemActions), and version 8 added the Teams panel
+  // (withTeamsPanel).
   const rawPresets: unknown = raw.presets
 
   let presets = def.presets
@@ -1022,10 +1034,11 @@ export function migrateConfig(raw: unknown): CockpitConfig {
   const saved = typeof raw.version === 'number' ? raw.version : CONFIG_VERSION
   const upgrade = (tree: FrameNode): FrameNode => {
     const withTasks = saved < 5 ? withTasksPanel(tree) : tree
-    return saved < 6 ? withRunsPanel(withTasks) : withTasks
+    const withRuns = saved < 6 ? withRunsPanel(withTasks) : withTasks
+    return saved < 8 ? withTeamsPanel(withRuns) : withRuns
   }
   const appearance =
-    saved < 6
+    saved < 8
       ? {
           ...read,
           layouts: Object.fromEntries(

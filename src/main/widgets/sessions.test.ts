@@ -80,7 +80,8 @@ describe('listSessions', () => {
         activeMs: 12_000,
         toolCalls: 4,
         model: 'claude-opus-5-5',
-        ports: [{ url: 'http://localhost:5173', port: 5173 }]
+        ports: [{ url: 'http://localhost:5173', port: 5173 }],
+        team: null
       },
       {
         id: 'pane-b',
@@ -102,7 +103,8 @@ describe('listSessions', () => {
         activeMs: 0,
         toolCalls: 0,
         model: null,
-        ports: []
+        ports: [],
+        team: null
       }
     ])
   })
@@ -129,6 +131,7 @@ describe('listSessions', () => {
     expect('toolCalls' in shared).toBe(false)
     expect('model' in shared).toBe(false)
     expect('ports' in shared).toBe(false)
+    expect('team' in shared).toBe(false)
     expect(shared.name).toBe('Claude Code')
     expect(shared.status).toBe('needs-input')
     expect(shared.branch).toBe('nick/sc-1234/fix-login')

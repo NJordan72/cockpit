@@ -3,15 +3,18 @@ import type { LayoutNode, PaneNode, SplitNode } from '@shared/config'
 import {
   allPanes,
   arrange,
+  buildTeamSplitTree,
   DEFAULT_TERMINAL_PADDING_X,
   DEFAULT_TERMINAL_PADDING_Y,
   DEFAULT_TERMINAL_SCROLLBAR_W,
   dragSizes,
   estimatePaneGridSize,
+  findTeamBoardPane,
   findWebPane,
   LABEL_ROW_HEIGHT,
   LABEL_STRIP_BORDER,
   labelStripHeight,
+  makeTeamBoardPane,
   makeWebPane,
   MIN_TERMINAL_COLS,
   MIN_TERMINAL_ROWS,
@@ -285,5 +288,36 @@ describe('paneGridSize and estimatePaneGridSize', () => {
     })
     // Missing pane id returns null.
     expect(estimatePaneGridSize(root, 'missing', ws, cell)).toBeNull()
+  })
+})
+
+describe('team layout helpers', () => {
+  it('builds balanced split trees for 2, 3, and 4 agent teams', () => {
+    const two = buildTeamSplitTree([pane('lead'), pane('codex')])
+    expect(two.type).toBe('split')
+    expect(ids(two)).toEqual(['lead', 'codex'])
+
+    const three = buildTeamSplitTree([pane('lead'), pane('codex'), pane('agy')])
+    expect(three.type).toBe('split')
+    if (three.type === 'split') {
+      expect(three.direction).toBe('row')
+      expect(three.children[0]?.type).toBe('pane')
+      expect(three.children[1]?.type).toBe('split')
+    }
+    expect(ids(three)).toEqual(['lead', 'codex', 'agy'])
+
+    const four = buildTeamSplitTree([pane('a'), pane('b'), pane('c'), pane('d')])
+    expect(ids(four)).toEqual(['a', 'b', 'c', 'd'])
+  })
+
+  it('creates and locates team board panes across tabs', () => {
+    const board = makeTeamBoardPane('t1', '~/dev/app', 'OAuth')
+    expect(board.teamBoard).toBe('t1')
+    expect(board.title).toBe('OAuth')
+    expect(findTeamBoardPane([{ id: 'tab-1', root: board }], 't1')).toEqual({
+      tabId: 'tab-1',
+      paneId: board.id
+    })
+    expect(findTeamBoardPane([{ id: 'tab-1', root: board }], 't2')).toBeNull()
   })
 })

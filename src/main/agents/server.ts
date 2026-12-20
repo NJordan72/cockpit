@@ -9,6 +9,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import type { AgentKind } from '@shared/widgets'
+import { MAX_TEAM_BODY_BYTES } from '@shared/teams'
 
 /** Hook payloads can carry whole files (a Write's content); past this, only the event name counts. */
 export const MAX_EVENT_BYTES = 4 * 1024 * 1024
@@ -36,6 +37,14 @@ export const MAX_RUN_BYTES = 1024 * 1024
 export type RunRequestHandler = (req: {
   method: string
   path: string
+  body: string
+}) => Promise<{ status: number; text: string }>
+
+/** Answers a cockpit-team request with a status and plain text for the terminal. */
+export type TeamRequestHandler = (req: {
+  method: string
+  path: string
+  headers: Record<string, string | undefined>
   body: string
 }) => Promise<{ status: number; text: string }>
 
@@ -83,7 +92,8 @@ export class EventServer {
   constructor(
     readonly path: string,
     private readonly handler: EventHandler,
-    private readonly runs?: RunRequestHandler
+    private readonly runs?: RunRequestHandler,
+    private readonly teams?: TeamRequestHandler
   ) {}
 
   async start(): Promise<void> {
@@ -119,6 +129,10 @@ export class EventServer {
     }
     if (this.runs && /^\/v1\/runs(?:\/|$)/.test(req.url ?? '')) {
       this.handleRun(req, res, this.runs)
+      return
+    }
+    if (this.teams && /^\/v1\/teams(?:\/|\?|$)/.test(req.url ?? '')) {
+      this.handleTeam(req, res, this.teams)
       return
     }
     const match = EVENT_PATH.exec(req.url ?? '')
@@ -182,6 +196,46 @@ export class EventServer {
       runs({ method: req.method ?? 'GET', path: req.url ?? '', body }).then(
         (r) => reply(r.status, r.text),
         (err: unknown) => reply(500, `cockpit-run: ${String(err)}\n`)
+      )
+    })
+    req.on('error', () => {
+      res.destroy()
+    })
+  }
+
+  private handleTeam(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    teams: TeamRequestHandler
+  ): void {
+    const reply = (status: number, text: string): void => {
+      res
+        .writeHead(status, {
+          'content-type': 'text/plain; charset=utf-8',
+          'content-length': Buffer.byteLength(text),
+          connection: 'close'
+        })
+        .end(text)
+    }
+    const chunks: Buffer[] = []
+    let size = 0
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size <= MAX_TEAM_BODY_BYTES) chunks.push(chunk)
+    })
+    req.on('end', () => {
+      if (size > MAX_TEAM_BODY_BYTES) {
+        reply(413, 'cockpit-team: request body is too large\n')
+        return
+      }
+      const headers: Record<string, string | undefined> = {}
+      for (const [k, v] of Object.entries(req.headers)) {
+        headers[k.toLowerCase()] = Array.isArray(v) ? v.join(',') : v
+      }
+      const body = Buffer.concat(chunks).toString('utf8')
+      teams({ method: req.method ?? 'GET', path: req.url ?? '', headers, body }).then(
+        (r) => reply(r.status, r.text),
+        (err: unknown) => reply(500, `cockpit-team: ${String(err)}\n`)
       )
     })
     req.on('error', () => {

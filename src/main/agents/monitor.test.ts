@@ -646,4 +646,22 @@ describe('AgentMonitor', () => {
     await monitor.waitForRemoteTranscript('local-c')
     expect(sshCalls).toHaveLength(0)
   })
+
+  it('forwards COCKPIT_SOCKET and team env vars over SSH for remote Codex/agy team panes', () => {
+    const launch = monitor.launch('codex', {}, true)
+    const spawned = monitor.spawn('rem-team', 'codex', true, false, undefined, 'me@box')
+    const env: Record<string, string> = {
+      ...spawned,
+      COCKPIT_TEAM_ID: 't1',
+      COCKPIT_TEAM_AGENT: 'codex-1',
+      COCKPIT_TEAM_ROLE: 'worker',
+      COCKPIT_TEAM_LEADER: 'lead'
+    }
+    const cmd = monitor.remoteCommand('me@box', '~/src', launch, env)
+    expect(cmd).toContain('-R')
+    expect(cmd).toContain('COCKPIT_TEAM_ID=t1')
+    expect(cmd).toContain('COCKPIT_TEAM_AGENT=codex-1')
+    expect(cmd).toContain('COCKPIT_SOCKET=/tmp/cockpit-')
+    expect(monitor.paneForToken(spawned.COCKPIT_SESSION_ID ?? '')).toBe('rem-team')
+  })
 })

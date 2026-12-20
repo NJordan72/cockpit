@@ -29,8 +29,16 @@ import {
  */
 export type LayoutAction =
   | { type: 'replace'; layout: Layout }
-  | { type: 'newTab'; pane: PaneNode; background?: boolean }
+  | { type: 'newTab'; pane: PaneNode; background?: boolean; name?: string; color?: TabColor }
   | { type: 'newSplitTab'; left: PaneNode; right: PaneNode; direction?: 'row' | 'column' }
+  | {
+      type: 'newTeamTab'
+      root: LayoutNode
+      activePaneId: string
+      name?: string
+      color?: TabColor
+      background?: boolean
+    }
   | { type: 'newRun'; pane: PaneNode; run: BackgroundRun }
   | { type: 'restore'; layout: Layout; resume?: boolean }
   | {
@@ -58,6 +66,7 @@ export type LayoutAction =
   | { type: 'setPage'; paneId: string; url: string; title?: string }
   | { type: 'setPrTitle'; paneId: string; title: string }
   | { type: 'setReviewTitle'; paneId: string; title: string; branch?: string }
+  | { type: 'setTeamBoardTitle'; paneId: string; title: string }
 
 export function activeTab(layout: Layout): Tab | null {
   return layout.tabs.find((t) => t.id === layout.activeTabId) ?? null
@@ -93,11 +102,34 @@ export function layoutReducer(layout: Layout, action: LayoutAction): Layout {
 
     case 'newTab': {
       // After the active tab, or after the last tab that isn't pinned.
-      const tab: Tab = { id: newId('tab'), root: action.pane, activePaneId: action.pane.id }
+      const trimmedName = action.name?.trim().slice(0, MAX_TAB_NAME)
+      const tab: Tab = {
+        id: newId('tab'),
+        root: action.pane,
+        activePaneId: action.pane.id,
+        ...(trimmedName ? { name: trimmedName } : {}),
+        ...(action.color ? { color: action.color } : {})
+      }
       const idx = layout.tabs.findIndex((t) => t.id === layout.activeTabId && !t.pinned)
       const tabs = [...layout.tabs]
       tabs.splice(idx === -1 ? unpinnedCount(tabs) : idx + 1, 0, tab)
       // A background tab is selected only when there's no tab to stay on.
+      const keep = action.background && layout.tabs.some((t) => t.id === layout.activeTabId)
+      return { ...layout, tabs, activeTabId: keep ? layout.activeTabId : tab.id }
+    }
+
+    case 'newTeamTab': {
+      const trimmedName = action.name?.trim().slice(0, MAX_TAB_NAME)
+      const tab: Tab = {
+        id: newId('tab'),
+        root: action.root,
+        activePaneId: action.activePaneId,
+        ...(trimmedName ? { name: trimmedName } : {}),
+        ...(action.color ? { color: action.color } : {})
+      }
+      const idx = layout.tabs.findIndex((t) => t.id === layout.activeTabId && !t.pinned)
+      const tabs = [...layout.tabs]
+      tabs.splice(idx === -1 ? unpinnedCount(tabs) : idx + 1, 0, tab)
       const keep = action.background && layout.tabs.some((t) => t.id === layout.activeTabId)
       return { ...layout, tabs, activeTabId: keep ? layout.activeTabId : tab.id }
     }
@@ -370,6 +402,16 @@ export function layoutReducer(layout: Layout, action: LayoutAction): Layout {
       return mapTab(layout, tab.id, (t) => ({
         ...t,
         root: updatePane(t.root, action.paneId, { title: action.title, review: nextReview })
+      }))
+    }
+
+    case 'setTeamBoardTitle': {
+      const tab = tabOfPane(layout, action.paneId)
+      const pane = tab && findPane(tab.root, action.paneId)
+      if (!tab || !pane?.teamBoard || pane.title === action.title) return layout
+      return mapTab(layout, tab.id, (t) => ({
+        ...t,
+        root: updatePane(t.root, action.paneId, { title: action.title })
       }))
     }
   }

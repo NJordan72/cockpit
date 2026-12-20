@@ -29,12 +29,19 @@ import type {
   PaneSession,
   PrPaneRequest,
   ReviewPaneRequest,
+  TeamOpenMemberRequest,
   WindowInfo
 } from '@shared/ipc'
 import { prRefFromUrl } from '@shared/prs'
 import { cleanInput, quickPrompt, type QuickCommand } from '@shared/quickCommands'
 import type { RunDraft } from '@shared/runs'
 import { taskAt, type TaskDraft } from '@shared/tasks'
+import type {
+  TeamBoardPaneRequest,
+  TeamCreateResult,
+  TeamMemberView,
+  TeamView
+} from '@shared/teams'
 import type { SecretPrompt, SessionStatus, WidgetInfo } from '@shared/widgets'
 import { ActivityPanel } from './activity/ActivityPanel'
 import { PlanDialog } from './activity/PlanDialog'
@@ -64,13 +71,16 @@ import { KidsMode, type KidsStatus } from './kids/KidsMode'
 import { actionFor, compileKeymap } from './keybindings'
 import {
   allPanes,
+  buildTeamSplitTree,
   findPane,
   findPrPane,
   findReviewPane,
+  findTeamBoardPane,
   findWebPane,
   makePane,
   makePrPane,
   makeReviewPane,
+  makeTeamBoardPane,
   makeWebPane
 } from './layout/model'
 import { CommandsPanel, type RunWhere } from './panels/CommandsPanel'
@@ -93,6 +103,9 @@ import { sessionsByTask, sessionToShow } from './tasks/model'
 import { TaskDialog, type CreatedTask } from './tasks/TaskDialog'
 import { TasksPanel } from './tasks/TasksPanel'
 import { useTasks } from './tasks/useTasks'
+import { TeamDialog } from './teams/TeamDialog'
+import { TeamsPanel } from './teams/TeamsPanel'
+import { useTeams } from './teams/useTeams'
 import { setWidgetTheme, startWidgetHost } from './widgets/host'
 import { WidgetFrame } from './widgets/WidgetFrame'
 
@@ -187,6 +200,8 @@ export function App(): React.JSX.Element {
   const [paletteOpen, setPaletteOpen] = useState(false)
   /** The Compare agents dialog is up. */
   const [compareOpen, setCompareOpen] = useState(false)
+  /** The New agent team dialog is up. */
+  const [teamDialogOpen, setTeamDialogOpen] = useState(false)
   /** The New task dialog: what it starts with, and the repository it suggests. */
   const [taskDialog, setTaskDialog] = useState<{
     key: number
@@ -196,6 +211,7 @@ export function App(): React.JSX.Element {
   const taskDialogs = useRef(0)
   const tasks = useTasks()
   const runs = useRuns()
+  const teams = useTeams()
   /** Submitted runs waiting for the user, each with the repository the dialog suggests; the first is shown. */
   const [runDrafts, setRunDrafts] = useState<{ draft: RunDraft; repo: string }[]>([])
   const loaded = useRef(false)
@@ -333,8 +349,10 @@ export function App(): React.JSX.Element {
   const settingsOpenRef = useRef(settingsOpen)
   const paletteOpenRef = useRef(paletteOpen)
   const compareOpenRef = useRef(compareOpen)
+  const teamDialogOpenRef = useRef(teamDialogOpen)
   const runDraftsRef = useRef(runDrafts)
   const tasksRef = useRef(tasks)
+  const teamsRef = useRef(teams)
   const openReviewRef = useRef<(req: ReviewPaneRequest) => void>(() => undefined)
   useEffect(() => {
     configRef.current = config
@@ -352,8 +370,10 @@ export function App(): React.JSX.Element {
     settingsOpenRef.current = settingsOpen
     paletteOpenRef.current = paletteOpen
     compareOpenRef.current = compareOpen
+    teamDialogOpenRef.current = teamDialogOpen
     runDraftsRef.current = runDrafts
     tasksRef.current = tasks
+    teamsRef.current = teams
   })
 
   // Pane statuses from the main process, for the tab badges and the session list.
@@ -773,6 +793,13 @@ export function App(): React.JSX.Element {
         case 'newTask':
           void openTaskDialog({})
           return
+        case 'newTeam':
+          if (kidsRef.current) return
+          setPicker(null)
+          setPaletteOpen(false)
+          setOpeningUrl(false)
+          setTeamDialogOpen(true)
+          return
         case 'openUrl': {
           const focusAddr = tab ? webPanes.get(tab.activePaneId)?.focusAddress : undefined
           if (focusAddr) {
@@ -917,6 +944,7 @@ export function App(): React.JSX.Element {
       settingsOpenRef.current ||
       paletteOpenRef.current ||
       compareOpenRef.current ||
+      teamDialogOpenRef.current ||
       runDraftsRef.current.length > 0,
     []
   )
@@ -1000,6 +1028,7 @@ export function App(): React.JSX.Element {
         setQuickInitial(null)
         setPaletteOpen(false)
         setCompareOpen(false)
+        setTeamDialogOpen(false)
         setSettingsOpen(false)
       } else requestAnimationFrame(focusWorkspace)
     })
@@ -1263,6 +1292,136 @@ export function App(): React.JSX.Element {
 
   useEffect(() => api.review.onOpenPane(openReview), [api, openReview])
 
+  /** A team's shared message board in a new tab or beside the focused pane, or its open pane. */
+  const openTeamBoard = useCallback(
+    (req: TeamBoardPaneRequest) => {
+      if (!terminals) {
+        api.teams.openBoard(req)
+        return
+      }
+      const open = findTeamBoardPane(layoutRef.current.tabs, req.teamId)
+      if (open) {
+        revealPane(open.paneId)
+        return
+      }
+      setPicker(null)
+      setRestorable(null)
+      const team = teamsRef.current.find((t) => t.id === req.teamId)
+      const pane = makeTeamBoardPane(req.teamId, team?.cwd ?? '~', req.title ?? team?.title)
+      const tab = activeTab(layoutRef.current)
+      if (req.where === 'row' && tab) {
+        dispatch({ type: 'split', paneId: tab.activePaneId, direction: 'row', pane })
+      } else {
+        dispatch({
+          type: 'newTab',
+          pane,
+          name: `Board · ${req.title ?? team?.title ?? req.teamId}`,
+          color: 'cyan'
+        })
+      }
+    },
+    [api, terminals, revealPane]
+  )
+
+  useEffect(() => api.teams.onOpenBoard(openTeamBoard), [api, openTeamBoard])
+
+  const openReopenedMember = useCallback(
+    (req: TeamOpenMemberRequest) => {
+      if (!terminals) {
+        api.teams.openMember(req)
+        return
+      }
+      setPicker(null)
+      setRestorable(null)
+      const { launch } = req
+      const pane: PaneNode = {
+        type: 'pane',
+        id: launch.paneId,
+        presetId: launch.presetId,
+        cwd: launch.cwd,
+        prompt: launch.prompt,
+        team: { teamId: req.teamId, memberId: launch.memberId }
+      }
+      const prefix = launch.role === 'leader' ? '★ ' : ''
+      dispatch({
+        type: 'newTab',
+        pane,
+        name: `${prefix}@${launch.memberId} · ${req.teamTitle}`,
+        color: 'cyan'
+      })
+    },
+    [api, terminals]
+  )
+
+  useEffect(() => api.teams.onOpenMember(openReopenedMember), [api, openReopenedMember])
+
+  const reopenTeamMember = useCallback(
+    (team: TeamView, member: TeamMemberView) => {
+      void api.teams.reopen(team.id, member.id).then((res) => {
+        if (res.ok) {
+          openReopenedMember({ teamId: team.id, teamTitle: team.title, launch: res.launch })
+        }
+      })
+    },
+    [api, openReopenedMember]
+  )
+
+  const handleTeamCreated = useCallback((res: Extract<TeamCreateResult, { ok: true }>) => {
+    setTeamDialogOpen(false)
+    setRestorable(null)
+    // Order leader first so split layouts place the leader prominently on the left.
+    const ordered = [
+      ...res.launches.filter((l) => l.role === 'leader'),
+      ...res.launches.filter((l) => l.role !== 'leader')
+    ]
+    const panes: PaneNode[] = ordered.map((l) => ({
+      type: 'pane',
+      id: l.paneId,
+      presetId: l.presetId,
+      cwd: l.cwd,
+      prompt: l.prompt,
+      team: { teamId: res.team.id, memberId: l.memberId }
+    }))
+    const leaderPane = panes[0]
+    // Open the shared message board tab first (in background after team panes become active).
+    const boardPane = makeTeamBoardPane(res.team.id, res.team.cwd, res.team.title)
+    dispatch({
+      type: 'newTab',
+      pane: boardPane,
+      name: `Board · ${res.team.title}`,
+      color: 'cyan'
+    })
+    if (res.layoutMode === 'split' && leaderPane) {
+      dispatch({
+        type: 'newTeamTab',
+        root: buildTeamSplitTree(panes),
+        activePaneId: leaderPane.id,
+        name: `Team · ${res.team.title}`,
+        color: 'cyan'
+      })
+    } else {
+      // Open workers first, then leader last so the leader tab is focused.
+      const workers = ordered.filter((l) => l.role !== 'leader')
+      const leaderLaunch = ordered.find((l) => l.role === 'leader')
+      for (const l of [...workers, ...(leaderLaunch ? [leaderLaunch] : [])]) {
+        const pane: PaneNode = {
+          type: 'pane',
+          id: l.paneId,
+          presetId: l.presetId,
+          cwd: l.cwd,
+          prompt: l.prompt,
+          team: { teamId: res.team.id, memberId: l.memberId }
+        }
+        dispatch({
+          type: 'newTab',
+          pane,
+          name: `${l.role === 'leader' ? '★ ' : ''}@${l.memberId} · ${res.team.title}`,
+          color: 'cyan'
+        })
+      }
+    }
+  }, [])
+
   /** Feedback from a pull request pane goes to an agent pane, a task, a new task, or a new agent tab. */
   const handOff = useCallback(
     async (prompt: string, target: HandOffTarget): Promise<boolean> => {
@@ -1476,6 +1635,9 @@ export function App(): React.JSX.Element {
           void api.runs.act(effect.runId, effect.action)
           requestAnimationFrame(focusWorkspace)
           return
+        case 'teamBoard':
+          openTeamBoard({ teamId: effect.team.id, title: effect.team.title, where: 'tab' })
+          return
         case 'quickCommand': {
           if (effect.command.input) {
             setQuickInitial(effect.command)
@@ -1526,6 +1688,7 @@ export function App(): React.JSX.Element {
       focusWorkspace,
       openInTask,
       openPr,
+      openTeamBoard,
       revealPane,
       runAction,
       runAppearance,
@@ -1723,6 +1886,18 @@ export function App(): React.JSX.Element {
             onPrompt={runItemPrompt}
           />
         )
+      case 'teams':
+        return (
+          <TeamsPanel
+            teams={teams}
+            onNew={() => runAction('newTeam')}
+            onReveal={revealPane}
+            onOpenBoard={(team, where) =>
+              openTeamBoard({ teamId: team.id, title: team.title, where })
+            }
+            onReopenMember={reopenTeamMember}
+          />
+        )
       case 'commands':
         return (
           <CommandsPanel
@@ -1810,6 +1985,9 @@ export function App(): React.JSX.Element {
                             theme={terminalTheme}
                             labels={labels}
                             reviewFocusFiles={reviewFocusFiles}
+                            teams={teams}
+                            onRevealPane={revealPane}
+                            onReopenTeamMember={reopenTeamMember}
                             onTerminalTitle={handleTerminalTitle}
                             onSplitPane={(paneId, dir) => void openPicker(dir, paneId)}
                             dispatch={dispatch}
@@ -1927,6 +2105,7 @@ export function App(): React.JSX.Element {
             sessions={sessions}
             tasks={tasks}
             runs={runs}
+            teams={teams}
             quickCommands={config.quickCommands}
             presets={config.presets}
             themes={themes ?? []}
@@ -1970,6 +2149,17 @@ export function App(): React.JSX.Element {
             initialDir={toolbarPane?.cwd ?? config.projectsDir}
             onCompare={openCompare}
             onCancel={closeCompare}
+          />
+        )}
+        {teamDialogOpen && (
+          <TeamDialog
+            presets={config.presets}
+            initialDir={toolbarPane?.cwd ?? config.projectsDir}
+            onCreated={handleTeamCreated}
+            onCancel={() => {
+              setTeamDialogOpen(false)
+              requestAnimationFrame(focusWorkspace)
+            }}
           />
         )}
         {planShown && (

@@ -41,7 +41,8 @@ const INHERITED_TERMINAL_VARS = new RegExp(
       'CLAUDE_CODE_MESSAGING_.*',
       'COCKPIT_SESSION_ID',
       'COCKPIT_SOCKET',
-      'COCKPIT_CLAUDE_SETTINGS'
+      'COCKPIT_CLAUDE_SETTINGS',
+      'COCKPIT_TEAM_.*'
     ].join('|') +
     ')$'
 )

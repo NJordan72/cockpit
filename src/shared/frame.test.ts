@@ -761,6 +761,7 @@ describe('movePanel and canMovePanel', () => {
         'activity',
         'tasks',
         'runs',
+        'teams',
         'commands'
       ])
     }
@@ -911,6 +912,7 @@ describe('reorderTabInFrame', () => {
       'tasks',
       'runs',
       'prs',
+      'teams',
       'commands'
     ])
 
@@ -920,7 +922,8 @@ describe('reorderTabInFrame', () => {
       'commands',
       'tasks',
       'runs',
-      'prs'
+      'prs',
+      'teams'
     ])
   })
 

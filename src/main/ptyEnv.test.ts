@@ -11,6 +11,9 @@ describe('paneEnv', () => {
       COCKPIT_SESSION_ID: 'old-session',
       COCKPIT_SOCKET: '/tmp/old.sock',
       COCKPIT_CLAUDE_SETTINGS: '/tmp/old-settings.json',
+      COCKPIT_TEAM_ID: 't1',
+      COCKPIT_TEAM_AGENT: 'lead',
+      COCKPIT_TEAM_BOARD: '/tmp/teams/t1/BOARD.md',
       PATH: '/usr/bin',
       ANTHROPIC_API_KEY: 'key',
       HOME: '/Users/me'

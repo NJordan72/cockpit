@@ -29,6 +29,7 @@ export const ACTION_LABELS: Record<Action, string> = {
   newTab: 'New tab',
   newShell: 'New shell tab',
   newTask: 'New task',
+  newTeam: 'New agent team',
   openUrl: 'Open web page',
   reloadPage: 'Reload web page',
   splitRight: 'Split right',

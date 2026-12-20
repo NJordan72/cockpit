@@ -20,7 +20,13 @@ import { Notifier, type NotifierDeps } from './notifier'
 import { agentFromProgramApp, ProgramStatusReader, ProgramStatusWatcher } from './programStatus'
 import { remoteClaudeSettings, remoteCommand, remoteSocketPath } from './remote'
 import { RemoteTranscriptReader, type SshRunner } from './remoteTranscript'
-import { EventServer, socketPath, type IncomingEvent, type RunRequestHandler } from './server'
+import {
+  EventServer,
+  socketPath,
+  type IncomingEvent,
+  type RunRequestHandler,
+  type TeamRequestHandler
+} from './server'
 import { StatusTracker, type PaneStatus } from './tracker'
 import { readTranscript } from './transcript'
 
@@ -53,6 +59,8 @@ export interface AgentMonitorOptions extends Omit<NotifierDeps, 'status'> {
   onActivity: (update: ActivityUpdate) => void
   /** Answers cockpit-run on the event socket. */
   runRequests?: RunRequestHandler
+  /** Answers cockpit-team on the event socket. */
+  teamRequests?: TeamRequestHandler
   /** Writes to a pane's input as its terminal would, to answer an agent's probe. */
   reply?: (paneId: string, data: string) => void
   /** Optional fallback for looking up a pane's current working directory (Codex JSONL discovery). */
@@ -243,7 +251,12 @@ export class AgentMonitor {
         this.tracker.annotate(paneId, info)
       }
     })
-    this.server = new EventServer(socketPath(opts.home), (e) => this.onEvent(e), opts.runRequests)
+    this.server = new EventServer(
+      socketPath(opts.home),
+      (e) => this.onEvent(e),
+      opts.runRequests,
+      opts.teamRequests
+    )
   }
 
   async start(): Promise<void> {
@@ -378,11 +391,16 @@ export class AgentMonitor {
     return this.remoteTranscripts.whenIdle(paneId)
   }
 
+  /** Returns the live pane id that owns `token` (`COCKPIT_SESSION_ID`), or null. */
+  paneForToken(token: string): string | null {
+    return this.tracker.paneFor(token)
+  }
+
   /**
    * The local command for a remote pane (see remote.ts). `env` is what spawn
    * returned; the remote machine gets SYNC_OUTPUT_ENV and AGY_OSC7501_ENV,
-   * which ssh doesn't carry, its agent's own vars and, for Claude, the
-   * session token and the forwarded socket.
+   * which ssh doesn't carry, its agent's own vars and, for Claude or team
+   * panes, the session token and the forwarded socket.
    */
   remoteCommand(
     host: string,
@@ -395,11 +413,22 @@ export class AgentMonitor {
     if (paneId && this.remote.has(paneId) && validHost(host)) {
       this.remoteHosts.set(paneId, host)
     }
+    const isTeam = Boolean(env.COCKPIT_TEAM_ID)
     // ssh -R splits its argument at ":", so a socket path holding one can't be forwarded.
     const forward =
-      launch.agent === 'claude' && token && !this.server.path.includes(':')
+      (launch.agent === 'claude' || isTeam) && token && !this.server.path.includes(':')
         ? { local: this.server.path, remote: remoteSocketPath(token) }
         : null
+    const teamEnv: Record<string, string> = {}
+    for (const k of [
+      'COCKPIT_TEAM_ID',
+      'COCKPIT_TEAM_AGENT',
+      'COCKPIT_TEAM_ROLE',
+      'COCKPIT_TEAM_LEADER'
+    ] as const) {
+      const val = env[k]
+      if (val) teamEnv[k] = val
+    }
     return remoteCommand({
       host,
       dir,
@@ -408,6 +437,7 @@ export class AgentMonitor {
         ...SYNC_OUTPUT_ENV,
         ...AGY_OSC7501_ENV,
         ...agentEnv(launch.agent),
+        ...teamEnv,
         ...(forward ? { COCKPIT_SESSION_ID: token, COCKPIT_SOCKET: forward.remote } : {})
       },
       forward

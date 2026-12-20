@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ITheme } from '@xterm/xterm'
 import { terminalFontStack, type Layout, type Preset, type TerminalSettings } from '@shared/config'
 import type { PaneLabel } from '@shared/widgets'
+import type { TeamMemberView, TeamView } from '@shared/teams'
 import {
   allPanes,
   arrange,
@@ -18,6 +19,7 @@ import { measureCellMetrics, TERMINAL_LINE_HEIGHT } from '../terminal/metrics'
 import { TerminalPane } from '../terminal/TerminalPane'
 import { PrPane } from '../prs/PrPane'
 import { ReviewPane } from '../review/ReviewPane'
+import { TeamBoardPane } from '../teams/TeamBoardPane'
 import { WebPane } from '../web/WebPane'
 
 interface Props {
@@ -29,6 +31,12 @@ interface Props {
   labels: ReadonlyMap<string, PaneLabel[]>
   /** Optional file path to scroll to in a review pane, by pane id. */
   reviewFocusFiles?: Readonly<Record<string, string>>
+  /** Active cross-harness teams, for rendering team board panes. */
+  teams?: readonly TeamView[]
+  /** Focus an existing terminal pane from inside a team board pane. */
+  onRevealPane?: (paneId: string) => void
+  /** Reopen an offline member pane from inside a team board pane. */
+  onReopenTeamMember?: (team: TeamView, member: TeamMemberView) => void
   /** Reports live terminal OSC 0/2 title updates without mutating saved layout. */
   onTerminalTitle?: (paneId: string, title: string | null) => void
   /** Open the split picker for a specific pane (e.g. from its right-click menu). */
@@ -63,6 +71,9 @@ export function Workspace({
   theme,
   labels,
   reviewFocusFiles,
+  teams = [],
+  onRevealPane,
+  onReopenTeamMember,
   onTerminalTitle,
   onSplitPane,
   dispatch
@@ -166,7 +177,7 @@ export function Workspace({
         const paneLabels = labels.get(pane.id)
         const labelCount = paneLabels?.length ?? 0
         const initialGrid =
-          !pane.url && !pane.pr && !pane.review && workspaceSize && cellMetrics
+          !pane.url && !pane.pr && !pane.review && !pane.teamBoard && workspaceSize && cellMetrics
             ? estimatePaneGridSize(tab.root, pane.id, workspaceSize, cellMetrics, {
                 chrome: { scrollbarWidth },
                 labelCount
@@ -221,6 +232,17 @@ export function Workspace({
                 onTitle={(title, branch) =>
                   dispatch({ type: 'setReviewTitle', paneId: pane.id, title, branch })
                 }
+              />
+            ) : pane.teamBoard ? (
+              <TeamBoardPane
+                pane={{ ...pane, teamBoard: pane.teamBoard }}
+                team={teams.find((t) => t.id === pane.teamBoard) ?? null}
+                focused={tab.activePaneId === pane.id && (multi || visible)}
+                visible={visible}
+                onFocus={() => dispatch({ type: 'focusPane', paneId: pane.id })}
+                onTitle={(title) => dispatch({ type: 'setTeamBoardTitle', paneId: pane.id, title })}
+                onRevealPane={(id) => onRevealPane?.(id)}
+                onReopenMember={(team, member) => onReopenTeamMember?.(team, member)}
               />
             ) : (
               (() => {

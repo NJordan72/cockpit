@@ -45,6 +45,81 @@ export function makeReviewPane(review: ReviewRef, title?: string): PaneNode {
   return { ...makePane('shell', review.dir), review, ...(title ? { title } : {}) }
 }
 
+/** A pane showing a cross-harness team's shared message board. */
+export function makeTeamBoardPane(teamId: string, cwd: string, title?: string): PaneNode {
+  return { ...makePane('shell', cwd), teamBoard: teamId, ...(title ? { title } : {}) }
+}
+
+/** The tab already showing a team's shared message board, and the pane that does. */
+export function findTeamBoardPane(
+  tabs: readonly { id: string; root: LayoutNode }[],
+  teamId: string
+): { tabId: string; paneId: string } | null {
+  for (const tab of tabs) {
+    const pane = allPanes(tab.root).find((p) => p.teamBoard === teamId)
+    if (pane) return { tabId: tab.id, paneId: pane.id }
+  }
+  return null
+}
+
+/**
+ * Arranges a team's terminal panes in a balanced split tree:
+ * 2 panes side by side, 3 panes with the leader on the left and two stacked on
+ * the right, and 4+ panes split across two balanced columns.
+ */
+export function buildTeamSplitTree(panes: readonly PaneNode[]): LayoutNode {
+  if (panes.length === 0) return makePane('shell', '~')
+  const first = panes[0]
+  if (panes.length === 1 && first) return first
+  if (panes.length === 2) {
+    return {
+      type: 'split',
+      id: newId('split'),
+      direction: 'row',
+      children: [...panes],
+      sizes: [0.5, 0.5]
+    }
+  }
+  if (panes.length === 3 && first) {
+    return {
+      type: 'split',
+      id: newId('split'),
+      direction: 'row',
+      children: [
+        first,
+        {
+          type: 'split',
+          id: newId('split'),
+          direction: 'column',
+          children: panes.slice(1),
+          sizes: [0.5, 0.5]
+        }
+      ],
+      sizes: [0.5, 0.5]
+    }
+  }
+  const mid = Math.ceil(panes.length / 2)
+  const left = panes.slice(0, mid)
+  const right = panes.slice(mid)
+  const columnOf = (group: readonly PaneNode[]): LayoutNode =>
+    group.length === 1 && group[0]
+      ? group[0]
+      : {
+          type: 'split',
+          id: newId('split'),
+          direction: 'column',
+          children: [...group],
+          sizes: group.map(() => 1 / group.length)
+        }
+  return {
+    type: 'split',
+    id: newId('split'),
+    direction: 'row',
+    children: [columnOf(left), columnOf(right)],
+    sizes: [0.5, 0.5]
+  }
+}
+
 /** The tab already showing this pull request, and the pane that does. */
 export function findPrPane(
   tabs: readonly { id: string; root: LayoutNode }[],

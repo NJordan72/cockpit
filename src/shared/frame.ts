@@ -17,6 +17,7 @@ export const PANEL_KINDS = [
   'prs',
   'tasks',
   'runs',
+  'teams',
   'commands'
 ] as const
 
@@ -432,6 +433,13 @@ export const withTasksPanel = (root: FrameNode): FrameNode => withPanelAfter(roo
  */
 export const withRunsPanel = (root: FrameNode): FrameNode =>
   withPanelAfter(root, 'runs', ['tasks', 'prs'])
+
+/**
+ * Config version 8 added the Teams panel. A layout saved before then gets one
+ * after its Runs panel, or else after Tasks or Pull requests.
+ */
+export const withTeamsPanel = (root: FrameNode): FrameNode =>
+  withPanelAfter(root, 'teams', ['runs', 'tasks', 'prs'])
 
 /** Replace the node `id` with `fn` of it. */
 export function updateNode(

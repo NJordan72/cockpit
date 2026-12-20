@@ -363,6 +363,8 @@ describe('filterPaletteItems', () => {
     expect(filterPaletteItems(items, '> next attention')[0]?.id).toBe('action:nextAttention')
     expect(filterPaletteItems(items, '> reload page')[0]?.id).toBe('action:reloadPage')
     expect(filterPaletteItems(items, '> compare agents')[0]?.id).toBe('action:compareAgents')
+    expect(filterPaletteItems(items, '> new agent team')[0]?.id).toBe('action:newTeam')
+    expect(filterPaletteItems(items, 'swarm').some((i) => i.id === 'action:newTeam')).toBe(true)
   })
 
   it('supports multi-term fuzzy queries across label and keywords', () => {

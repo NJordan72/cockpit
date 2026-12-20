@@ -10,6 +10,7 @@ import {
   HOOK_SCRIPT,
   installAgentFiles,
   RUN_SCRIPT,
+  TEAM_SCRIPT,
   type AgentFiles
 } from './files'
 
@@ -79,9 +80,10 @@ afterEach(() => {
 })
 
 describe('installAgentFiles', () => {
-  it('installs executable hook, run, and claude shim plus settings covering all hook events', () => {
+  it('installs executable hook, run, team, and claude shim plus settings covering all hook events', () => {
     expect(fs.statSync(files.hook).mode & 0o777).toBe(0o755)
     expect(fs.statSync(files.run).mode & 0o777).toBe(0o755)
+    expect(fs.statSync(files.team).mode & 0o777).toBe(0o755)
     expect(fs.statSync(files.claudeShim).mode & 0o777).toBe(0o755)
     expect(fs.statSync(files.claudeSettings).mode & 0o777).toBe(0o644)
     expect(path.dirname(files.claudeShim)).toBe(files.binDir)
@@ -99,6 +101,7 @@ describe('installAgentFiles', () => {
     expect(fs.readFileSync(files.claudeShim, 'utf8')).toBe(CLAUDE_SHIM_SCRIPT)
     expect(fs.readFileSync(files.hook, 'utf8')).toBe(HOOK_SCRIPT)
     expect(fs.readFileSync(files.run, 'utf8')).toBe(RUN_SCRIPT)
+    expect(fs.readFileSync(files.team, 'utf8')).toBe(TEAM_SCRIPT)
   })
 })
 
@@ -219,7 +222,7 @@ describe('claude shim', () => {
   it('passes shellcheck cleanly for all generated shell scripts', () => {
     const inPath = spawnSync('shellcheck', ['--version'], { encoding: 'utf8' }).status === 0
     const sc = inPath ? 'shellcheck' : '/opt/homebrew/bin/shellcheck'
-    for (const script of [files.hook, files.run, files.claudeShim]) {
+    for (const script of [files.hook, files.run, files.team, files.claudeShim]) {
       expect(() => execFileSync(sc, [script], { encoding: 'utf8' }), script).not.toThrow()
     }
   })
