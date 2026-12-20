@@ -458,11 +458,14 @@ describe('with hooks', () => {
     tracker.promote('sh1', 'codex')
     expect(state('sh1').agent).toBe('codex')
     tracker.reportPane('sh1', report({ kind: 'working', clears: true }, 'Fix bug', 's-1'))
+    tracker.annotate('sh1', { tokens: 120_000, model: 'claude-opus-5-5' })
     tracker.recordToolCall('sh1', 3)
     expect(state('sh1')).toMatchObject({
       status: 'working',
       agent: 'codex',
       title: 'Fix bug',
+      tokens: 120_000,
+      model: 'claude-opus-5-5',
       sessionId: 's-1',
       toolCalls: 3
     })
@@ -474,6 +477,7 @@ describe('with hooks', () => {
       agent: null,
       title: null,
       tokens: null,
+      model: null,
       sessionId: null,
       activeMs: 0,
       toolCalls: 0

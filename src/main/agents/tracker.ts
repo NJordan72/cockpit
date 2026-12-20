@@ -254,6 +254,7 @@ export class StatusTracker {
       agent: null,
       title: null,
       tokens: null,
+      model: null,
       sessionId: null,
       activeMs: 0,
       toolCalls: 0

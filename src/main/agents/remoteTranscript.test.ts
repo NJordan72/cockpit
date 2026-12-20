@@ -198,10 +198,10 @@ describe('sshControlPathCandidates & prepareControlPath', () => {
 })
 
 describe('parseRemoteTranscriptTail', () => {
-  it('extracts newest ai-title/custom-title and main-thread tokens while skipping sidechains and <synthetic>', () => {
+  it('extracts newest ai-title/custom-title, main-thread tokens, and model while skipping sidechains and <synthetic>', () => {
     const text = [
       line({ type: 'ai-title', aiTitle: 'Generated title' }),
-      assistant({ input_tokens: 100, output_tokens: 50 }),
+      assistant({ input_tokens: 100, output_tokens: 50 }, {}, 'claude-sonnet-4-5-20250929'),
       line({ type: 'custom-title', customTitle: '  Renamed session  ' }),
       assistant(
         {
@@ -214,8 +214,8 @@ describe('parseRemoteTranscriptTail', () => {
         'claude-opus-4-6'
       ),
       // Sidechain subagent usage must be ignored.
-      assistant({ input_tokens: 999_999 }, { isSidechain: true }),
-      // Synthetic error/interrupt entry with zero usage must not overwrite real tokens.
+      assistant({ input_tokens: 999_999 }, { isSidechain: true }, 'claude-haiku-4-5-20251001'),
+      // Synthetic error/interrupt entry with zero usage must not overwrite real tokens or model.
       assistant({ input_tokens: 0, output_tokens: 0 }, {}, '<synthetic>'),
       // Empty custom title must not wipe out earlier title.
       line({ type: 'custom-title', customTitle: '   ' })
@@ -223,7 +223,8 @@ describe('parseRemoteTranscriptTail', () => {
 
     expect(parseRemoteTranscriptTail(text)).toEqual({
       title: 'Renamed session',
-      tokens: 3250
+      tokens: 3250,
+      model: 'claude-opus-4-6'
     })
   })
 
@@ -235,11 +236,36 @@ describe('parseRemoteTranscriptTail', () => {
     ].join('\n')
     expect(parseRemoteTranscriptTail(full, true)).toEqual({
       title: 'Surviving title',
-      tokens: 10
+      tokens: 10,
+      model: null
     })
     expect(parseRemoteTranscriptTail('single-truncated-line-no-newline', true)).toEqual({
       title: null,
-      tokens: null
+      tokens: null,
+      model: null
+    })
+  })
+
+  it('preserves a 1M model across trailing <synthetic> errors and normalizes empty model strings to null', () => {
+    const withSynthetic = [
+      assistant({ input_tokens: 400_000, output_tokens: 1_000 }, {}, 'claude-fable-5-2'),
+      assistant({ input_tokens: 0, output_tokens: 0 }, {}, '<synthetic>')
+    ].join('\n')
+    expect(parseRemoteTranscriptTail(withSynthetic)).toEqual({
+      title: null,
+      tokens: 401_000,
+      model: 'claude-fable-5-2'
+    })
+
+    const emptyModel = line({
+      type: 'assistant',
+      isSidechain: false,
+      message: { role: 'assistant', model: '', usage: { input_tokens: 12, output_tokens: 8 } }
+    })
+    expect(parseRemoteTranscriptTail(emptyModel)).toEqual({
+      title: null,
+      tokens: 20,
+      model: null
     })
   })
 })
@@ -374,12 +400,16 @@ describe('RemoteTranscriptReader', () => {
     fs.rmSync(home, { recursive: true, force: true })
   })
 
-  it('fetches title and tokens, passes BatchMode + ControlMaster, and handles tail truncation', async () => {
+  it('fetches title, tokens, and model, passes BatchMode + ControlMaster, and handles tail truncation', async () => {
     const tailBytes = 128
     const payload = [
       line({ type: 'ai-title', aiTitle: 'Cut off title' }),
       line({ type: 'custom-title', customTitle: 'Remote refactor' }),
-      assistant({ input_tokens: 120, cache_read_input_tokens: 800, output_tokens: 80 })
+      assistant(
+        { input_tokens: 120, cache_read_input_tokens: 800, output_tokens: 80 },
+        {},
+        'claude-opus-5-5'
+      )
     ].join('\n')
     expect(Buffer.byteLength(payload, 'utf8')).toBeGreaterThanOrEqual(tailBytes)
 
@@ -408,7 +438,9 @@ describe('RemoteTranscriptReader', () => {
     expect(calls[0]?.args.at(-1)).toBe(
       `tail -c ${tailBytes} -- /home/nick/.claude/projects/app/s1.jsonl`
     )
-    expect(updates).toEqual([['p1', { title: 'Remote refactor', tokens: 1000 }]])
+    expect(updates).toEqual([
+      ['p1', { title: 'Remote refactor', tokens: 1000, model: 'claude-opus-5-5' }]
+    ])
   })
 
   it('deduplicates concurrent reads per pane and runs one follow-up when urgent arrives in-flight', async () => {
@@ -460,8 +492,8 @@ describe('RemoteTranscriptReader', () => {
     await reader.whenIdle('p1')
     expect(calls).toHaveLength(2)
     expect(updates).toEqual([
-      ['p1', { title: 'First', tokens: 15 }],
-      ['p1', { title: 'First', tokens: 75 }]
+      ['p1', { title: 'First', tokens: 15, model: null }],
+      ['p1', { title: 'First', tokens: 75, model: null }]
     ])
   })
 
@@ -527,7 +559,7 @@ describe('RemoteTranscriptReader', () => {
     reader.request('p1', 'box', '/home/u/s.jsonl', true)
     await reader.whenIdle('p1')
     expect(calls).toHaveLength(7)
-    expect(updates).toEqual([['p1', { title: 'Recovered', tokens: null }]])
+    expect(updates).toEqual([['p1', { title: 'Recovered', tokens: null, model: null }]])
 
     // Immediate subsequent urgent read runs right away (backoff was reset).
     now += 500
@@ -565,7 +597,7 @@ describe('RemoteTranscriptReader', () => {
     resolvers[0]?.(okResult(line({ type: 'ai-title', aiTitle: 'Stale old title' })))
     resolvers[1]?.(okResult(line({ type: 'ai-title', aiTitle: 'Fresh new title' })))
     await reader.whenIdle('p1')
-    expect(updates).toEqual([['p1', { title: 'Fresh new title', tokens: null }]])
+    expect(updates).toEqual([['p1', { title: 'Fresh new title', tokens: null, model: null }]])
 
     // Remove while in-flight aborts and ignores late resolution.
     reader.request('p1', 'box', '/home/u/new.jsonl', true)

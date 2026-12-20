@@ -50,6 +50,8 @@ export interface RemoteTranscriptInfo {
   title: string | null
   /** Tokens the last main-thread request sent and received. */
   tokens: number | null
+  /** The model that answered that request, such as `claude-opus-5-5`. */
+  model: string | null
 }
 
 export interface SshRunResult {
@@ -304,19 +306,21 @@ export function computeBackoffMs(
 }
 
 /**
- * Parses the newest session title (`custom-title` / `ai-title`) and latest
- * main-thread assistant token usage from Claude Code transcript JSONL text.
- * When `truncated` is true, drops the potentially cut-off first line.
+ * Parses the newest session title (`custom-title` / `ai-title`), latest
+ * main-thread assistant token usage, and answering model from Claude Code
+ * transcript JSONL text. When `truncated` is true, drops the potentially
+ * cut-off first line.
  */
 export function parseRemoteTranscriptTail(text: string, truncated = false): RemoteTranscriptInfo {
   let body = text
   if (truncated) {
     const nl = body.indexOf('\n')
-    if (nl === -1) return { title: null, tokens: null }
+    if (nl === -1) return { title: null, tokens: null, model: null }
     body = body.slice(nl + 1)
   }
   let title: string | null = null
   let tokens: number | null = null
+  let model: string | null = null
   const lines = body.split('\n')
   for (let i = lines.length - 1; i >= 0 && (title === null || tokens === null); i--) {
     const line = lines[i]?.trimEnd()
@@ -349,9 +353,10 @@ export function parseRemoteTranscriptTail(text: string, truncated = false): Remo
         num(u.cache_creation_input_tokens) +
         num(u.cache_read_input_tokens) +
         num(u.output_tokens)
+      model = typeof entry.message.model === 'string' ? entry.message.model || null : null
     }
   }
-  return { title, tokens }
+  return { title, tokens, model }
 }
 
 /**
@@ -776,7 +781,7 @@ export class RemoteTranscriptReader {
 
     const truncated = res.stdoutBytes >= this.tailBytes
     const info = parseRemoteTranscriptTail(res.stdout, truncated)
-    if (info.title !== null || info.tokens !== null) {
+    if (info.title !== null || info.tokens !== null || info.model !== null) {
       this.onUpdate(paneId, info)
     }
 
