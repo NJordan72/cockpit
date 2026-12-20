@@ -65,6 +65,7 @@ describe('listSessions', () => {
         tabId: 'tab-1',
         presetId: 'claude',
         name: 'Claude Code',
+        tabName: null,
         cwd: '~/dev/x',
         branch: 'nick/sc-1234/fix-login',
         status: 'needs-input',
@@ -86,6 +87,7 @@ describe('listSessions', () => {
         tabId: 'tab-1',
         presetId: 'shell',
         name: 'Shell',
+        tabName: null,
         cwd: '~',
         branch: null,
         status: 'exited',
@@ -105,10 +107,21 @@ describe('listSessions', () => {
     ])
   })
 
-  it("keeps what an agent is waiting for, and widgets' labels, away from widgets", () => {
-    const [first] = listSessions(layout, DEFAULT_PRESETS, lookup)
-    if (!first) throw new Error('no session')
+  it("keeps what an agent is waiting for, tab names, and widgets' labels away from widgets", () => {
+    const namedLayout: Layout = {
+      ...layout,
+      tabs: layout.tabs.map((t) => ({ ...t, name: '  Auth refactor  ' }))
+    }
+    const [first, second] = listSessions(namedLayout, DEFAULT_PRESETS, lookup)
+    if (!first || !second) throw new Error('missing sessions')
+    expect(first.tabName).toBe('Auth refactor')
+    expect(second.tabName).toBe('Auth refactor')
+    // Preset name is preserved even when the tab is renamed.
+    expect(first.name).toBe('Claude Code')
+    expect(second.name).toBe('Shell')
+
     const shared = widgetSession(first)
+    expect('tabName' in shared).toBe(false)
     expect('message' in shared).toBe(false)
     expect('labels' in shared).toBe(false)
     expect('background' in shared).toBe(false)
@@ -116,6 +129,7 @@ describe('listSessions', () => {
     expect('toolCalls' in shared).toBe(false)
     expect('model' in shared).toBe(false)
     expect('ports' in shared).toBe(false)
+    expect(shared.name).toBe('Claude Code')
     expect(shared.status).toBe('needs-input')
     expect(shared.branch).toBe('nick/sc-1234/fix-login')
   })

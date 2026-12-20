@@ -176,7 +176,10 @@ const LOCKFILE_SETUPS: readonly [file: string, setup: string][] = [
  * config.json's `tasks`. Returns null if `dir` isn't a git repo or nothing
  * was detected.
  */
-export async function detectRepoSetup(dir: string): Promise<RepoSetupSuggestion | null> {
+export async function detectRepoSetup(
+  dir: string,
+  runGitCmd: (cwd: string, args: string[], timeoutMs?: number) => Promise<GitRun> = git
+): Promise<RepoSetupSuggestion | null> {
   const main = await mainCheckout(dir)
   if (!main.ok) return null
   let entries: { name: string; isFile: () => boolean }[]
@@ -189,9 +192,11 @@ export async function detectRepoSetup(dir: string): Promise<RepoSetupSuggestion 
   const envCandidates = [...files].filter((name) => name.startsWith('.env')).sort()
   let copy: string[] = []
   if (envCandidates.length > 0) {
-    const tracked = await git(main.path, ['ls-files', '-z', '--', ...envCandidates])
-    const trackedSet = new Set(tracked.code === 0 ? tracked.stdout.split('\0').filter(Boolean) : [])
-    copy = envCandidates.filter((name) => !trackedSet.has(name) && isRepoPath(name))
+    const tracked = await runGitCmd(main.path, ['ls-files', '-z', '--', ...envCandidates])
+    if (tracked.code === 0) {
+      const trackedSet = new Set(tracked.stdout.split('\0').filter(Boolean))
+      copy = envCandidates.filter((name) => !trackedSet.has(name) && isRepoPath(name))
+    }
   }
   const setup = LOCKFILE_SETUPS.find(([file]) => files.has(file))?.[1]
   if (copy.length === 0 && !setup) return null
@@ -488,7 +493,8 @@ export class TaskStore {
         ])
       : null
     const s = parseStatus(status.stdout)
-    const st = await fs.stat(dir)
+    const st = await fs.stat(dir).catch(() => null)
+    if (!st) return null
     const known = this.prs.get(dir)
     const pr = known?.branch === s.branch ? known : null
     return {
@@ -542,8 +548,7 @@ export class TaskStore {
         '--json',
         PR_FIELDS
       ])
-      const before = this.prs.get(abs)
-      let entry: PrEntry
+      let parsed: { ok: true; pr: TaskPr | null } | { ok: false; error: string }
       if ('out' in r) {
         let pr: TaskPr | null = null
         try {
@@ -551,20 +556,40 @@ export class TaskStore {
         } catch {
           // left as no pull request
         }
-        entry = { branch, at: Date.now(), pr, error: null }
+        parsed = { ok: true, pr }
       } else {
-        // Keep what was known; a network error doesn't close a pull request.
-        const pr = before?.branch === branch ? before.pr : null
-        entry = { branch, at: Date.now(), pr, error: r.error }
+        parsed = { ok: false, error: r.error }
       }
-      this.prs.set(abs, entry)
-      const cur = this.tasks.find((x) => x.path === t.path)
-      if (cur?.branch !== branch) return
-      const inPr = await headInPr(abs, cur.head, entry.pr)
-      this.tasks = this.tasks.map((x) =>
-        x === cur ? { ...x, pr: entry.pr, prError: entry.error, inPr } : x
-      )
-      this.emit()
+      const candidate = this.tasks.find((x) => x.path === t.path && x.branch === branch)
+      const beforePr = this.prs.get(abs)
+      const effectivePr = parsed.ok ? parsed.pr : beforePr?.branch === branch ? beforePr.pr : null
+      const checkedHead = candidate?.head ?? null
+      const checkedInPr = candidate ? await headInPr(abs, checkedHead, effectivePr) : false
+
+      await this.serial(async () => {
+        const cur = this.tasks.find((x) => x.path === t.path)
+        if (cur?.branch !== branch) return
+        const before = this.prs.get(abs)
+        const entry: PrEntry = parsed.ok
+          ? { branch, at: Date.now(), pr: parsed.pr, error: null }
+          : {
+              branch,
+              at: Date.now(),
+              pr: before?.branch === branch ? before.pr : null,
+              error: parsed.error
+            }
+        this.prs.set(abs, entry)
+        const inPr =
+          cur.head === checkedHead && entry.pr === effectivePr
+            ? checkedInPr
+            : await headInPr(abs, cur.head, entry.pr)
+        this.tasks = this.tasks.map((x) =>
+          x.path === t.path && x.branch === branch
+            ? { ...x, pr: entry.pr, prError: entry.error, inPr }
+            : x
+        )
+        this.emit()
+      })
     })().finally(() => this.lookups.delete(abs))
     this.lookups.set(abs, p)
     return p

@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'bun:test'
-import { arrange, findDisplay, fitInto, mostlyOn, type DisplayInfo } from './displays'
+import {
+  arrange,
+  diffCoverDisplays,
+  findDisplay,
+  fitInto,
+  mostlyOn,
+  otherDisplays,
+  type DisplayInfo
+} from './displays'
 
 const area = (x: number, width = 1000, height = 800, y = 0): DisplayInfo['workArea'] => ({
   x,
@@ -83,5 +91,46 @@ describe('mostlyOn', () => {
   it('needs half the window on the area', () => {
     expect(mostlyOn({ x: 1000, y: 0, width: 800, height: 600 }, laptop.workArea)).toBe(true)
     expect(mostlyOn({ x: 1200, y: 0, width: 800, height: 600 }, laptop.workArea)).toBe(false)
+  })
+})
+
+describe('otherDisplays', () => {
+  it('selects every display except the active one, ordered by position', () => {
+    expect(otherDisplays([right, laptop, left], laptop.id)).toEqual([left, right])
+    expect(otherDisplays([laptop], laptop.id)).toEqual([])
+    expect(otherDisplays([right, left], null)).toEqual([left, right])
+  })
+})
+
+describe('diffCoverDisplays', () => {
+  it('computes covers to add and remove across display hot-plug events', () => {
+    // Entering kids mode on laptop: cover left and right
+    expect(diffCoverDisplays([laptop, left, right], laptop.id, new Set())).toEqual({
+      add: [left, right],
+      remove: []
+    })
+
+    // A new display is attached while kids mode is active
+    const extra: DisplayInfo = { id: 4, label: 'TV', workArea: area(3000, 1920, 1080) }
+    expect(
+      diffCoverDisplays([laptop, left, right, extra], laptop.id, new Set([left.id, right.id]))
+    ).toEqual({
+      add: [extra],
+      remove: []
+    })
+
+    // A covered display is unplugged
+    expect(
+      diffCoverDisplays([laptop, left], laptop.id, new Set([left.id, right.id, extra.id]))
+    ).toEqual({
+      add: [],
+      remove: [right.id, extra.id]
+    })
+
+    // Active display switches (e.g. primary unplugged): uncover new active, cover old
+    expect(diffCoverDisplays([laptop, left], left.id, new Set([left.id]))).toEqual({
+      add: [laptop],
+      remove: [left.id]
+    })
   })
 })

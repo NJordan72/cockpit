@@ -14,8 +14,9 @@ function panes(node: LayoutNode): PaneNode[] {
   return node.type === 'pane' ? [node] : node.children.flatMap(panes)
 }
 
-/** What widgets may see of a session: not what an agent waits for, labels, nor detected ports. */
+/** What widgets may see of a session: not tab names, prompts, labels, nor detected ports. */
 export function widgetSession({
+  tabName: _tabName,
   message: _message,
   labels: _labels,
   background: _background,
@@ -53,8 +54,10 @@ export function listSessions(
   lookup: PaneLookup,
   focused: string | null = activePane(layout)
 ): PaneSession[] {
-  return layout.tabs.flatMap((tab) =>
-    panes(tab.root)
+  return layout.tabs.flatMap((tab) => {
+    const trimmed = tab.name?.trim()
+    const tabName = trimmed && trimmed.length > 0 ? trimmed : null
+    return panes(tab.root)
       .filter(isTerminalPane)
       .map((p) => {
         const s = lookup.status(p.id)
@@ -63,6 +66,7 @@ export function listSessions(
           tabId: tab.id,
           presetId: p.presetId,
           name: presets.find((x) => x.id === p.presetId)?.name ?? p.presetId,
+          tabName,
           cwd: p.cwd,
           branch: lookup.branch(p.id),
           status: s?.status ?? 'exited',
@@ -80,5 +84,5 @@ export function listSessions(
           ports: lookup.ports?.(p.id) ?? []
         }
       })
-  )
+  })
 }

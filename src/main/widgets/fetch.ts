@@ -17,6 +17,8 @@ const DEFAULT_TIMEOUT_MS = 30_000
 const MAX_TIMEOUT_MS = 120_000
 const REDIRECTS = new Set([301, 302, 303, 307, 308])
 const FORBIDDEN_METHODS = new Set(['CONNECT', 'TRACE', 'TRACK'])
+/** Credentials never cross an origin boundary or an https -> http downgrade. */
+const SENSITIVE_HEADERS = ['authorization', 'cookie', 'proxy-authorization'] as const
 
 function checkUrl(raw: string, policy: FetchPolicy, what: string): URL {
   let url: URL
@@ -138,7 +140,11 @@ export async function brokerFetch(
       } catch {
         throw new WidgetCallError('network_error', `fetch: ${url.host} redirected to a bad URL`)
       }
+      const prev = url
       url = checkUrl(next.href, policy, 'fetch: redirect')
+      if (url.origin !== prev.origin || (prev.protocol === 'https:' && url.protocol === 'http:')) {
+        for (const name of SENSITIVE_HEADERS) headers.delete(name)
+      }
       if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST')) {
         if (method !== 'HEAD') method = 'GET'
         body = undefined

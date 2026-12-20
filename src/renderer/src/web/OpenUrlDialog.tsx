@@ -21,10 +21,16 @@ export function OpenUrlDialog({ canSplit, onOpen, onCancel }: Props): React.JSX.
   }, [])
 
   return (
-    <div className="picker-backdrop">
+    <div
+      className="picker-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onCancel()
+      }}
+    >
       <form
         className="secret-prompt"
         role="dialog"
+        aria-modal="true"
         aria-label="Open web page"
         onSubmit={(e) => {
           e.preventDefault()

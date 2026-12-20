@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'bun:test'
 import type { Layout, LayoutNode, PaneNode, Tab } from '@shared/config'
-import { dropIndex, folderHidden, projectDir, shownTabs, tabDirs, tabFolders } from './tabs'
+import {
+  dropIndex,
+  folderHidden,
+  normalizePath,
+  projectDir,
+  shownTabs,
+  tabDirs,
+  tabFolders
+} from './tabs'
 
 const pane = (id: string, cwd: string): PaneNode => ({ type: 'pane', id, presetId: 'shell', cwd })
 const tab = (id: string, root: LayoutNode, extra: Partial<Tab> = {}): Tab => ({
@@ -17,6 +25,22 @@ const split = (...children: PaneNode[]): LayoutNode => ({
   sizes: children.map(() => 1 / children.length)
 })
 
+describe('normalizePath', () => {
+  it('trims trailing slashes and collapses homeDir prefix to ~', () => {
+    expect(normalizePath('/Users/alice/dev/', '/Users/alice')).toBe('~/dev')
+    expect(normalizePath('/Users/alice/dev', '/Users/alice/')).toBe('~/dev')
+    expect(normalizePath('/Users/alice', '/Users/alice')).toBe('~')
+    expect(normalizePath('/Users/alice/', '/Users/alice')).toBe('~')
+    expect(normalizePath('~/dev/', '/Users/alice')).toBe('~/dev')
+    expect(normalizePath('/', '/Users/alice')).toBe('/')
+  })
+
+  it('does not collapse sibling directories sharing a string prefix with homeDir', () => {
+    expect(normalizePath('/Users/alice2/dev/app', '/Users/alice')).toBe('/Users/alice2/dev/app')
+    expect(normalizePath('/tmp/work/', '/Users/alice')).toBe('/tmp/work')
+  })
+})
+
 describe('projectDir', () => {
   it('is the folder right under the projects directory', () => {
     expect(projectDir('~/dev/cockpit', '~/dev')).toBe('~/dev/cockpit')
@@ -29,6 +53,55 @@ describe('projectDir', () => {
     expect(projectDir('~/dev', '~/dev')).toBe('~/dev')
     expect(projectDir('~/devtools/x', '~/dev')).toBe('~/devtools/x')
     expect(projectDir('/tmp/', '~/dev')).toBe('/tmp')
+  })
+
+  it('matches when projectsDir or cwd uses absolute homeDir instead of ~', () => {
+    const home = '/Users/alice'
+    expect(projectDir('~/dev/cockpit', '/Users/alice/dev', undefined, home)).toBe('~/dev/cockpit')
+    expect(projectDir('~/dev/cockpit/src/main', '/Users/alice/dev/', undefined, home)).toBe(
+      '~/dev/cockpit'
+    )
+    expect(projectDir('/Users/alice/dev/cockpit/src', '~/dev', undefined, home)).toBe(
+      '~/dev/cockpit'
+    )
+    expect(projectDir('/Users/alice/dev/cockpit/', '/Users/alice/dev/', undefined, home)).toBe(
+      '~/dev/cockpit'
+    )
+    expect(projectDir('/Users/alice/cockpit/src', '/Users/alice', undefined, home)).toBe(
+      '~/cockpit'
+    )
+    expect(projectDir('/Users/alice', '/Users/alice/dev', undefined, home)).toBe('~')
+    expect(projectDir('/Users/alice2/dev/cockpit', '/Users/alice/dev', undefined, home)).toBe(
+      '/Users/alice2/dev/cockpit'
+    )
+  })
+
+  it('handles root / as projectsDir without double slashes', () => {
+    expect(projectDir('/tmp/app/sub', '/')).toBe('/tmp')
+  })
+
+  it('groups and filters tabs consistently when projectsDir and hiddenDirs mix ~ and absolute paths', () => {
+    const home = '/Users/alice'
+    const repoOf = (cwd: string): string | null =>
+      cwd.startsWith('~/.cockpit/worktrees/app/') ? '/Users/alice/dev/app' : null
+    const layout: Layout = {
+      tabs: [
+        tab('a1', pane('a1', '~/dev/app')),
+        tab('a2', pane('a2', '/Users/alice/dev/app/src/')),
+        tab('a3', pane('a3', '/Users/alice/.cockpit/worktrees/app/feat-1')),
+        tab('b', pane('b', '~/dev/other'))
+      ],
+      activeTabId: 'b'
+    }
+    expect(tabFolders(layout, '/Users/alice/dev', repoOf, home)).toEqual([
+      { dir: '~/dev/app', tabs: 3 },
+      { dir: '~/dev/other', tabs: 1 }
+    ])
+    expect(
+      shownTabs(layout, ['/Users/alice/dev/app/'], '/Users/alice/dev', repoOf, home).map(
+        (t) => t.id
+      )
+    ).toEqual(['b'])
   })
 })
 

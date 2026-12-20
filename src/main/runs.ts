@@ -26,6 +26,7 @@ import {
   RUN_VERSION,
   startOrder,
   type ItemFacts,
+  type ItemRecord,
   type ItemState,
   type Run,
   type RunAction,
@@ -94,13 +95,23 @@ export class RunStore {
   private readonly starting = new Set<string>()
   /** `<run>/<item>` for each item whose failing CI log is being fetched and sent. */
   private readonly fixing = new Set<string>()
+  /**
+   * `<run>/<item>` whose worktree was made just before the run paused, cancelled,
+   * or lost `canStart()`, so its tab was never opened and it should stay ready
+   * until started again.
+   */
+  private readonly deferred = new Set<string>()
+  /** Long-running git/gh I/O detached from `this.serial`. */
+  private readonly inflight = new Set<Promise<void>>()
   private readonly prs = new Map<string, { state: TaskPr['state'] | null; at: number }>()
+  private readonly loaded: Promise<void>
   private chain: Promise<unknown>
   private queued = false
   private sent = ''
 
   constructor(private readonly opts: RunStoreOptions) {
-    this.chain = this.load()
+    this.loaded = this.load()
+    this.chain = this.loaded
   }
 
   private now(): number {
@@ -126,9 +137,20 @@ export class RunStore {
     })
   }
 
-  /** Waits for every queued change and check. */
-  idle(): Promise<void> {
-    return this.chain.then(() => undefined)
+  /** Waits only for the initial persisted runs load (never blocks on in-flight git/gh I/O). */
+  ready(): Promise<void> {
+    return this.loaded
+  }
+
+  /** Waits for every queued change, check, and in-flight I/O task. */
+  async idle(): Promise<void> {
+    for (;;) {
+      const chain = this.chain
+      const inflight = [...this.inflight]
+      await chain
+      if (inflight.length > 0) await Promise.all(inflight)
+      if (this.chain === chain && this.inflight.size === 0) return
+    }
   }
 
   list(): RunView[] {
@@ -202,39 +224,40 @@ export class RunStore {
   }
 
   /** Starts a submitted run with what the user chose in the dialog. */
-  confirm(req: RunStartRequest): Promise<Result> {
+  async confirm(req: RunStartRequest): Promise<Result> {
+    const p = this.pending.get(req.id)
+    if (!p) return { ok: false, error: 'That run is gone' }
+    if (!RUN_MODES.includes(req.mode)) return { ok: false, error: 'Pick a mode' }
+    if (
+      !Number.isInteger(req.maxParallel) ||
+      req.maxParallel < 1 ||
+      req.maxParallel > MAX_PARALLEL
+    ) {
+      return { ok: false, error: `Pick from 1 to ${String(MAX_PARALLEL)} at a time` }
+    }
+    if (!req.presetId) return { ok: false, error: 'Pick an agent' }
+    const picked = req.repo?.trim()
+    const fallback = picked !== undefined && picked !== '' ? picked : p.graph.repo
+    const checkouts = new Map<string, string>()
+    const items: RunItem[] = []
+    for (const item of p.graph.items) {
+      if (item.external) {
+        items.push(item)
+        continue
+      }
+      const repo = item.repo ?? fallback
+      if (!repo) return { ok: false, error: `Pick a repository for ${item.title}` }
+      let main = checkouts.get(repo)
+      if (!main) {
+        const found = await this.opts.mainCheckout(repo)
+        if (!found.ok) return { ok: false, error: found.error }
+        main = found.path
+        checkouts.set(repo, main)
+      }
+      items.push({ ...item, repo: main })
+    }
     return this.serial(async (): Promise<Result> => {
-      const p = this.pending.get(req.id)
-      if (!p) return { ok: false, error: 'That run is gone' }
-      if (!RUN_MODES.includes(req.mode)) return { ok: false, error: 'Pick a mode' }
-      if (
-        !Number.isInteger(req.maxParallel) ||
-        req.maxParallel < 1 ||
-        req.maxParallel > MAX_PARALLEL
-      ) {
-        return { ok: false, error: `Pick from 1 to ${String(MAX_PARALLEL)} at a time` }
-      }
-      if (!req.presetId) return { ok: false, error: 'Pick an agent' }
-      const picked = req.repo?.trim()
-      const fallback = picked !== undefined && picked !== '' ? picked : p.graph.repo
-      const checkouts = new Map<string, string>()
-      const items: RunItem[] = []
-      for (const item of p.graph.items) {
-        if (item.external) {
-          items.push(item)
-          continue
-        }
-        const repo = item.repo ?? fallback
-        if (!repo) return { ok: false, error: `Pick a repository for ${item.title}` }
-        let main = checkouts.get(repo)
-        if (!main) {
-          const found = await this.opts.mainCheckout(repo)
-          if (!found.ok) return { ok: false, error: found.error }
-          main = found.path
-          checkouts.set(repo, main)
-        }
-        items.push({ ...item, repo: main })
-      }
+      if (this.pending.get(req.id) !== p) return { ok: false, error: 'That run is gone' }
       const run: Run = {
         id: p.id,
         title: p.graph.title,
@@ -289,12 +312,16 @@ export class RunStore {
           const states = itemStates(run, this.facts(run))
           if (!isFinished(run, states)) return { ok: false, error: 'Cancel the run first' }
           this.runs.delete(run.id)
+          for (const key of this.deferred) {
+            if (key.startsWith(`${run.id}/`)) this.deferred.delete(key)
+          }
           await fs.rm(this.file(run.id), { force: true })
           this.emit()
           return { ok: true }
         }
         case 'markDone': {
           if (!item) return { ok: false, error: 'Mark which item?' }
+          this.deferred.delete(`${run.id}/${item.id}`)
           run.records[item.id] = { ...run.records[item.id], doneAt: this.now() }
           break
         }
@@ -314,11 +341,16 @@ export class RunStore {
           delete rec.error
           run.records[item.id] = rec
           await this.save(run)
-          await this.start(run, item, {
-            id: item.id,
-            stackedOn: rec.stackedOn ?? state?.startsOn ?? null
-          })
-          this.poke()
+          this.launchStart(
+            run,
+            item,
+            {
+              id: item.id,
+              stackedOn: rec.stackedOn ?? state?.startsOn ?? null
+            },
+            true
+          )
+          this.emit()
           return { ok: true }
         }
       }
@@ -366,11 +398,20 @@ export class RunStore {
         }
         continue
       }
+      const key = `${run.id}/${item.id}`
+      const rec = run.records[item.id]
       const task = tasks.find((t) => t.repo === item.repo && t.branch === item.branch) ?? null
+      const agent = task ? this.opts.agentIn(task.path) : null
+      const hideDeferred =
+        this.deferred.has(key) &&
+        rec?.startedAt === undefined &&
+        rec?.doneAt === undefined &&
+        agent === null &&
+        task?.pr === null
       out[item.id] = {
-        task: task ? { path: task.path, pr: task.pr } : null,
-        agent: task ? this.opts.agentIn(task.path) : null,
-        starting: this.starting.has(`${run.id}/${item.id}`),
+        task: task && !hideDeferred ? { path: task.path, pr: task.pr } : null,
+        agent: hideDeferred ? null : agent,
+        starting: this.starting.has(key),
         prState: null
       }
     }
@@ -385,16 +426,31 @@ export class RunStore {
       let facts = this.facts(run)
       let states = itemStates(run, facts)
       for (const item of run.items) {
+        const key = `${run.id}/${item.id}`
         const rec = run.records[item.id] ?? {}
         const s = states[item.id]
         // An item stays done after its worktree is removed.
         if (s?.phase === 'done' && rec.doneAt === undefined) {
+          this.deferred.delete(key)
           run.records[item.id] = { ...rec, doneAt: this.now() }
           changed = true
-        } else if (!item.external && rec.startedAt === undefined && facts[item.id]?.task) {
-          // Started by hand, or before Cockpit quit without saving.
-          run.records[item.id] = { ...rec, startedAt: this.now() }
-          changed = true
+        } else if (!item.external && rec.doneAt === undefined && facts[item.id]?.task) {
+          if (rec.startedAt === undefined && rec.error === undefined) {
+            // Started by hand, or before Cockpit quit without saving.
+            this.deferred.delete(key)
+            run.records[item.id] = { ...rec, startedAt: this.now() }
+            changed = true
+          } else if (
+            rec.error !== undefined &&
+            (facts[item.id]?.agent !== null || s?.phase === 'review')
+          ) {
+            // Started manually or opened a new PR after an earlier open() failure.
+            this.deferred.delete(key)
+            const next = { ...rec, startedAt: rec.startedAt ?? this.now() }
+            delete next.error
+            run.records[item.id] = next
+            changed = true
+          }
         }
       }
       if (changed) {
@@ -405,73 +461,144 @@ export class RunStore {
       if (run.paused || !this.opts.canStart()) continue
       for (const pick of nextToStart(run, states)) {
         const item = run.items.find((i) => i.id === pick.id)
-        if (item && !item.external) await this.start(run, item, pick)
+        if (item && !item.external) this.launchStart(run, item, pick, false)
       }
       if (run.autoFixCi && this.opts.readPrDetail) {
         const cooldown = this.opts.ciFixCooldownMs ?? CI_FIX_COOLDOWN_MS
         for (const item of nextToFixCi(run, states, this.now(), cooldown)) {
           const s = states[item.id]
-          if (s) await this.fixCi(run, item, s)
+          if (s) this.launchFixCi(run, item, s)
         }
       }
     }
     this.emit()
   }
 
-  /** Fetches a failing check's log tail and sends it to the item's worktree agent. */
-  private async fixCi(run: Run, item: TaskItem, s: ItemState): Promise<void> {
+  private track(p: Promise<void>): void {
+    const tracked = p
+      .catch((err: unknown) => {
+        console.warn('runs:', err)
+      })
+      .finally(() => {
+        this.inflight.delete(tracked)
+      })
+    this.inflight.add(tracked)
+  }
+
+  /** Starts a detached CI auto-fix fetch so slow `gh` I/O never blocks `this.serial`. */
+  private launchFixCi(run: Run, item: TaskItem, s: ItemState): void {
     if (!s.path || !s.pr || !this.opts.readPrDetail) return
     const key = `${run.id}/${item.id}`
     if (this.fixing.has(key)) return
     this.fixing.add(key)
-    try {
-      const detail = await this.opts.readPrDetail(s.pr.url).catch(() => null)
-      if (detail?.state !== 'open') return
-      const failed = detail.checks.find((c) => c.state === 'failing')
-      if (!failed) return
-      const log =
-        failed.jobId !== null && this.opts.readCheckLog
-          ? ((await this.opts.readCheckLog(s.pr.url, failed.jobId).catch(() => null)) ?? null)
-          : null
-      const prompt = checkPrompt(detail, failed, log)
-      const delivered =
-        (this.opts.sendToWorktree?.(s.path, prompt) ?? false) ||
-        this.opts.open({
-          path: s.path,
-          presetId: item.presetId ?? run.presetId,
-          prompt
-        })
-      if (!delivered) return
-      const prev = run.records[item.id]?.ciFix
-      const attempts = prev?.sha === s.pr.head ? prev.attempts + 1 : 1
-      run.records[item.id] = {
-        ...run.records[item.id],
-        ciFix: { sha: s.pr.head, attempts, lastAt: this.now() }
-      }
-      await this.save(run)
-      this.opts.notify(
-        `Auto-fixing CI for ${item.title}`,
-        `${failed.name} failed on #${String(s.pr.number)} (attempt ${String(attempts)}/${String(MAX_CI_FIX_ATTEMPTS)}).`,
-        s.path
-      )
-      this.emit()
-    } finally {
-      this.fixing.delete(key)
-    }
+    const worktree = s.path
+    const prUrl = s.pr.url
+    const prNumber = s.pr.number
+    const prHead = s.pr.head
+    const readPrDetail = this.opts.readPrDetail
+    this.track(this.runFixCi(run, item, { key, worktree, prUrl, prNumber, prHead, readPrDetail }))
   }
 
-  /** Makes the item's task and opens its agent, unless one is running there already. */
-  private async start(run: Run, item: TaskItem, pick: Start): Promise<void> {
+  /** Fetches a failing check's log tail outside `this.serial`, then re-checks state before sending. */
+  private async runFixCi(
+    run: Run,
+    item: TaskItem,
+    ctx: {
+      key: string
+      worktree: string
+      prUrl: string
+      prNumber: number
+      prHead: string
+      readPrDetail: NonNullable<RunStoreOptions['readPrDetail']>
+    }
+  ): Promise<void> {
+    let detail: PrDetail | null = null
+    let failed: PrDetail['checks'][number] | undefined
+    let log: string | null = null
+    try {
+      detail = await ctx.readPrDetail(ctx.prUrl).catch(() => null)
+      if (detail?.state === 'open') {
+        failed = detail.checks.find((c) => c.state === 'failing')
+        const jobId = failed?.jobId ?? null
+        if (jobId !== null && this.opts.readCheckLog) {
+          log = (await this.opts.readCheckLog(ctx.prUrl, jobId).catch(() => null)) ?? null
+        }
+      }
+    } catch {
+      detail = null
+      failed = undefined
+    }
+
+    await this.serial(async () => {
+      try {
+        if (this.runs.get(run.id) !== run) return
+        if (!detail || !failed) return
+        if (run.cancelled || run.paused || !run.autoFixCi || !this.opts.canStart()) return
+        const live = itemStates(run, this.facts(run))[item.id]
+        if (
+          live?.phase !== 'review' ||
+          live.path !== ctx.worktree ||
+          live.pr?.state !== 'open' ||
+          live.pr.checks !== 'failing' ||
+          live.pr.head !== ctx.prHead ||
+          live.agent === 'working' ||
+          live.agent === 'needs-input'
+        ) {
+          return
+        }
+        const cooldown = this.opts.ciFixCooldownMs ?? CI_FIX_COOLDOWN_MS
+        const prev = run.records[item.id]?.ciFix
+        if (prev?.sha === ctx.prHead) {
+          if (prev.attempts >= MAX_CI_FIX_ATTEMPTS) return
+          if (prev.lastAt !== undefined && this.now() - prev.lastAt < cooldown) return
+        }
+        const prompt = checkPrompt(detail, failed, log)
+        const delivered =
+          (this.opts.sendToWorktree?.(ctx.worktree, prompt) ?? false) ||
+          this.opts.open({
+            path: ctx.worktree,
+            presetId: item.presetId ?? run.presetId,
+            prompt
+          })
+        if (!delivered) return
+        const attempts = prev?.sha === ctx.prHead ? prev.attempts + 1 : 1
+        run.records[item.id] = {
+          ...run.records[item.id],
+          ciFix: { sha: ctx.prHead, attempts, lastAt: this.now() }
+        }
+        await this.save(run)
+        this.opts.notify(
+          `Auto-fixing CI for ${item.title}`,
+          `${failed.name} failed on #${String(ctx.prNumber)} (attempt ${String(attempts)}/${String(MAX_CI_FIX_ATTEMPTS)}).`,
+          ctx.worktree
+        )
+        this.emit()
+      } finally {
+        this.fixing.delete(ctx.key)
+      }
+    })
+  }
+
+  /** Launches worktree creation outside `this.serial` so controls stay responsive. */
+  private launchStart(run: Run, item: TaskItem, pick: Start, manual: boolean): void {
     const key = `${run.id}/${item.id}`
+    if (this.starting.has(key)) return
+    this.deferred.delete(key)
+    this.starting.add(key)
     const below = pick.stackedOn ? run.items.find((i) => i.id === pick.stackedOn) : undefined
     const base = below && !below.external ? below.branch : undefined
-    const rec = { ...run.records[item.id], startedAt: this.now() }
-    if (pick.stackedOn) rec.stackedOn = pick.stackedOn
-    delete rec.error
-    run.records[item.id] = rec
-    await this.save(run)
-    this.starting.add(key)
-    this.emit()
+    this.track(this.runStart(run, item, pick, base, manual))
+  }
+
+  /** Makes the item's task outside `this.serial`, then commits state and opens its agent under lock. */
+  private async runStart(
+    run: Run,
+    item: TaskItem,
+    pick: Start,
+    base: string | undefined,
+    manual: boolean
+  ): Promise<void> {
+    const key = `${run.id}/${item.id}`
     let made: NewTaskResult
     try {
       made = await this.opts.create({
@@ -479,31 +606,84 @@ export class RunStore {
         branch: item.branch,
         ...(base ? { base } : {})
       })
-    } finally {
-      this.starting.delete(key)
+    } catch (err) {
+      made = { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
-    if (!made.ok) {
-      run.records[item.id] = { ...rec, error: made.error }
-      await this.save(run)
-      this.opts.notify(`Couldn't start ${item.title}`, made.error, null)
-      this.emit()
-      return
+
+    let targetBranch: string | undefined
+    if (made.ok && !base && (!made.existing || this.opts.agentIn(made.path) === null)) {
+      try {
+        targetBranch = (await this.opts.defaultBranch(item.repo ?? '')) ?? 'the default branch'
+      } catch {
+        targetBranch = 'the default branch'
+      }
     }
-    if (!made.existing || this.opts.agentIn(made.path) === null) {
-      const to = base ?? (await this.opts.defaultBranch(item.repo ?? '')) ?? 'the default branch'
-      this.opts.open({
-        path: made.path,
-        presetId: item.presetId ?? run.presetId,
-        prompt: promptFor(item, to)
-      })
-    }
-    const titles = item.after.map((a) => run.items.find((i) => i.id === a)?.title ?? a)
-    this.opts.notify(
-      `Started ${item.title}`,
-      titles.length > 0 ? `It was waiting on ${titles.join(', ')}.` : run.title,
-      made.path
-    )
-    this.emit()
+
+    const stillPresent = await this.serial(async (): Promise<boolean> => {
+      try {
+        if (this.runs.get(run.id) !== run) return false
+        if (!made.ok) {
+          if (run.cancelled) return true
+          const rec: ItemRecord = { ...run.records[item.id], error: made.error }
+          if (pick.stackedOn) rec.stackedOn = pick.stackedOn
+          run.records[item.id] = rec
+          await this.save(run)
+          this.opts.notify(`Couldn't start ${item.title}`, made.error, null)
+          return true
+        }
+
+        if (
+          run.cancelled ||
+          run.records[item.id]?.doneAt !== undefined ||
+          !this.opts.canStart() ||
+          (!manual && run.paused)
+        ) {
+          if (
+            run.records[item.id]?.doneAt === undefined &&
+            run.records[item.id]?.startedAt === undefined &&
+            this.opts.agentIn(made.path) === null
+          ) {
+            this.deferred.add(key)
+          }
+          return true
+        }
+
+        if (!made.existing || this.opts.agentIn(made.path) === null) {
+          const to = base ?? targetBranch ?? 'the default branch'
+          const opened = this.opts.open({
+            path: made.path,
+            presetId: item.presetId ?? run.presetId,
+            prompt: promptFor(item, to)
+          })
+          if (!opened) {
+            const err = "Couldn't open a tab for this item"
+            const rec: ItemRecord = { ...run.records[item.id], error: err }
+            if (pick.stackedOn) rec.stackedOn = pick.stackedOn
+            run.records[item.id] = rec
+            await this.save(run)
+            this.opts.notify(`Couldn't start ${item.title}`, err, made.path)
+            return true
+          }
+        }
+
+        const rec: ItemRecord = { ...run.records[item.id], startedAt: this.now() }
+        if (pick.stackedOn) rec.stackedOn = pick.stackedOn
+        delete rec.error
+        run.records[item.id] = rec
+        await this.save(run)
+        const titles = item.after.map((a) => run.items.find((i) => i.id === a)?.title ?? a)
+        this.opts.notify(
+          `Started ${item.title}`,
+          titles.length > 0 ? `It was waiting on ${titles.join(', ')}.` : run.title,
+          made.path
+        )
+        return true
+      } finally {
+        this.starting.delete(key)
+        this.emit()
+      }
+    })
+    if (stillPresent) this.poke()
   }
 
   private view(run: Run): RunView {
@@ -584,11 +764,18 @@ export class RunStore {
   }
 
   private async save(run: Run): Promise<void> {
-    await fs.mkdir(this.opts.dir, { recursive: true })
+    await fs.mkdir(this.opts.dir, { recursive: true, mode: 0o700 })
     const file = this.file(run.id)
-    const tmp = `${file}.${process.pid.toString()}.tmp`
-    await fs.writeFile(tmp, JSON.stringify({ version: RUN_VERSION, ...run }, null, 2) + '\n')
-    await fs.rename(tmp, file)
+    const tmp = `${file}.${process.pid.toString()}.${randomUUID()}.tmp`
+    try {
+      await fs.writeFile(tmp, JSON.stringify({ version: RUN_VERSION, ...run }, null, 2) + '\n', {
+        mode: 0o600
+      })
+      await fs.rename(tmp, file)
+    } catch (err) {
+      await fs.rm(tmp, { force: true }).catch(() => undefined)
+      throw err
+    }
   }
 
   private async load(): Promise<void> {
@@ -609,6 +796,7 @@ export class RunStore {
         console.warn(`runs: could not read ${name}:`, err)
       }
     }
+    if (this.runs.size > 0) this.emit()
   }
 }
 

@@ -7,6 +7,7 @@ import {
   formatDuration,
   formatTokens,
   sessionActiveMs,
+  sessionDisplayName,
   STATUS_LABEL,
   type ContextPressure
 } from '../sessions'
@@ -96,48 +97,51 @@ export function SessionList({
           ⟩
         </button>
       </header>
-      {!collapsed && (
-        <ul className="session-list">
-          {tabbed.map((s) => (
-            <SessionRow
-              key={s.id}
-              session={s}
-              sessions={sessions}
-              tasks={tasks}
-              onSelect={onSelect}
-              onCompact={onCompact}
-              onFreshPane={onFreshPane}
-              onOpenPort={onOpenPort}
-              onApprove={onApprove}
-              onDeny={onDeny}
-              onReply={onReply}
-              onDone={onDone}
-            />
-          ))}
-          {background.length > 0 && (
-            <li className="session-group" aria-hidden="true">
-              Background
-            </li>
-          )}
-          {background.map((s) => (
-            <SessionRow
-              key={s.id}
-              session={s}
-              sessions={sessions}
-              tasks={tasks}
-              onSelect={onSelect}
-              onCompact={onCompact}
-              onFreshPane={onFreshPane}
-              onOpenPort={onOpenPort}
-              onDismiss={onDismiss}
-              onApprove={onApprove}
-              onDeny={onDeny}
-              onReply={onReply}
-              onDone={onDone}
-            />
-          ))}
-        </ul>
-      )}
+      {!collapsed &&
+        (sessions.length === 0 ? (
+          <p className="session-empty">No open sessions</p>
+        ) : (
+          <ul className="session-list">
+            {tabbed.map((s) => (
+              <SessionRow
+                key={s.id}
+                session={s}
+                sessions={sessions}
+                tasks={tasks}
+                onSelect={onSelect}
+                onCompact={onCompact}
+                onFreshPane={onFreshPane}
+                onOpenPort={onOpenPort}
+                onApprove={onApprove}
+                onDeny={onDeny}
+                onReply={onReply}
+                onDone={onDone}
+              />
+            ))}
+            {background.length > 0 && (
+              <li className="session-group" aria-hidden="true">
+                Background
+              </li>
+            )}
+            {background.map((s) => (
+              <SessionRow
+                key={s.id}
+                session={s}
+                sessions={sessions}
+                tasks={tasks}
+                onSelect={onSelect}
+                onCompact={onCompact}
+                onFreshPane={onFreshPane}
+                onOpenPort={onOpenPort}
+                onDismiss={onDismiss}
+                onApprove={onApprove}
+                onDeny={onDeny}
+                onReply={onReply}
+                onDone={onDone}
+              />
+            ))}
+          </ul>
+        ))}
     </section>
   )
 }
@@ -198,6 +202,14 @@ function SessionRow({
   const [draft, setDraft] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
   const waiting = s.status === 'needs-input'
+  const [wasWaiting, setWasWaiting] = useState(waiting)
+  if (waiting !== wasWaiting) {
+    setWasWaiting(waiting)
+    if (!waiting) {
+      setReplying(false)
+      setDraft('')
+    }
+  }
   const showReply = replying && waiting
   const canTriage =
     waiting && (onApprove !== undefined || onDeny !== undefined || onReply !== undefined)
@@ -224,8 +236,19 @@ function SessionRow({
   const task = taskAt(tasks, s.cwd)
   const pr = task?.pr ?? null
   const run = s.background
+  const displayName = sessionDisplayName(s)
+  const renamed = !run && Boolean(s.tabName?.trim())
+  const multiPaneTab = renamed && sessions.filter((x) => x.tabId === s.tabId).length > 1
   const detail = waiting ? s.message : (run?.input ?? s.title)
   const where = task ? `${task.branch ?? 'detached'} · task in ${task.repo}\n${s.cwd}` : s.cwd
+  const tooltip =
+    s.message ??
+    (run
+      ? `${run.label}: ${s.name} in ${where}\nClick to open in a tab`
+      : renamed
+        ? `${displayName} (${s.name}) · ${where}`
+        : where)
+  const placeLabel = task?.branch ? `⎇ ${task.branch}` : basename(s.cwd)
   const pressure = contextPressure(s.tokens, contextLimit(s.model, s.tokens))
   const canCompact = Boolean(onCompact && s.agent !== null && s.status !== 'exited')
   const elevated = pressure !== null && pressure.tone !== 'normal'
@@ -262,18 +285,15 @@ function SessionRow({
           type="button"
           tabIndex={-1}
           className={`session${s.focused ? ' focused' : ''}`}
-          title={
-            s.message ??
-            (run ? `${run.label}: ${s.name} in ${where}\nClick to open in a tab` : where)
-          }
+          title={tooltip}
           onClick={() => onSelect(s.id)}
         >
           <span className={`status-dot ${s.status}`} />
           <span className="session-main">
             <span className="session-name">
-              {run?.label ?? s.name}{' '}
+              {displayName}{' '}
               <span className="session-dir">
-                · {task?.branch ? `⎇ ${task.branch}` : basename(s.cwd)}
+                · {multiPaneTab ? `${s.name} · ${placeLabel}` : placeLabel}
               </span>
             </span>
             {detail && <span className="session-detail">{detail}</span>}
@@ -343,7 +363,7 @@ function SessionRow({
                 type="text"
                 value={draft}
                 placeholder="Quick reply…"
-                aria-label={`Reply to ${run?.label ?? s.name}`}
+                aria-label={`Reply to ${displayName}`}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') {

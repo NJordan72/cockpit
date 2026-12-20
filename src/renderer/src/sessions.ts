@@ -187,6 +187,19 @@ export const STATUS_LABEL: Record<SessionStatus, string> = {
   exited: 'exited'
 }
 
+/**
+ * Primary display name for a session in chrome UI (Sessions panel, toolbar,
+ * plan dialog): background run label, else the user's renamed tab name, else
+ * the preset name.
+ */
+export function sessionDisplayName(
+  session: Pick<PaneSession, 'name' | 'tabName' | 'background'>
+): string {
+  if (session.background) return session.background.label
+  const trimmed = session.tabName?.trim()
+  return trimmed && trimmed.length > 0 ? trimmed : session.name
+}
+
 /** 950 → "950", 48_213 → "48k", 1_250_000 → "1.3M". */
 export function formatTokens(n: number): string {
   if (n < 1000) return String(n)

@@ -1,7 +1,6 @@
 // Reads and writes Claude Code command files for the Commands panel.
 import { execFile } from 'node:child_process'
 import fs from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import {
   COMMAND_NAME,
@@ -11,7 +10,7 @@ import {
   type SaveResult,
   type SavedCommand
 } from '@shared/commands'
-import { abbreviateHome } from './paths'
+import { abbreviateHome, claudeHome } from './paths'
 
 function repoRoot(cwd: string): Promise<string | null> {
   return new Promise((resolve) => {
@@ -21,8 +20,8 @@ function repoRoot(cwd: string): Promise<string | null> {
   })
 }
 
-function folder(scope: CommandScope, root: string | null, home: string): string | null {
-  if (scope === 'global') return path.join(home, '.claude', 'commands')
+function folder(scope: CommandScope, root: string | null, claudeDir: string): string | null {
+  if (scope === 'global') return path.join(claudeDir, 'commands')
   return root ? path.join(root, '.claude', 'commands') : null
 }
 
@@ -78,12 +77,15 @@ async function readFolder(dir: string, scope: CommandScope): Promise<SavedComman
 }
 
 /** The repo's commands, then the global ones, each sorted by name. */
-export async function listCommands(cwd: string | null, home = os.homedir()): Promise<CommandList> {
+export async function listCommands(
+  cwd: string | null,
+  claudeDir = claudeHome()
+): Promise<CommandList> {
   const root = cwd ? await repoRoot(cwd) : null
-  const repoDir = folder('repo', root, home)
+  const repoDir = folder('repo', root, claudeDir)
   const [repo, global] = await Promise.all([
     repoDir ? readFolder(repoDir, 'repo') : [],
-    readFolder(folder('global', root, home) ?? '', 'global')
+    readFolder(folder('global', root, claudeDir) ?? '', 'global')
   ])
   const byName = (a: SavedCommand, b: SavedCommand): number => a.name.localeCompare(b.name)
   return {
@@ -92,13 +94,13 @@ export async function listCommands(cwd: string | null, home = os.homedir()): Pro
   }
 }
 
-export async function saveCommand(req: SaveCommand, home = os.homedir()): Promise<SaveResult> {
+export async function saveCommand(req: SaveCommand, claudeDir = claudeHome()): Promise<SaveResult> {
   if (!COMMAND_NAME.test(req.name)) {
     return { ok: false, error: 'Use lowercase letters, digits, - and _ (up to 64)' }
   }
   if (!req.body.trim()) return { ok: false, error: 'The prompt is empty' }
   const root = req.scope === 'repo' ? await repoRoot(req.cwd) : null
-  const dir = folder(req.scope, root, home)
+  const dir = folder(req.scope, root, claudeDir)
   if (!dir) return { ok: false, error: 'This pane is not in a git repository' }
   const file = path.join(dir, `${req.name}.md`)
   await fs.mkdir(dir, { recursive: true })
@@ -120,11 +122,11 @@ export async function deleteCommand(
   cwd: string | null,
   name: string,
   scope: CommandScope,
-  home = os.homedir()
+  claudeDir = claudeHome()
 ): Promise<boolean> {
   if (!COMMAND_NAME.test(name)) return false
   const root = scope === 'repo' && cwd ? await repoRoot(cwd) : null
-  const dir = folder(scope, root, home)
+  const dir = folder(scope, root, claudeDir)
   if (!dir) return false
   try {
     await fs.unlink(path.join(dir, `${name}.md`))

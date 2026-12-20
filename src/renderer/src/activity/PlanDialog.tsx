@@ -1,7 +1,7 @@
 // The plan Claude Code proposed, at reading size over the window. The
 // toolbar's Plan button, Cmd+Shift+P, and an ExitPlanMode row in the
 // Activity log open it.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { AgentPlan } from '@shared/activity'
 import type { Preset } from '@shared/config'
 import type { MenuItem, PaneSession } from '@shared/ipc'
@@ -44,7 +44,8 @@ async function planMenu(
   plan: AgentPlan,
   selection: string,
   groups: readonly AgentHandoffChoice[][],
-  onSend: (target: AgentHandoffTarget) => Promise<void>
+  onSend: (target: AgentHandoffTarget) => Promise<void>,
+  onCopied: () => void
 ): Promise<void> {
   const api = window.cockpit
   const { file } = plan
@@ -64,8 +65,10 @@ async function planMenu(
   const chosen = await api.menu(items)
   if (chosen === null) return
   if (chosen === 'selection') api.clipboard.writeText(selection)
-  else if (chosen === 'copy') api.clipboard.writeText(plan.text)
-  else if (chosen === 'edit' && file) api.editor.openFile(file)
+  else if (chosen === 'copy') {
+    api.clipboard.writeText(plan.text)
+    onCopied()
+  } else if (chosen === 'edit' && file) api.editor.openFile(file)
   else if (chosen === 'path' && file) api.clipboard.writeText(file)
   else {
     const target = handoff?.targets.get(chosen)
@@ -104,10 +107,14 @@ interface Props {
   onClose: () => void
 }
 
+/** How long the Copy button displays "Copied!" confirmation feedback. */
+const COPIED_MS = 1500
+
 /**
  * A plan at reading size, over the window. It follows the pane's plans, so
- * an approval that arrives while it's open shows, and it closes when the
- * pane has none. Esc or a click outside closes it.
+ * an approval that arrives while it's open shows, and when the pane has no
+ * plans yet it shows a compact empty state instead of silently swallowing keys.
+ * Esc or a click outside closes it.
  */
 export function PlanDialog({
   paneId,
@@ -119,11 +126,13 @@ export function PlanDialog({
   onHandOff,
   onChoose,
   onClose
-}: Props): React.JSX.Element | null {
+}: Props): React.JSX.Element {
   const plans = usePanePlans(paneId)
   const plan = plans ? pickPlan(plans, chosen) : undefined
-  const missing = plans !== null && !plan
   const scrollRef = useRef<HTMLDivElement>(null)
+  const emptyCloseRef = useRef<HTMLButtonElement>(null)
+  const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // A new version of the plan starts at the top.
   const place = plan ? `${paneId}:${planKey(plan)}:${String(plan.at)}` : ''
 
@@ -141,11 +150,27 @@ export function PlanDialog({
     [paneId, source?.cwd, source?.presetId, sessions, presets, canSplit]
   )
 
-  useEffect(() => {
-    if (missing) onClose()
-  }, [missing, onClose])
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+    },
+    []
+  )
+
+  const markCopied = (): void => {
+    setCopied(true)
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null
+      setCopied(false)
+    }, COPIED_MS)
+  }
 
   useLayoutEffect(() => {
+    if (!place) {
+      emptyCloseRef.current?.focus()
+      return
+    }
     const el = scrollRef.current
     if (!el) return
     el.scrollTop = scrolled.get(place) ?? 0
@@ -168,7 +193,51 @@ export function PlanDialog({
     window.cockpit.web.openExternal(href)
   }, [])
 
-  if (!plans || !plan) return null
+  const onDialogKeyDown = (e: React.KeyboardEvent): void => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      onClose()
+    }
+  }
+
+  if (!plans || !plan) {
+    return (
+      <div
+        className="picker-backdrop plan-backdrop"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) onClose()
+        }}
+      >
+        <div
+          className="plan-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Plans"
+          style={{ alignSelf: 'center', width: 'min(480px, calc(100vw - 64px))' }}
+          onKeyDown={onDialogKeyDown}
+        >
+          <header className="plan-dialog-head">
+            <span className="plan-dialog-title">Plans</span>
+            <span className="plan-dialog-pane">{label}</span>
+          </header>
+          <div style={{ padding: '12px 16px 16px' }}>
+            <p className="activity-empty" style={{ padding: 0, marginBottom: 12 }}>
+              {plans === null
+                ? 'Loading plans…'
+                : 'No plans recorded for this pane yet. Plans appear here once an agent proposes one.'}
+            </p>
+            <div className="secret-actions">
+              <button ref={emptyCloseRef} type="button" className="primary" onClick={onClose}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   const status = planStatus(plan)
   const { file } = plan
 
@@ -194,14 +263,9 @@ export function PlanDialog({
       <div
         className="plan-dialog"
         role="dialog"
+        aria-modal="true"
         aria-label={`Plan: ${plan.title || 'untitled'}`}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') {
-            e.preventDefault()
-            e.stopPropagation()
-            onClose()
-          }
-        }}
+        onKeyDown={onDialogKeyDown}
       >
         <header className="plan-dialog-head">
           <span className="plan-dialog-title">{plan.title || 'Plan'}</span>
@@ -251,11 +315,15 @@ export function PlanDialog({
             <button
               type="button"
               tabIndex={-1}
-              className="activity-chip"
+              className={`activity-chip${copied ? ' on' : ''}`}
+              aria-live="polite"
               title="Copy the plan as Markdown"
-              onClick={() => window.cockpit.clipboard.writeText(plan.text)}
+              onClick={() => {
+                window.cockpit.clipboard.writeText(plan.text)
+                markCopied()
+              }}
             >
-              Copy
+              {copied ? 'Copied!' : 'Copy'}
             </button>
             <button
               type="button"
@@ -275,7 +343,13 @@ export function PlanDialog({
           onScroll={onScroll}
           onContextMenu={(e) => {
             e.preventDefault()
-            void planMenu(plan, window.getSelection()?.toString() ?? '', groups, sendPlanTo)
+            void planMenu(
+              plan,
+              window.getSelection()?.toString() ?? '',
+              groups,
+              sendPlanTo,
+              markCopied
+            )
           }}
         >
           <article className="plan">

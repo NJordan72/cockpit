@@ -92,6 +92,8 @@ function vmStat(): Promise<VmStat | null> {
 
 export class SystemMonitor {
   private timer: NodeJS.Timeout | null = null
+  private warmup: NodeJS.Timeout | null = null
+  private run = 0
   private last: CpuTimes = cpuTimes()
 
   constructor(private readonly onSample: (s: SystemSample) => void) {}
@@ -100,21 +102,28 @@ export class SystemMonitor {
   set(on: boolean): void {
     if (on === (this.timer !== null)) return
     if (!on) {
+      this.run++
       if (this.timer) clearInterval(this.timer)
       this.timer = null
+      if (this.warmup) clearTimeout(this.warmup)
+      this.warmup = null
       return
     }
+    const run = ++this.run
     this.last = cpuTimes()
-    this.timer = setInterval(() => void this.sample(), INTERVAL_MS)
+    this.timer = setInterval(() => void this.sample(run), INTERVAL_MS)
     // CPU use needs two readings some time apart.
-    setTimeout(() => void this.sample(), 300)
+    this.warmup = setTimeout(() => {
+      this.warmup = null
+      void this.sample(run)
+    }, 300)
   }
 
   close(): void {
     this.set(false)
   }
 
-  private async sample(): Promise<void> {
+  private async sample(run: number): Promise<void> {
     const now = cpuTimes()
     const cpu = cpuShare(this.last, now)
     this.last = now
@@ -122,7 +131,7 @@ export class SystemMonitor {
     const total = os.totalmem()
     const used = (vm && memoryUsed(vm)) ?? total - os.freemem()
     const [l1 = 0, l5 = 0, l15 = 0] = os.loadavg()
-    if (this.timer === null) return
+    if (this.timer === null || this.run !== run) return
     this.onSample({
       cpu,
       cores: os.cpus().length,

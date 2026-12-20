@@ -82,7 +82,7 @@ export function Launcher({
         break
       case 'ArrowDown':
         e.preventDefault()
-        setSelected((s) => Math.min(s + 1, items.length - 1))
+        setSelected((s) => Math.min(s + 1, Math.max(0, items.length - 1)))
         break
       case 'ArrowUp':
         e.preventDefault()

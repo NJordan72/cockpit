@@ -6,6 +6,20 @@ import { allPanes } from './model'
 
 const trimSlash = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, '') : p)
 
+/**
+ * Normalize trailing slashes and abbreviate a `homeDir` prefix to `~` so paths
+ * compare equal whether written as `~/dev` or `/Users/<me>/dev`.
+ */
+export function normalizePath(p: string, homeDir?: string): string {
+  const trimmed = trimSlash(p)
+  if (!homeDir) return trimmed
+  const home = trimSlash(homeDir)
+  if (!home || home === '/') return trimmed
+  if (trimmed === home) return '~'
+  if (trimmed.startsWith(`${home}/`)) return `~${trimmed.slice(home.length)}`
+  return trimmed
+}
+
 /** The repository of the task a directory is in, or null outside one. */
 export type RepoOf = (cwd: string) => string | null
 
@@ -17,17 +31,32 @@ const noTasks: RepoOf = () => null
  * directory itself when it's outside the projects directory. A task's
  * worktree is in its repository's folder.
  */
-export function projectDir(cwd: string, projectsDir: string, repoOf: RepoOf = noTasks): string {
-  const dir = trimSlash(repoOf(cwd) ?? cwd)
-  const root = trimSlash(projectsDir)
-  if (!dir.startsWith(`${root}/`)) return dir
-  const first = dir.slice(root.length + 1).split('/')[0]
-  return first ? `${root}/${first}` : dir
+export function projectDir(
+  cwd: string,
+  projectsDir: string,
+  repoOf: RepoOf = noTasks,
+  homeDir?: string
+): string {
+  const normCwd = normalizePath(cwd, homeDir)
+  const repo = repoOf(normCwd) ?? (normCwd !== cwd ? repoOf(cwd) : null)
+  const dir = normalizePath(repo ?? normCwd, homeDir)
+  const root = normalizePath(projectsDir, homeDir)
+  const prefix = root === '/' ? '/' : `${root}/`
+  if (!dir.startsWith(prefix)) return dir
+  const first = dir.slice(prefix.length).split('/')[0]
+  return first ? `${prefix}${first}` : dir
 }
 
 /** The project folders a tab's panes started in, once each. */
-export function tabDirs(tab: Tab, projectsDir: string, repoOf: RepoOf = noTasks): string[] {
-  return [...new Set(allPanes(tab.root).map((p) => projectDir(p.cwd, projectsDir, repoOf)))]
+export function tabDirs(
+  tab: Tab,
+  projectsDir: string,
+  repoOf: RepoOf = noTasks,
+  homeDir?: string
+): string[] {
+  return [
+    ...new Set(allPanes(tab.root).map((p) => projectDir(p.cwd, projectsDir, repoOf, homeDir)))
+  ]
 }
 
 /** True when the tab isn't pinned and every pane in it is in a hidden folder. */
@@ -35,10 +64,12 @@ export function folderHidden(
   tab: Tab,
   hiddenDirs: readonly string[],
   projectsDir: string,
-  repoOf: RepoOf = noTasks
+  repoOf: RepoOf = noTasks,
+  homeDir?: string
 ): boolean {
   if (tab.pinned || hiddenDirs.length === 0) return false
-  return tabDirs(tab, projectsDir, repoOf).every((d) => hiddenDirs.includes(d))
+  const hidden = new Set(hiddenDirs.map((d) => normalizePath(d, homeDir)))
+  return tabDirs(tab, projectsDir, repoOf, homeDir).every((d) => hidden.has(d))
 }
 
 /** The tabs that aren't background runs: the same list when there are none. */
@@ -50,12 +81,13 @@ export function shownTabs(
   layout: Layout,
   hiddenDirs: readonly string[],
   projectsDir: string,
-  repoOf: RepoOf = noTasks
+  repoOf: RepoOf = noTasks,
+  homeDir?: string
 ): Tab[] {
   const tabs = foregroundTabs(layout.tabs)
   if (hiddenDirs.length === 0) return tabs
   return tabs.filter(
-    (t) => t.id === layout.activeTabId || !folderHidden(t, hiddenDirs, projectsDir, repoOf)
+    (t) => t.id === layout.activeTabId || !folderHidden(t, hiddenDirs, projectsDir, repoOf, homeDir)
   )
 }
 
@@ -69,12 +101,15 @@ export interface TabFolder {
 export function tabFolders(
   layout: Layout,
   projectsDir: string,
-  repoOf: RepoOf = noTasks
+  repoOf: RepoOf = noTasks,
+  homeDir?: string
 ): TabFolder[] {
   const counts = new Map<string, number>()
   for (const t of layout.tabs) {
     if (t.pinned || t.background) continue
-    for (const d of tabDirs(t, projectsDir, repoOf)) counts.set(d, (counts.get(d) ?? 0) + 1)
+    for (const d of tabDirs(t, projectsDir, repoOf, homeDir)) {
+      counts.set(d, (counts.get(d) ?? 0) + 1)
+    }
   }
   return [...counts]
     .map(([dir, tabs]) => ({ dir, tabs }))

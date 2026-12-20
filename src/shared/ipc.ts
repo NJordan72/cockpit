@@ -125,6 +125,8 @@ export const IPC = {
  * `labels`.
  */
 export interface PaneSession extends SessionInfo {
+  /** The user's name for the pane's tab, when renamed. */
+  tabName?: string | null
   /** What the agent is waiting for, while status is needs-input. */
   message: string | null
   /** What widgets show in a strip above the pane, ordered by widget id. */
@@ -281,6 +283,10 @@ export interface WindowInfo {
   /** How many windows are open, and how many displays there are to put them on. */
   count: number
   displays: number
+  /** Whether this window is in macOS full screen or kiosk mode (traffic lights hidden). */
+  fullScreen: boolean
+  /** The user's home directory, for normalizing `~` against absolute paths. */
+  homeDir: string
 }
 
 /** A View menu choice, carried out by the chrome, which owns the appearance. */

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { MenuItem, PaneSession } from '@shared/ipc'
 import { prFields, type ItemAction } from '@shared/itemActions'
 import {
@@ -46,33 +46,59 @@ export function PrPanel({ session, visible, actions, onPrompt, onOpen }: Props):
   const key = `${paneId ?? ''}:${cwd ?? ''}`
   /** The last list read, and the pane and directory it was read for. */
   const [read, setRead] = useState<{ key: string; list: PrList } | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [loadingKey, setLoadingKey] = useState<string | null>(null)
   const [filter, setFilter] = useState<PrFilter>('all')
+  const reqIdRef = useRef(0)
+  const activeKeyRef = useRef<string | null>(null)
   // Another pane or directory: show nothing rather than the last repo's PRs.
   const list = read?.key === key ? read.list : null
+  const loading = loadingKey === key
 
-  const load = useCallback(() => {
-    if (!paneId) return Promise.resolve()
-    return api.prs.list(paneId).then((l) => {
-      setRead({ key, list: l })
-    })
-  }, [api, paneId, key])
+  const load = useCallback(
+    (isCancelled?: () => boolean) => {
+      if (!paneId) return Promise.resolve()
+      const reqId = ++reqIdRef.current
+      const targetKey = key
+      return api.prs
+        .list(paneId)
+        .then((l) => {
+          if (isCancelled?.() || reqId !== reqIdRef.current || targetKey !== activeKeyRef.current) {
+            return
+          }
+          setRead({ key: targetKey, list: l })
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (reqId === reqIdRef.current) {
+            setLoadingKey((cur) => (cur === targetKey ? null : cur))
+          }
+        })
+    },
+    [api, paneId, key]
+  )
 
   const refresh = (): void => {
-    setLoading(true)
-    void load().finally(() => {
-      setLoading(false)
-    })
+    if (!paneId) return
+    setLoadingKey(key)
+    void load()
   }
 
   useEffect(() => {
-    if (!visible || !paneId) return
-    void load()
-    const timer = setInterval(() => void load(), REFRESH_MS)
+    if (!visible || !paneId) {
+      activeKeyRef.current = null
+      return
+    }
+    let cancelled = false
+    activeKeyRef.current = key
+    const isCancelled = (): boolean => cancelled
+    void load(isCancelled)
+    const timer = setInterval(() => void load(isCancelled), REFRESH_MS)
     return () => {
+      cancelled = true
+      activeKeyRef.current = null
       clearInterval(timer)
     }
-  }, [visible, paneId, load])
+  }, [visible, paneId, key, load])
 
   const show = (pr: PullRequest, where: 'tab' | 'row'): void => {
     const ref = prRefFromUrl(pr.url)
@@ -132,7 +158,19 @@ export function PrPanel({ session, visible, actions, onPrompt, onOpen }: Props):
       ) : !list.ok ? (
         <p className="activity-empty">{list.error}</p>
       ) : shown.length === 0 ? (
-        <p className="activity-empty">No open pull requests here</p>
+        list.prs.length > 0 && filter !== 'all' ? (
+          <div
+            className="activity-empty"
+            style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}
+          >
+            <span>No pull requests match this filter</span>
+            <button type="button" className="activity-chip" onClick={() => setFilter('all')}>
+              Show all
+            </button>
+          </div>
+        ) : (
+          <p className="activity-empty">No open pull requests here</p>
+        )
       ) : (
         <ol className="prs-list">
           {shown.map((pr) => (

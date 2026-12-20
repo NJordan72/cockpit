@@ -197,8 +197,11 @@ const COMMANDS = {
         ...n.children.flatMap((c) => show(c, depth + 1))
       ]
     }
-    for (const t of cfg.layout.tabs) {
-      const mark = t.id === cfg.layout.activeTabId ? '*' : ' '
+    const win = cfg.windows?.[0] ?? cfg.layout
+    const tabs = win?.tabs ?? []
+    if (tabs.length === 0) return console.log('no tabs')
+    for (const t of tabs) {
+      const mark = t.id === win.activeTabId ? '*' : ' '
       console.log(`${mark}${t.id} (focus ${t.activePaneId})`)
       console.log(show(t.root, 1).join('\n'))
     }

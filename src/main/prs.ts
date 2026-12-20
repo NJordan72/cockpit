@@ -2,6 +2,7 @@
 // gh login and never holds a GitHub token.
 import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
+import path from 'node:path'
 import {
   MAX_PR_BODY,
   type CheckState,
@@ -24,33 +25,57 @@ import {
 import { abbreviateHome } from './paths'
 
 const TIMEOUT_MS = 15_000
+const KILL_GRACE_MS = 200
 const LIMIT = 100
 const FIELDS =
   'number,title,url,author,isDraft,headRefName,reviewDecision,updatedAt,reviewRequests,statusCheckRollup'
+
 /** An app opened from the Dock doesn't get the login shell's PATH. */
-const EXTRA_PATH = ['/opt/homebrew/bin', '/usr/local/bin']
+export function ghPath(basePath = process.env.PATH ?? '', home = homedir()): string {
+  const extra = [
+    path.join(home, '.local', 'share', 'mise', 'shims'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin'
+  ]
+  return [basePath, ...extra].filter(Boolean).join(':')
+}
 
 export function gh(
   cwd: string,
   args: string[],
-  timeout = TIMEOUT_MS
+  timeout = TIMEOUT_MS,
+  env?: NodeJS.ProcessEnv
 ): Promise<{ out: string } | { error: string }> {
-  const PATH = [process.env.PATH ?? '', ...EXTRA_PATH].filter(Boolean).join(':')
+  const PATH = ghPath(env?.PATH ?? process.env.PATH ?? '', env?.HOME ?? homedir())
   return new Promise((resolve) => {
-    execFile(
+    let settled = false
+    let killTimer: ReturnType<typeof setTimeout> | null = null
+
+    const finish = (result: { out: string } | { error: string }): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(result)
+    }
+
+    const child = execFile(
       'gh',
       args,
-      { cwd, timeout, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, PATH } },
+      {
+        cwd,
+        maxBuffer: 16 * 1024 * 1024,
+        env: { ...process.env, ...env, PATH, GH_PROMPT_DISABLED: '1' }
+      },
       (err, stdout, stderr) => {
-        if (!err) resolve({ out: stdout })
+        if (!err) finish({ out: stdout })
         else if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-          resolve({ error: 'gh is not installed' })
+          finish({ error: 'gh is not installed' })
         } else if (err.killed) {
-          resolve({ error: `gh didn't answer within ${String(Math.round(timeout / 1000))} s` })
+          finish({ error: `gh didn't answer within ${String(Math.round(timeout / 1000))} s` })
         } else {
           // err.message repeats the command line, which can hold a whole comment.
           const first = stderr.trim().split('\n')[0]
-          resolve({
+          finish({
             error:
               first && first.length > 0
                 ? first
@@ -59,6 +84,35 @@ export function gh(
         }
       }
     )
+
+    child.stdin?.end()
+    child.once('exit', () => {
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = null
+      }
+    })
+
+    const timer = setTimeout(() => {
+      finish({ error: `gh didn't answer within ${String(Math.round(timeout / 1000))} s` })
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // Process already exited.
+        }
+        killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL')
+          } catch {
+            // Process already exited.
+          }
+        }, KILL_GRACE_MS)
+        killTimer.unref()
+      }
+    }, timeout)
   })
 }
 
@@ -131,16 +185,23 @@ function viewerLogin(cwd: string): Promise<string | null> {
 }
 
 /** Open pull requests for the GitHub repository `cwd` is in. */
-export async function listPrs(cwd: string): Promise<PrList> {
-  const [list, me] = await Promise.all([
-    gh(cwd, ['pr', 'list', '--state', 'open', '--limit', String(LIMIT), '--json', FIELDS]),
-    viewerLogin(cwd)
+export async function listPrs(cwd: string, run: typeof gh = gh): Promise<PrList> {
+  const mePromise =
+    run === gh
+      ? viewerLogin(cwd)
+      : run(cwd, ['api', 'user', '--jq', '.login']).then((r) =>
+          'out' in r ? r.out.trim() || null : null
+        )
+  const [list, me, repo] = await Promise.all([
+    run(cwd, ['pr', 'list', '--state', 'open', '--limit', String(LIMIT), '--json', FIELDS]),
+    mePromise,
+    run(cwd, ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'])
   ])
   if ('error' in list) return { ok: false, error: list.error }
-  const repo = await gh(cwd, ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'])
   try {
     const prs = parsePrs(JSON.parse(list.out), me)
-    return { ok: true, repo: 'out' in repo ? repo.out.trim() : abbreviateHome(cwd), prs }
+    const name = 'out' in repo ? repo.out.trim() : ''
+    return { ok: true, repo: name || abbreviateHome(cwd), prs }
   } catch {
     return { ok: false, error: 'gh returned something that is not JSON' }
   }

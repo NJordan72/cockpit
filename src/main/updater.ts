@@ -37,6 +37,8 @@ export class Updates {
   /** Versions the user has been asked about once already. Later means install on quit. */
   private readonly asked = new Set<string>()
   private readonly timers: ReturnType<typeof setTimeout>[] = []
+  /** True while a restart confirmation dialog is already open. */
+  private asking = false
 
   constructor(private readonly opts: UpdatesOptions) {}
 
@@ -73,6 +75,11 @@ export class Updates {
   checkNow(): void {
     if (this.state.kind === 'ready') this.offer(true)
     else if (this.state.kind === 'idle') this.check(true)
+  }
+
+  /** Re-offer a downloaded update now if one was deferred (e.g. after exiting Kids Mode). */
+  nudge(): void {
+    if (this.state.kind === 'ready') this.offer(false)
   }
 
   available(version: string): void {
@@ -119,14 +126,21 @@ export class Updates {
 
   /** `again` asks even about a version the user already put off. */
   private offer(again: boolean): void {
-    if (this.state.kind !== 'ready') return
+    if (this.state.kind !== 'ready' || this.asking) return
     const { version } = this.state
     if (!again && this.asked.has(version)) return
     if (!this.opts.canAsk()) return
     this.asked.add(version)
-    void this.opts.askToRestart(version).then((restart) => {
-      if (restart) this.opts.install()
-    })
+    this.asking = true
+    void this.opts
+      .askToRestart(version)
+      .then((restart) => {
+        if (restart) this.opts.install()
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.asking = false
+      })
   }
 
   private set(state: UpdateState): void {

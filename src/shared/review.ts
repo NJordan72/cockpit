@@ -109,18 +109,54 @@ export function startsCollapsed(
   return file.binary || file.truncated || file.totalLines > AUTO_COLLAPSE_LINES
 }
 
-/** Unquote a git C-escaped path like `"a/foo \"bar\".ts"` if quoted. */
-function unquoteGitPath(raw: string): string {
+const UTF8_DECODER = new TextDecoder('utf-8')
+const UTF8_ENCODER = new TextEncoder()
+
+const C_ESCAPES: Record<string, number> = {
+  a: 0x07,
+  b: 0x08,
+  f: 0x0c,
+  n: 0x0a,
+  r: 0x0d,
+  t: 0x09,
+  v: 0x0b,
+  '"': 0x22,
+  "'": 0x27,
+  '\\': 0x5c
+}
+
+/** Unquote a git C-escaped path like `"a/foo \"bar\".ts"` or octal-escaped UTF-8 if quoted. */
+export function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim()
-  if (!trimmed.startsWith('"') || !trimmed.endsWith('"')) return trimmed
+  if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) return trimmed
   const inner = trimmed.slice(1, -1)
-  return inner.replace(/\\([\\nrt"']|[0-7]{3})/g, (_, esc: string) => {
-    if (esc === 'n') return '\n'
-    if (esc === 'r') return '\r'
-    if (esc === 't') return '\t'
-    if (esc === '"' || esc === "'" || esc === '\\') return esc
-    return String.fromCharCode(Number.parseInt(esc, 8))
-  })
+  const bytes: number[] = []
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === '\\' && i + 1 < inner.length) {
+      const next = inner[i + 1] ?? ''
+      const simple = C_ESCAPES[next]
+      if (simple !== undefined) {
+        bytes.push(simple)
+        i += 1
+        continue
+      }
+      const oct = inner.slice(i + 1, i + 4)
+      if (/^[0-7]{3}$/.test(oct)) {
+        const val = Number.parseInt(oct, 8)
+        if (val <= 0xff) {
+          bytes.push(val)
+          i += 3
+          continue
+        }
+      }
+    }
+    const cp = inner.codePointAt(i)
+    if (cp !== undefined) {
+      for (const b of UTF8_ENCODER.encode(String.fromCodePoint(cp))) bytes.push(b)
+      if (cp > 0xffff) i += 1
+    }
+  }
+  return UTF8_DECODER.decode(new Uint8Array(bytes))
 }
 
 /** Strip leading `a/` or `b/` from a git diff header path. */
@@ -133,9 +169,16 @@ function stripPrefix(p: string): string {
 /** Extract `old` and `new` paths from `diff --git a/... b/...`. */
 function parseDiffGitHeader(line: string): { oldPath: string; newPath: string } | null {
   const rest = line.slice('diff --git '.length)
-  // Quoted paths: "a/..." "b/..."
+  // Quoted first path: "a/..." "b/..." or "a/..." b/...
   if (rest.startsWith('"')) {
-    const m = /^("(?:[^"\\]|\\.)*")\s+("(?:[^"\\]|\\.)*"|\S+)$/.exec(rest)
+    const m = /^("(?:[^"\\]|\\.)*")\s+("(?:[^"\\]|\\.)*"|b\/.*)$/.exec(rest)
+    if (m?.[1] && m[2]) {
+      return { oldPath: stripPrefix(m[1]), newPath: stripPrefix(m[2]) }
+    }
+  }
+  // Unquoted first path, quoted second path: a/... "b/..."
+  if (rest.endsWith('"')) {
+    const m = /^(\S.*?)\s+("(?:[^"\\]|\\.)*")$/.exec(rest)
     if (m?.[1] && m[2]) {
       return { oldPath: stripPrefix(m[1]), newPath: stripPrefix(m[2]) }
     }

@@ -47,6 +47,55 @@ describe('command files', () => {
       error: 'This pane is not in a git repository'
     })
     expect(await deleteCommand(home, '../x', 'global', home)).toBe(false)
+    expect(await saveCommand({ ...req, name: 'blank', body: '   ' }, home)).toEqual({
+      ok: false,
+      error: 'The prompt is empty'
+    })
+  })
+
+  it('respects CLAUDE_CONFIG_DIR when no claudeDir override is passed', async () => {
+    const custom = path.join(home, 'custom-claude')
+    const prev = process.env.CLAUDE_CONFIG_DIR
+    process.env.CLAUDE_CONFIG_DIR = custom
+    try {
+      const saved = await saveCommand({
+        name: 'custom-cmd',
+        scope: 'global',
+        description: 'From custom dir',
+        body: 'Do the custom thing',
+        cwd: home
+      })
+      expect(saved).toEqual({ ok: true, path: path.join(custom, 'commands', 'custom-cmd.md') })
+      const content = await fs.readFile(path.join(custom, 'commands', 'custom-cmd.md'), 'utf8')
+      expect(content).toContain('Do the custom thing')
+
+      const listed = await listCommands(home)
+      expect(listed.commands).toMatchObject([
+        {
+          name: 'custom-cmd',
+          scope: 'global',
+          description: 'From custom dir',
+          body: 'Do the custom thing'
+        }
+      ])
+
+      expect(await deleteCommand(home, 'custom-cmd', 'global')).toBe(true)
+      expect((await listCommands(home)).commands).toEqual([])
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = prev
+    }
+  })
+
+  it('parses single-quoted and bare YAML descriptions in frontmatter', () => {
+    expect(parseCommand("---\ndescription: 'Single quoted'\n---\n\nRun checks\n")).toEqual({
+      description: 'Single quoted',
+      body: 'Run checks'
+    })
+    expect(parseCommand('---\ndescription: Bare value\n---\nBody\n')).toEqual({
+      description: 'Bare value',
+      body: 'Body'
+    })
   })
 })
 

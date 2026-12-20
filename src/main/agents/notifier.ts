@@ -12,15 +12,39 @@ import type { PaneStatus } from './tracker'
 const SETTLE_MS = 250
 const MAX_BODY = 200
 
+export interface NotificationSpec {
+  title: string
+  subtitle: string
+  body: string
+}
+
+export interface NotificationHandle {
+  show(): void
+  close(): void
+  on(event: 'click' | 'close', listener: () => void): unknown
+  on(event: 'failed', listener: (_e: unknown, error: string) => void): unknown
+}
+
+export interface PaneDescription {
+  name: string
+  place: string
+  /** User-given tab name, if renamed. */
+  tabName?: string | null
+}
+
 export interface NotifierDeps {
   /** The user can see the pane already, or mustn't be interrupted (kids mode). */
   inView: (paneId: string) => boolean
   status: (paneId: string) => PaneStatus | null
-  /** Preset name and directory, e.g. "Claude Code" and "cockpit". */
-  describe: (paneId: string) => { name: string; place: string } | null
+  /** Preset name, directory, and optional renamed tab name. */
+  describe: (paneId: string) => PaneDescription | null
   onClick: (paneId: string) => void
   /** macOS refused to show one (an unsigned build may not be allowed to). */
   onFailed: (error: string) => void
+  /** Override settle debounce (tests). */
+  settleMs?: number
+  /** Override notification creation (tests). */
+  createNotification?: (spec: NotificationSpec) => NotificationHandle | null
 }
 
 function clip(text: string): string {
@@ -28,10 +52,27 @@ function clip(text: string): string {
   return flat.length > MAX_BODY ? flat.slice(0, MAX_BODY - 1) + '…' : flat
 }
 
+/** Build the title, subtitle, and body shown for a waiting or finished pane. */
+export function formatNotification(pane: PaneDescription, s: PaneStatus): NotificationSpec {
+  const waiting = s.status === 'needs-input'
+  const trimmedTab = pane.tabName?.trim()
+  const label = trimmedTab && trimmedTab.length > 0 ? trimmedTab : pane.name
+  const body = waiting
+    ? (s.message ?? 'Waiting for you')
+    : s.doneMessage
+      ? clip(s.doneMessage)
+      : 'Finished its turn'
+  return {
+    title: `${label} ${waiting ? 'needs input' : 'is done'}`,
+    subtitle: s.title ? `${pane.place} · ${s.title}` : pane.place,
+    body
+  }
+}
+
 export class Notifier {
   private timers = new Map<string, NodeJS.Timeout>()
   /** Shown notifications, kept so their click handlers stay alive. */
-  private shown = new Map<string, Notification>()
+  private shown = new Map<string, NotificationHandle>()
 
   constructor(private readonly deps: NotifierDeps) {}
 
@@ -48,7 +89,7 @@ export class Notifier {
         this.timers.delete(paneId)
         const now = this.deps.status(paneId)
         if (now?.status === status && !this.deps.inView(paneId)) this.show(paneId, now)
-      }, SETTLE_MS)
+      }, this.deps.settleMs ?? SETTLE_MS)
     )
   }
 
@@ -66,20 +107,17 @@ export class Notifier {
   }
 
   private show(paneId: string, s: PaneStatus): void {
-    if (!Notification.isSupported()) return
     const pane = this.deps.describe(paneId)
     if (!pane) return
-    const waiting = s.status === 'needs-input'
-    const body = waiting
-      ? (s.message ?? 'Waiting for you')
-      : s.doneMessage
-        ? clip(s.doneMessage)
-        : 'Finished its turn'
-    const n = new Notification({
-      title: `${pane.name} ${waiting ? 'needs input' : 'is done'}`,
-      subtitle: s.title ? `${pane.place} · ${s.title}` : pane.place,
-      body
-    })
+    const spec = formatNotification(pane, s)
+    let n: NotificationHandle | null
+    if (this.deps.createNotification) {
+      n = this.deps.createNotification(spec)
+    } else {
+      if (!Notification.isSupported()) return
+      n = new Notification(spec)
+    }
+    if (!n) return
     n.on('click', () => {
       this.shown.delete(paneId)
       this.deps.onClick(paneId)

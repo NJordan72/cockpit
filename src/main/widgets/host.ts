@@ -52,20 +52,31 @@ export interface WidgetHostOptions {
   changed?: () => void
 }
 
+interface PendingPrompt {
+  prompt: SecretPrompt
+  key: string
+  /** Windows with a live call waiting on this prompt. */
+  owners: Set<WebContents>
+  /** Windows that received IPC.secretPrompt for this prompt. */
+  sentTo: Set<WebContents>
+  resolve: (v: string | null) => void
+  promise: Promise<string | null>
+}
+
 export class WidgetHost {
   readonly registry: WidgetRegistry
   readonly labels = new SessionLabels()
   private readonly storage: WidgetStorage
   private readonly secrets: SecretStore
-  private readonly broker: WidgetBroker
+  private readonly broker: WidgetBroker<WebContents>
   /**
    * The windows' chromes. Each widget runs in one of them; events go to all,
    * and a chrome passes on only those for widgets it shows.
    */
   private targets = new Set<WebContents>()
   private guarded = new WeakSet<WebContents>()
-  private prompts = new Map<string, { widgetId: string; resolve: (v: string | null) => void }>()
-  private openPrompts = new Map<string, Promise<string | null>>()
+  private prompts = new Map<string, PendingPrompt>()
+  private openPrompts = new Map<string, PendingPrompt>()
   /** When the user last dismissed a prompt from each widget. */
   private dismissedAt = new Map<string, number>()
   private lastSessions = ''
@@ -86,11 +97,11 @@ export class WidgetHost {
       }
     })
     this.secrets = new SecretStore(path.join(opts.home, 'secrets'))
-    this.broker = new WidgetBroker({
+    this.broker = new WidgetBroker<WebContents>({
       widget: (id) => this.registry.get(id),
       storage: this.storage,
       secrets: this.secrets,
-      promptSecret: (w, name) => this.promptSecret(w, name),
+      promptSecret: (w, name, owner) => this.promptSecret(w, name, owner),
       sessions: opts.sessions,
       startSession: opts.startSession,
       startTask: opts.startTask,
@@ -112,6 +123,11 @@ export class WidgetHost {
   }
 
   close(): void {
+    for (const pending of [...this.prompts.values()]) {
+      this.finishPrompt(pending, null)
+    }
+    this.targets.clear()
+    this.lastSessions = ''
     this.registry.close()
     this.storage.close()
   }
@@ -153,17 +169,20 @@ export class WidgetHost {
   }
 
   /**
-   * A window's chrome went away or reloaded. Prompts wait for another window,
-   * unless none is left to answer them. A reload attaches again.
+   * A window's chrome went away or reloaded. Prompts owned solely by this
+   * window are cancelled and cleaned up even when other windows remain open.
+   * A reload attaches again.
    */
   detach(wc: WebContents): void {
-    if (!this.targets.delete(wc) || this.targets.size > 0) return
-    for (const [promptId, { resolve }] of this.prompts) {
-      resolve(null)
-      this.send(IPC.secretDone, promptId)
+    if (!this.targets.delete(wc)) return
+    for (const pending of [...this.prompts.values()]) {
+      pending.owners.delete(wc)
+      pending.sentTo.delete(wc)
+      if (pending.owners.size === 0 || this.targets.size === 0) {
+        this.finishPrompt(pending, null)
+      }
     }
-    this.prompts.clear()
-    this.lastSessions = ''
+    if (this.targets.size === 0) this.lastSessions = ''
   }
 
   /** Recompute sessions and push them to widgets that may read them, if changed. */
@@ -188,18 +207,16 @@ export class WidgetHost {
     ipcMain.handle(IPC.widgetCall, (e, widgetId: unknown, method: unknown, params: unknown) => {
       if (!trusted(e)) throw new Error('untrusted sender')
       if (typeof widgetId !== 'string') throw new Error('widget id must be a string')
-      return this.broker.call(widgetId, method, params)
+      return this.broker.call(widgetId, method, params, e.sender)
     })
     ipcMain.on(IPC.secretAnswer, (e, promptId: unknown, value: unknown) => {
       if (!trusted(e) || typeof promptId !== 'string') return
       const pending = this.prompts.get(promptId)
       if (!pending) return
-      this.prompts.delete(promptId)
       const answer = typeof value === 'string' && value !== '' ? value : null
-      if (answer === null) this.dismissedAt.set(pending.widgetId, Date.now())
-      pending.resolve(answer)
+      if (answer === null) this.dismissedAt.set(pending.prompt.widgetId, Date.now())
       // Every window was told about the prompt; the others drop it now.
-      this.send(IPC.secretDone, promptId)
+      this.finishPrompt(pending, answer)
     })
     // A widget's page loaded: the first time, or after a reload, a change to
     // its files, or a move to another window. Hiding it doesn't unload it.
@@ -225,9 +242,30 @@ export class WidgetHost {
     })
   }
 
-  private promptSecret(widget: LoadedWidget, name: string): Promise<string | null> {
+  private finishPrompt(pending: PendingPrompt, value: string | null): void {
+    const { promptId } = pending.prompt
+    this.prompts.delete(promptId)
+    if (this.openPrompts.get(pending.key) === pending) {
+      this.openPrompts.delete(pending.key)
+    }
+    pending.resolve(value)
+    for (const wc of pending.sentTo) {
+      if (this.targets.has(wc) && !wc.isDestroyed()) wc.send(IPC.secretDone, promptId)
+    }
+    pending.sentTo.clear()
+    pending.owners.clear()
+  }
+
+  private promptSecret(
+    widget: LoadedWidget,
+    name: string,
+    owner?: WebContents
+  ): Promise<string | null> {
     const manifest = widget.parsed?.manifest
-    if (this.targets.size === 0 || !manifest) return Promise.resolve(null)
+    if (!manifest) return Promise.resolve(null)
+    if (owner ? !this.targets.has(owner) || owner.isDestroyed() : this.targets.size === 0) {
+      return Promise.resolve(null)
+    }
     // A widget that asks again right after the user said no is refused for a
     // while, so a widget asking in a loop can't keep the window covered.
     if (Date.now() - (this.dismissedAt.get(manifest.id) ?? 0) < PROMPT_COOLDOWN_MS) {
@@ -236,21 +274,53 @@ export class WidgetHost {
     // Several calls waiting for the same secret share one prompt.
     const key = `${manifest.id}/${name}`
     const open = this.openPrompts.get(key)
-    if (open) return open
+    if (open) {
+      if (owner) {
+        open.owners.add(owner)
+        if (!open.sentTo.has(owner) && !owner.isDestroyed()) {
+          open.sentTo.add(owner)
+          owner.send(IPC.secretPrompt, open.prompt)
+        }
+      }
+      return open.promise
+    }
+    const owners = new Set<WebContents>(
+      owner ? [owner] : [...this.targets].filter((wc) => !wc.isDestroyed())
+    )
+    if (owners.size === 0) return Promise.resolve(null)
     const prompt: SecretPrompt = {
       promptId: randomUUID(),
       widgetId: manifest.id,
       widgetName: manifest.name,
       name
     }
-    const answer = new Promise<string | null>((resolve) => {
-      this.prompts.set(prompt.promptId, { widgetId: manifest.id, resolve })
-    }).finally(() => this.openPrompts.delete(key))
-    this.openPrompts.set(key, answer)
+    const sentTo = new Set<WebContents>()
+    let resolvePrompt: (v: string | null) => void = () => undefined
+    const promise = new Promise<string | null>((resolve) => {
+      resolvePrompt = resolve
+    }).finally(() => {
+      if (this.openPrompts.get(key)?.prompt.promptId === prompt.promptId) {
+        this.openPrompts.delete(key)
+      }
+    })
+    const pending: PendingPrompt = {
+      prompt,
+      key,
+      owners,
+      sentTo,
+      resolve: resolvePrompt,
+      promise
+    }
+    this.prompts.set(prompt.promptId, pending)
+    this.openPrompts.set(key, pending)
     // The window showing the widget asks; the others keep it in case the
     // widget moves to them.
-    this.send(IPC.secretPrompt, prompt)
-    return answer
+    for (const wc of this.targets) {
+      if (wc.isDestroyed()) continue
+      sentTo.add(wc)
+      wc.send(IPC.secretPrompt, prompt)
+    }
+    return promise
   }
 
   private async serve(req: Request): Promise<Response> {

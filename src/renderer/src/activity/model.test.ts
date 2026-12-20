@@ -5,8 +5,10 @@ import {
   filterLog,
   formatDuration,
   gitCode,
+  gitFileFullPath,
   loggedCount,
   matchesLogQuery,
+  shouldReviewFileTouch,
   splitPath,
   toggleFilter
 } from './model'
@@ -170,6 +172,19 @@ describe('formatters', () => {
   it("shows git's status letters", () => {
     expect(gitCode({ path: 'a', from: null, index: '.', worktree: 'M' })).toBe(' M')
     expect(gitCode({ path: 'a', from: null, index: '?', worktree: '?' })).toBe('??')
+  })
+
+  it('builds full paths for git files and decides left-click action for touched files', () => {
+    expect(gitFileFullPath('~/dev/repo', 'src/a.ts')).toBe('~/dev/repo/src/a.ts')
+    expect(gitFileFullPath('~/dev/repo/', 'src/a.ts')).toBe('~/dev/repo/src/a.ts')
+    expect(gitFileFullPath('/', 'etc/hosts')).toBe('/etc/hosts')
+
+    expect(shouldReviewFileTouch({ change: 'edited', display: 'src/a.ts' }, true)).toBe(true)
+    expect(shouldReviewFileTouch({ change: 'created', display: 'src/new.ts' }, true)).toBe(true)
+    expect(shouldReviewFileTouch({ change: 'read', display: 'src/a.ts' }, true)).toBe(false)
+    expect(shouldReviewFileTouch({ change: 'edited', display: '~/other/a.ts' }, true)).toBe(false)
+    expect(shouldReviewFileTouch({ change: 'edited', display: '/tmp/a.ts' }, true)).toBe(false)
+    expect(shouldReviewFileTouch({ change: 'edited', display: 'src/a.ts' }, false)).toBe(false)
   })
 })
 

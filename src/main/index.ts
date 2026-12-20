@@ -96,12 +96,20 @@ import { serveAssets } from './assets'
 import { BranchTracker } from './branches'
 import { ConfigStore } from './config'
 import { listDirs, processCwd, processCwdSync, resolveCwd } from './dirs'
-import { arrange, findDisplay, fitInto, mostlyOn, type DisplayInfo, type Rect } from './displays'
+import {
+  arrange,
+  diffCoverDisplays,
+  findDisplay,
+  fitInto,
+  mostlyOn,
+  type DisplayInfo,
+  type Rect
+} from './displays'
 import { deleteCommand, listCommands, saveCommand } from './commands'
 import { existingPaths, resolveIn } from './files'
 import { editorCommand, openInEditor } from './editor'
 import { gitRoot, gitStatus } from './git'
-import { listCharacters } from './kids'
+import { kidsCoverHtml, listCharacters } from './kids'
 import { buildKidsMenu, buildMenu, menuTemplate } from './menu'
 import { abbreviateHome, agyHome, claudeHome, cockpitHome, codexHome, expandHome } from './paths'
 import { actOnPr, checkLog, listPrs, readPr, readPrAct } from './prs'
@@ -130,10 +138,12 @@ const ptys = new PtyManager({
   input: (id, data) => agents.input(id, data),
   resized: (id) => agents.resized(id),
   exited: (id) => {
+    cancelPromptQueue(id)
     ports.clear(id)
     agents.exited(id)
   },
   killed: (id) => {
+    cancelPromptQueue(id)
     ports.clear(id)
     agents.killed(id)
   }
@@ -166,6 +176,10 @@ let warnedNotifications = false
  */
 let kidsActive = false
 let kidsWindow: CockpitWindow | null = null
+/** Blank cover windows on secondary displays while kids mode is active, keyed by display id. */
+const kidsCovers = new Map<number, BrowserWindow>()
+/** One-shot task setup commands whose initial PTY spawn failed, kept for retry. */
+const pendingSetups = new Map<string, string>()
 /** Set from before-quit: windows closing now are kept for the next launch. */
 let quitting = false
 /** Null in builds that can't install updates (see startUpdates). */
@@ -186,6 +200,8 @@ interface CockpitWindow {
   focusedAt: number
   /** A System panel is on screen in it. */
   wantsSystem: boolean
+  /** Whether the window is currently in macOS full screen. */
+  fullScreen: boolean
   /** The WindowInfo sent last, as JSON. */
   info: string
 }
@@ -342,7 +358,9 @@ function windowInfo(w: CockpitWindow): WindowInfo {
     id: w.id,
     widgets: homes[windows.indexOf(w)] ?? [],
     count: windows.length,
-    displays: screen.getAllDisplays().length
+    displays: screen.getAllDisplays().length,
+    fullScreen: w.fullScreen || (!w.win.isDestroyed() && (w.win.isFullScreen() || w.win.isKiosk())),
+    homeDir: expandHome('~')
   }
 }
 
@@ -416,21 +434,101 @@ const DISPLAY_SETTLE_MS = 2000
 
 /** Longest prompt a panel or widget may type into a pane. */
 const MAX_PROMPT = 20_000
+/** Delay between bracketed paste and pressing Enter so agents accept the paste first. */
+const PROMPT_SUBMIT_MS = 150
+
+interface PromptQueue {
+  pid: number
+  pending: string[]
+  timer: NodeJS.Timeout | null
+}
+
+const promptQueues = new Map<string, PromptQueue>()
+
+function cancelPromptQueue(paneId: string): void {
+  const q = promptQueues.get(paneId)
+  if (!q) return
+  if (q.timer) clearTimeout(q.timer)
+  promptQueues.delete(paneId)
+}
+
+function cancelAllPromptQueues(): void {
+  for (const id of [...promptQueues.keys()]) cancelPromptQueue(id)
+}
+
+function flushNextPrompt(paneId: string): void {
+  const q = promptQueues.get(paneId)
+  if (!q || q.timer) return
+  if (kidsActive || ptys.pid(paneId) !== q.pid) {
+    cancelPromptQueue(paneId)
+    return
+  }
+  const status = agents.status(paneId)
+  if (!status?.agent || status.status === 'exited') {
+    cancelPromptQueue(paneId)
+    return
+  }
+  const next = q.pending.shift()
+  if (next === undefined) {
+    promptQueues.delete(paneId)
+    return
+  }
+  // An ESC in the text could end the paste early, so none go through.
+  ptys.write(paneId, `\x1b[200~${next.replaceAll('\x1b', '')}\x1b[201~`)
+  q.timer = setTimeout(() => {
+    q.timer = null
+    if (kidsActive || ptys.pid(paneId) !== q.pid) {
+      cancelPromptQueue(paneId)
+      return
+    }
+    const now = agents.status(paneId)
+    if (!now?.agent || now.status === 'exited') {
+      cancelPromptQueue(paneId)
+      return
+    }
+    ptys.write(paneId, '\r')
+    if (q.pending.length > 0) {
+      q.timer = setTimeout(() => {
+        q.timer = null
+        flushNextPrompt(paneId)
+      }, PROMPT_SUBMIT_MS)
+    } else {
+      promptQueues.delete(paneId)
+    }
+  }, PROMPT_SUBMIT_MS)
+}
 
 /**
  * Types a prompt into a pane running Claude Code, Codex, or agy, as a bracketed
- * paste so newlines stay in the prompt, then presses Enter. The pause lets
- * the agent finish taking the paste, or it reads the Enter as part of it.
+ * paste so newlines stay in the prompt, then presses Enter. Concurrent sends to
+ * the same pane are serialized so pastes never interleave, and pending submits
+ * abort if the pane exits, restarts, or enters kids mode.
  */
 function sendPrompt(paneId: string, prompt: string): boolean {
+  if (kidsActive) return false
   const status = agents.status(paneId)
+  const pid = ptys.pid(paneId)
   const text = prompt.trim()
-  if (!status?.agent || status.status === 'exited' || !text || text.length > MAX_PROMPT) {
+  if (
+    !status?.agent ||
+    status.status === 'exited' ||
+    pid === null ||
+    !text ||
+    text.length > MAX_PROMPT
+  ) {
     return false
   }
-  // An ESC in the text could end the paste early, so none go through.
-  ptys.write(paneId, `\x1b[200~${text.replaceAll('\x1b', '')}\x1b[201~`)
-  setTimeout(() => ptys.write(paneId, '\r'), 150)
+  let q = promptQueues.get(paneId)
+  if (q && q.pid !== pid) {
+    cancelPromptQueue(paneId)
+    q = undefined
+  }
+  if (!q) {
+    q = { pid, pending: [], timer: null }
+    promptQueues.set(paneId, q)
+  }
+  q.pending.push(text)
+  flushNextPrompt(paneId)
   return true
 }
 
@@ -582,6 +680,7 @@ async function removeTask(taskPath: string): Promise<boolean> {
     if (response !== 0) return false
   }
   closePanes(panes)
+  pendingSetups.delete(expandHome(task.path))
   const r = await tasks.remove(task.path, {
     force: task.changed > 0,
     deleteBranch: deletesBranch(task)
@@ -633,6 +732,7 @@ async function cleanUpTasks(): Promise<number> {
   const failed: string[] = []
   let removed = 0
   for (const t of done) {
+    pendingSetups.delete(expandHome(t.path))
     const r = await tasks.remove(t.path, { force: false, deleteBranch: true })
     if (r.ok) removed++
     else failed.push(`${taskName(t)}: ${r.error}`)
@@ -743,6 +843,11 @@ function appearanceChanged(): void {
   applyMenu()
   const bg = windowBackground()
   for (const w of windows) if (!w.win.isDestroyed()) w.win.setBackgroundColor(bg)
+  for (const cover of kidsCovers.values()) {
+    if (cover.isDestroyed()) continue
+    cover.setBackgroundColor(bg)
+    void cover.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(kidsCoverHtml(bg))}`)
+  }
 }
 
 /** A dialog on the current window, or on its own when there is none. */
@@ -814,9 +919,96 @@ async function openEditor(target: string): Promise<void> {
   })
 }
 
+function isKidsCover(wc: WebContents): boolean {
+  for (const cover of kidsCovers.values()) {
+    if (!cover.isDestroyed() && cover.webContents === wc) return true
+  }
+  return false
+}
+
+function createKidsCover(display: Display): BrowserWindow {
+  const { x, y, width, height } = display.bounds
+  const bg = windowBackground()
+  const cover = new BrowserWindow({
+    x,
+    y,
+    width,
+    height,
+    frame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    focusable: false,
+    skipTaskbar: true,
+    fullscreenable: false,
+    hasShadow: false,
+    enableLargerThanScreen: true,
+    backgroundColor: bg,
+    show: false,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true
+    }
+  })
+  cover.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  cover.setAlwaysOnTop(true, 'screen-saver')
+  cover.setBounds(display.bounds)
+  cover.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  cover.webContents.on('will-navigate', (e) => e.preventDefault())
+  cover.on('close', (e) => {
+    if (kidsActive) e.preventDefault()
+  })
+  cover.on('closed', () => {
+    if (kidsCovers.get(display.id) === cover) kidsCovers.delete(display.id)
+  })
+  void cover.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(kidsCoverHtml(bg))}`)
+  cover.showInactive()
+  return cover
+}
+
+function destroyKidsCovers(): void {
+  const covers = [...kidsCovers.values()]
+  kidsCovers.clear()
+  for (const cover of covers) {
+    if (!cover.isDestroyed()) cover.destroy()
+  }
+}
+
+function syncKidsCovers(): void {
+  if (!kidsActive || !kidsWindow || kidsWindow.win.isDestroyed()) {
+    destroyKidsCovers()
+    return
+  }
+  const activeDisplay = screen.getDisplayMatching(kidsWindow.win.getBounds())
+  const displays = screen.getAllDisplays()
+  const { add, remove } = diffCoverDisplays(displays, activeDisplay.id, new Set(kidsCovers.keys()))
+  for (const id of remove) {
+    const cover = kidsCovers.get(id)
+    kidsCovers.delete(id)
+    if (cover && !cover.isDestroyed()) cover.destroy()
+  }
+  for (const display of add) {
+    kidsCovers.set(display.id, createKidsCover(display))
+  }
+  for (const [id, cover] of kidsCovers) {
+    if (cover.isDestroyed()) {
+      kidsCovers.delete(id)
+      continue
+    }
+    const display = displays.find((d) => d.id === id)
+    if (display) cover.setBounds(display.bounds)
+  }
+  if (!kidsWindow.win.isDestroyed()) kidsWindow.win.focus()
+}
+
 /**
- * Kids mode takes over one window. Kiosk mode only covers that window's
- * display, so the other windows are hidden until it ends.
+ * Kids mode takes over one window. Kiosk mode covers that window's display,
+ * blank cover windows shield every other display, and the other Cockpit
+ * windows stay hidden until kids mode ends.
  */
 function setKids(active: boolean, from: CockpitWindow | null = null): void {
   if (active === kidsActive) return
@@ -824,6 +1016,8 @@ function setKids(active: boolean, from: CockpitWindow | null = null): void {
   if (active && !target) return
   kidsActive = active
   kidsWindow = active ? target : null
+  if (active) cancelAllPromptQueues()
+  else destroyKidsCovers()
   for (const w of windows) {
     if (w.win.isDestroyed()) continue
     // Kiosk mode on macOS also turns off Cmd+Tab, force quit, and hiding.
@@ -831,6 +1025,8 @@ function setKids(active: boolean, from: CockpitWindow | null = null): void {
     else if (active) w.win.hide()
     else w.win.showInactive()
   }
+  if (active) syncKidsCovers()
+  windowsChanged()
   applyMenu()
   updateFocus()
   // Run items wait while kids mode is on.
@@ -840,7 +1036,12 @@ function setKids(active: boolean, from: CockpitWindow | null = null): void {
 
 /** Attach live agent session ids onto terminal panes so config.json keeps them across restarts. */
 function stampSessionIds(node: LayoutNode): LayoutNode {
-  if (node.type === 'split') return { ...node, children: node.children.map(stampSessionIds) }
+  if (node.type === 'split') {
+    return {
+      ...node,
+      children: Array.isArray(node.children) ? node.children.map(stampSessionIds) : []
+    }
+  }
   if (!isTerminalPane(node)) return node
   const live = agents.status(node.id)?.sessionId
   return live && validSessionId(live) ? { ...node, sessionId: live } : node
@@ -1023,11 +1224,20 @@ function createWindow(state: WindowState): void {
     // The first window counts as the one in use until another is focused.
     focusedAt: windows.length === 0 ? 1 : 0,
     wantsSystem: false,
+    fullScreen: win.isFullScreen(),
     info: ''
   }
   windows.push(w)
 
   win.once('ready-to-show', () => win.show())
+  win.on('enter-full-screen', () => {
+    w.fullScreen = true
+    windowsChanged()
+  })
+  win.on('leave-full-screen', () => {
+    w.fullScreen = false
+    windowsChanged()
+  })
   win.on('focus', () => {
     w.focusedAt = Date.now()
     updateFocus()
@@ -1105,9 +1315,11 @@ function updateSystem(): void {
 /** Only accept IPC from our own top-level chrome frame. */
 function trusted(e: IpcMainEvent | IpcMainInvokeEvent): boolean {
   const frame = e.senderFrame
-  if (!frame || frame.parent) return false
+  if (!frame || frame.parent || isKidsCover(e.sender)) return false
   return BrowserWindow.fromWebContents(e.sender) !== null
 }
+
+const trimSlash = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, '') : p)
 
 function registerIpc(): void {
   ipcMain.handle(IPC.ptyCreate, async (e, opts: PtyCreateOptions): Promise<PtyCreated> => {
@@ -1120,7 +1332,8 @@ function registerIpc(): void {
     const cwd = host ? expandHome('~') : await resolveCwd(opts.cwd, preset.cwd)
     const remote = host ? await remoteStart(host, opts.cwd, preset.cwd) : null
     // A command meant for that directory mustn't run anywhere else.
-    if (opts.strictCwd && cwd !== expandHome(opts.cwd ?? '')) {
+    const expectedCwd = opts.cwd ? trimSlash(expandHome(opts.cwd)) : ''
+    if (opts.strictCwd && (!expectedCwd || trimSlash(cwd) !== expectedCwd)) {
       throw new Error(`not a directory: ${opts.cwd ?? '(none)'}`)
     }
     // A quick command's pane runs with its model and effort, as long as the command is in the config.
@@ -1161,7 +1374,9 @@ function registerIpc(): void {
     const env = agents.spawn(opts.id, launch.agent, host !== undefined, launch.prompted)
     ports.clear(opts.id)
     // A new task's worktree runs its repository's setup first, once.
-    const setup = host ? null : tasks.takeSetup(cwd)
+    // Keep it in pendingSetups if PTY spawn fails so it isn't lost.
+    const setup = host ? null : (pendingSetups.get(cwd) ?? tasks.takeSetup(cwd))
+    if (setup) pendingSetups.delete(cwd)
     const command =
       host && remote
         ? (remote.copyFrom ? `${copyCommand(host, remote.copyFrom, remote.dir)} && ` : '') +
@@ -1180,6 +1395,7 @@ function registerIpc(): void {
         env
       }))
     } catch (err) {
+      if (setup) pendingSetups.set(cwd, setup)
       agents.killed(opts.id)
       throw err
     }
@@ -1230,15 +1446,31 @@ function registerIpc(): void {
   ipcMain.on(IPC.layoutSave, (e, layout: unknown) => {
     const w = windowFor(e.sender)
     if (!trusted(e) || !w || typeof layout !== 'object' || layout === null) return
-    const { tabs, activeTabId } = layout as Partial<Layout>
-    const stamped = Array.isArray(tabs)
-      ? tabs.map((t) => ({ ...t, root: stampSessionIds(t.root) }))
+    const prevIds = new Set(liveLayout(w).tabs.flatMap((t) => paneIds(t.root)))
+    const raw = layout as { tabs?: unknown; activeTabId?: unknown }
+    const stamped = Array.isArray(raw.tabs)
+      ? raw.tabs.map((item: unknown) => {
+          if (typeof item !== 'object' || item === null) return item as Layout['tabs'][number]
+          const tab = item as { root?: unknown }
+          if (typeof tab.root !== 'object' || tab.root === null) {
+            return item as Layout['tabs'][number]
+          }
+          return {
+            ...tab,
+            root: stampSessionIds(tab.root as LayoutNode)
+          } as Layout['tabs'][number]
+        })
       : []
+    const activeTabId = typeof raw.activeTabId === 'string' ? raw.activeTabId : null
     // The store runs it through migration, so a bad layout can't corrupt the file.
-    config.updateWindow(w.id, (s) => ({ ...s, tabs: stamped, activeTabId: activeTabId ?? null }))
+    config.updateWindow(w.id, (s) => ({ ...s, tabs: stamped, activeTabId }))
     w.shown = true
     updateFocus()
     sessionsChanged()
+    const added = liveLayout(w)
+      .tabs.flatMap((t) => paneIds(t.root))
+      .filter((id) => !prevIds.has(id))
+    if (added.length > 0) void branches.refresh(added)
   })
   ipcMain.on(IPC.appearanceSave, (e, appearance: AppearanceSettings) => {
     const from = windowFor(e.sender)
@@ -1433,9 +1665,11 @@ function registerIpc(): void {
       ...(resume === true || resume === 'last' ? { resume } : {})
     })
   })
-  ipcMain.handle(IPC.runsList, (e): RunView[] => {
+  ipcMain.handle(IPC.runsList, async (e): Promise<RunView[]> => {
     if (!trusted(e)) throw new Error('untrusted sender')
-    return runs?.list() ?? []
+    if (!runs) return []
+    await runs.idle()
+    return runs.list()
   })
   ipcMain.handle(IPC.runsStart, async (e, req: unknown): Promise<RunResult> => {
     if (!trusted(e) || !runs || typeof req !== 'object' || req === null) {
@@ -1446,6 +1680,8 @@ function registerIpc(): void {
       typeof id !== 'string' ||
       !RUN_MODES.includes(mode as RunMode) ||
       typeof maxParallel !== 'number' ||
+      !Number.isInteger(maxParallel) ||
+      maxParallel < 1 ||
       maxParallel > MAX_PARALLEL ||
       (autoFixCi !== undefined && typeof autoFixCi !== 'boolean') ||
       typeof presetId !== 'string' ||
@@ -1639,7 +1875,20 @@ function hardenWebPane(prefs: WebPreferences, params: Record<string, string>): v
   delete params.allowpopups
 }
 
-/** Keep a web pane on web pages, and send popups and shortcuts where they belong. */
+function urlProtocol(url: string): string | null {
+  try {
+    return new URL(url).protocol
+  } catch {
+    return null
+  }
+}
+
+function isHttpProtocol(url: string): boolean {
+  const proto = urlProtocol(url)
+  return proto === 'http:' || proto === 'https:'
+}
+
+/** Keep a web pane on web pages, block http(s) -> file transitions, and forward popups/shortcuts. */
 function guardWebPane(contents: WebContents): void {
   // New windows go to the browser, like links in the terminals.
   contents.setWindowOpenHandler(({ url }) => {
@@ -1647,11 +1896,28 @@ function guardWebPane(contents: WebContents): void {
     return { action: 'deny' }
   })
   const stay = (ev: { url: string; preventDefault: () => void }): void => {
-    if (!isWebUrl(ev.url)) ev.preventDefault()
+    if (
+      !isWebUrl(ev.url) ||
+      (isHttpProtocol(contents.getURL()) && urlProtocol(ev.url) === 'file:')
+    ) {
+      ev.preventDefault()
+    }
   }
   contents.on('will-navigate', stay)
-  contents.on('will-redirect', stay)
-  contents.on('will-frame-navigate', stay)
+  // file: URLs never issue HTTP redirects, so any redirect to file: is http(s) -> file:.
+  contents.on('will-redirect', (ev) => {
+    if (!isWebUrl(ev.url) || urlProtocol(ev.url) === 'file:') ev.preventDefault()
+  })
+  contents.on('will-frame-navigate', (ev) => {
+    const from = ev.frame?.url ?? ''
+    if (
+      !isWebUrl(ev.url) ||
+      ((isHttpProtocol(contents.getURL()) || isHttpProtocol(from)) &&
+        urlProtocol(ev.url) === 'file:')
+    ) {
+      ev.preventDefault()
+    }
+  })
   // What the new-tab picker offers under Web. In-page navigations, such as a
   // slide deck's #hash, aren't new pages.
   contents.on('did-navigate', (_e, url) => {
@@ -1696,6 +1962,11 @@ async function startup(): Promise<void> {
     return details.isMainFrame
   })
   session.defaultSession.setDevicePermissionHandler(() => false)
+  // Web panes run in their own partition and are denied all browser/device permissions.
+  const webSession = session.fromPartition(WEB_PARTITION)
+  webSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false))
+  webSession.setPermissionCheckHandler(() => false)
+  webSession.setDevicePermissionHandler(() => false)
   await cutRendererNetwork()
 
   config = new ConfigStore((c) => {
@@ -1823,13 +2094,17 @@ async function startup(): Promise<void> {
     // A background run is out of sight even while Cockpit is focused.
     inView: (paneId) => kidsActive || (anyFocused() && !backgroundRun(paneId)),
     describe: (paneId) => {
+      const tab = allTabs().tabs.find((t) => paneIds(t.root).includes(paneId))
       const pane = findPaneNode(paneId)
       if (!pane) return null
       const preset = config.get().presets.find((p) => p.id === pane.presetId)
-      const run = backgroundRun(paneId)
+      const run = tab?.background ?? null
+      const trimmedTab = tab?.name?.trim()
+      const tabName = run ? null : trimmedTab && trimmedTab.length > 0 ? trimmedTab : null
       return {
         name: run?.label ?? preset?.name ?? pane.presetId,
-        place: run?.input ?? (basename(pane.cwd) || pane.cwd)
+        place: run?.input ?? (basename(pane.cwd) || pane.cwd),
+        tabName
       }
     },
     onClick: revealPane,
@@ -1870,13 +2145,16 @@ async function startup(): Promise<void> {
   // saved, and the windows go back when the display returns.
   const displaysChanged = (): void => {
     displaysChangedAt = Date.now()
+    if (kidsActive) syncKidsCovers()
     windowsChanged()
     applyMenu()
   }
   screen.on('display-added', (_e, display) => {
     displaysChanged()
     // Give macOS a moment to finish arranging the displays first.
-    setTimeout(() => returnToDisplay(display), DISPLAY_SETTLE_MS / 2)
+    setTimeout(() => {
+      if (!kidsActive) returnToDisplay(display)
+    }, DISPLAY_SETTLE_MS / 2)
   })
   screen.on('display-removed', displaysChanged)
   screen.on('display-metrics-changed', displaysChanged)
@@ -1904,6 +2182,8 @@ app.on('window-all-closed', () => {
  */
 function prepareToQuit(): void {
   quitting = true
+  cancelAllPromptQueues()
+  destroyKidsCovers()
   captureCwds()
   ptys.killAll()
 }
@@ -1911,6 +2191,8 @@ function prepareToQuit(): void {
 app.on('before-quit', prepareToQuit)
 
 app.on('will-quit', () => {
+  cancelAllPromptQueues()
+  destroyKidsCovers()
   if (tasksTimer) clearInterval(tasksTimer)
   if (branchesTimer) clearInterval(branchesTimer)
   if (awakeBlocker !== null) powerSaveBlocker.stop(awakeBlocker)

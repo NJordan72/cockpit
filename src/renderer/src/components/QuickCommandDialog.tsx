@@ -103,7 +103,7 @@ export function QuickCommandDialog({
     }
     if (e.key === 'ArrowDown' || (e.key === 'n' && e.ctrlKey)) {
       e.preventDefault()
-      setSelected((i) => Math.min(i + 1, items.length - 1))
+      setSelected((i) => Math.min(i + 1, Math.max(0, items.length - 1)))
     } else if (e.key === 'ArrowUp' || (e.key === 'p' && e.ctrlKey)) {
       e.preventDefault()
       setSelected((i) => Math.max(i - 1, 0))

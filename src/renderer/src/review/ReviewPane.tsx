@@ -14,8 +14,28 @@ import {
 import { splitPath } from '../activity/model'
 import { PrPaneContext } from '../prs/context'
 import type { HandOffTarget } from '../prs/model'
+import { terminalFinders } from '../terminal/registry'
 import { webPanes } from '../web/registry'
-import { buildLineExcerpt, resolveLineRange, reviewHandOffChoices, soleAgentInDir } from './model'
+import {
+  buildLineExcerpt,
+  collectHunkTargets,
+  filterDiffFiles,
+  findMatchingDiffFile,
+  hunkKey,
+  isEditableElement,
+  NARROW_PANE_PX,
+  nextFileIndex,
+  resolveLineRange,
+  resolveSidebarOpen,
+  reviewDiffEqual,
+  reviewDiffFingerprint,
+  reviewHandOffChoices,
+  sameReviewDir,
+  soleAgentInDir,
+  stepHunkTarget,
+  subscribeReviewFocus,
+  type HunkTarget
+} from './model'
 
 /** Refresh the diff periodically while the pane is visible. */
 const REFRESH_MS = 5_000
@@ -78,11 +98,20 @@ export function ReviewPane({
   const { dir } = pane.review
   const rootRef = useRef<HTMLDivElement>(null)
   const fileRefs = useRef<Map<string, HTMLElement>>(new Map())
+  const hunkRefs = useRef<Map<string, HTMLElement>>(new Map())
+  const filterInputRef = useRef<HTMLInputElement>(null)
 
   const [diff, setDiff] = useState<ReviewDiff | null>(null)
   const [readError, setReadError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
-  const [showFiles, setShowFiles] = useState(true)
+  const [paneWidth, setPaneWidth] = useState(0)
+  /** Manual sidebar toggle override; null follows pane width automatically. */
+  const [sidebarOverride, setSidebarOverride] = useState<boolean | null>(null)
+  const [filterOpen, setFilterOpen] = useState(false)
+  const [filterQuery, setFilterQuery] = useState('')
+  const [activeFilePath, setActiveFilePath] = useState<string | null>(null)
+  const [activeHunkKey, setActiveHunkKey] = useState<string | null>(null)
+  const [busFocusReq, setBusFocusReq] = useState<{ file: string; seq: number } | null>(null)
   /** User's explicit collapse overrides by file path. */
   const [collapsed, setCollapsed] = useState<ReadonlyMap<string, boolean>>(new Map())
   /** Draft comments collected in this pane. */
@@ -96,21 +125,38 @@ export function ReviewPane({
   const [pending, setPending] = useState<PendingSend | null>(null)
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null)
 
+  const showFiles = resolveSidebarOpen(paneWidth, sidebarOverride)
+  const isNarrow = paneWidth > 0 && paneWidth < NARROW_PANE_PX
+
   const reads = useRef(0)
+  const lastDiffRef = useRef<ReviewDiff | null>(null)
+  const lastFingerprintRef = useRef<string | null>(null)
   const titleRef = useRef(onTitle)
   useEffect(() => {
     titleRef.current = onTitle
   })
+
+  useEffect(() => {
+    lastDiffRef.current = null
+    lastFingerprintRef.current = null
+  }, [dir])
 
   const load = useCallback(() => {
     const n = ++reads.current
     return api.review.diff(dir).then((r) => {
       if (n !== reads.current) return
       if (r.ok) {
-        setDiff(r.diff)
-        setReadError(null)
-        const label = r.diff.branch ?? dir.split('/').filter(Boolean).pop() ?? dir
-        titleRef.current(label, r.diff.branch ?? undefined)
+        const fp = reviewDiffFingerprint(r.diff)
+        const unchanged =
+          fp === lastFingerprintRef.current && reviewDiffEqual(lastDiffRef.current, r.diff)
+        if (!unchanged) {
+          lastFingerprintRef.current = fp
+          lastDiffRef.current = r.diff
+          setDiff(r.diff)
+          const label = r.diff.branch ?? dir.split('/').filter(Boolean).pop() ?? dir
+          titleRef.current(label, r.diff.branch ?? undefined)
+        }
+        setReadError((prev) => (prev === null ? prev : null))
       } else {
         setReadError(r.error)
       }
@@ -153,25 +199,62 @@ export function ReviewPane({
     }
   }, [dirSessionKey, visible, load])
 
-  // Register with webPanes so Cmd+R reloads the diff and focus requests land here.
+  // Auto-collapse the file sidebar when the pane is narrow, respecting manual toggles.
+  useEffect(() => {
+    const el = rootRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width ?? 0
+      if (w > 0) setPaneWidth((prev) => (Math.round(prev) === Math.round(w) ? prev : w))
+    })
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+    }
+  }, [])
+
+  const openFilter = useCallback((): void => {
+    setFilterOpen(true)
+    requestAnimationFrame(() => {
+      filterInputRef.current?.focus()
+      filterInputRef.current?.select()
+    })
+  }, [])
+
+  // Register with webPanes (focus + Cmd+R) and terminalFinders (Cmd+F).
   useEffect(() => {
     webPanes.set(id, {
       focus: () => rootRef.current?.focus(),
       reload: () => refresh()
     })
+    terminalFinders.set(id, openFilter)
     return () => {
       webPanes.delete(id)
+      if (terminalFinders.get(id) === openFilter) terminalFinders.delete(id)
     }
-  }, [id, refresh])
+  }, [id, refresh, openFilter])
 
   useEffect(() => {
     const root = rootRef.current
     if (focused && visible && root && !root.contains(document.activeElement)) root.focus()
   }, [focused, visible])
 
-  // Scroll to a requested file if provided.
+  // Listen for repeat clicks on files from Activity Git/Files for this repo.
+  useEffect(() => {
+    return subscribeReviewFocus((event) => {
+      const root = lastDiffRef.current?.root
+      if (sameReviewDir(event.dir, dir) || (root !== undefined && sameReviewDir(event.dir, root))) {
+        setBusFocusReq({ file: event.file, seq: event.seq })
+      }
+    })
+  }, [dir])
+
+  // Scroll to a requested file, expanding it if collapsed.
   const scrollToFile = useCallback((filePath: string) => {
+    setActiveFilePath(filePath)
+    setActiveHunkKey(null)
     setCollapsed((prev) => {
+      if (prev.get(filePath) === false) return prev
       const next = new Map(prev)
       next.set(filePath, false)
       return next
@@ -181,19 +264,59 @@ export function ReviewPane({
     })
   }, [])
 
-  const lastFocusedFile = useRef<string | null>(null)
+  const scrollToHunk = useCallback((target: HunkTarget) => {
+    setActiveFilePath(target.filePath)
+    setActiveHunkKey(target.key)
+    setCollapsed((prev) => {
+      if (prev.get(target.filePath) === false) return prev
+      const next = new Map(prev)
+      next.set(target.filePath, false)
+      return next
+    })
+    requestAnimationFrame(() => {
+      const el = hunkRefs.current.get(target.key) ?? fileRefs.current.get(target.filePath)
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+  }, [])
+
+  const handledPropFocus = useRef<string | null>(null)
+  const handledBusSeq = useRef(0)
   useEffect(() => {
-    if (!focusFile || !diff || focusFile === lastFocusedFile.current) return
-    const match =
-      diff.files.find((f) => f.path === focusFile) ??
-      diff.files.find((f) => focusFile.endsWith(`/${f.path}`) || f.path.endsWith(`/${focusFile}`))
+    if (!focusFile) handledPropFocus.current = null
+    if (!diff) return
+
+    let requested: string | null = null
+    let fromBusSeq: number | null = null
+    if (busFocusReq && busFocusReq.seq !== handledBusSeq.current) {
+      requested = busFocusReq.file
+      fromBusSeq = busFocusReq.seq
+    } else if (focusFile && focusFile !== handledPropFocus.current) {
+      requested = focusFile
+    }
+    if (!requested) return
+
+    const match = findMatchingDiffFile(diff.files, requested)
     if (!match) return
-    lastFocusedFile.current = focusFile
-    const frame = requestAnimationFrame(() => scrollToFile(match.path))
+
+    const hiddenByFilter =
+      filterQuery.trim() !== '' && filterDiffFiles([match], filterQuery).length === 0
+    const frame = requestAnimationFrame(() => {
+      if (hiddenByFilter) {
+        setFilterQuery('')
+        return
+      }
+      if (fromBusSeq !== null) {
+        handledBusSeq.current = fromBusSeq
+        if (focusFile === requested) handledPropFocus.current = focusFile
+      } else {
+        handledPropFocus.current = requested
+      }
+      scrollToFile(match.path)
+    })
     return () => {
       cancelAnimationFrame(frame)
     }
-  }, [focusFile, diff, scrollToFile])
+  }, [focusFile, busFocusReq, diff, filterQuery, scrollToFile])
 
   const deliverNow = useCallback(
     async (target: HandOffTarget, prompt: string, commentIds: readonly string[]): Promise<void> => {
@@ -369,6 +492,12 @@ export function ReviewPane({
     return map
   }, [comments])
 
+  const visibleFiles = useMemo(
+    () => (diff ? filterDiffFiles(diff.files, filterQuery) : []),
+    [diff, filterQuery]
+  )
+  const hunkTargets = useMemo(() => collectHunkTargets(visibleFiles), [visibleFiles])
+
   const fileSet = useMemo(() => new Set(diff?.files.map((f) => f.path) ?? []), [diff])
   const orphanComments = useMemo(
     () => (diff ? comments.filter((c) => !fileSet.has(c.path)) : []),
@@ -385,6 +514,63 @@ export function ReviewPane({
     api.editor.openFile(`${base}/${relPath}`)
   }
 
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (
+      e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      (e.code === 'KeyF' || e.key.toLowerCase() === 'f')
+    ) {
+      e.preventDefault()
+      e.stopPropagation()
+      openFilter()
+      return
+    }
+
+    if (isEditableElement(e.target as HTMLElement | null)) return
+    if (e.metaKey || e.ctrlKey || e.altKey) return
+
+    if (e.key === '/') {
+      e.preventDefault()
+      openFilter()
+      return
+    }
+
+    if (e.key === 'Escape' && (filterOpen || filterQuery)) {
+      e.preventDefault()
+      setFilterQuery('')
+      setFilterOpen(false)
+      return
+    }
+
+    if (e.key === 'j' || e.key === 'k') {
+      const currentIdx = activeFilePath
+        ? visibleFiles.findIndex((f) => f.path === activeFilePath)
+        : -1
+      const nextIdx = nextFileIndex(currentIdx, visibleFiles.length, e.key === 'j' ? 1 : -1)
+      const nextFile = visibleFiles[nextIdx]
+      if (nextFile) {
+        e.preventDefault()
+        scrollToFile(nextFile.path)
+      }
+      return
+    }
+
+    if (e.key === 'n' || e.key === 'p') {
+      const target = stepHunkTarget(
+        hunkTargets,
+        activeHunkKey,
+        e.key === 'n' ? 1 : -1,
+        activeFilePath
+      )
+      if (target) {
+        e.preventDefault()
+        scrollToHunk(target)
+      }
+    }
+  }
+
   const sendLabel =
     comments.length > 0
       ? `Send to ${soleAgent ? (soleAgent.title ?? soleAgent.name) : 'agent'} (${String(comments.length)})`
@@ -396,6 +582,7 @@ export function ReviewPane({
       tabIndex={-1}
       className={`review-pane${focused ? ' focused' : ''}`}
       onMouseDown={onFocus}
+      onKeyDown={onKeyDown}
     >
       <header className="review-head">
         <div className="review-title">
@@ -424,10 +611,30 @@ export function ReviewPane({
               type="button"
               tabIndex={-1}
               className={showFiles ? 'on' : undefined}
-              title="Toggle file list"
-              onClick={() => setShowFiles((s) => !s)}
+              aria-pressed={showFiles}
+              aria-label={showFiles ? 'Collapse file sidebar' : 'Expand file sidebar'}
+              title={showFiles ? 'Collapse file sidebar' : 'Expand file sidebar'}
+              onClick={() => setSidebarOverride(!showFiles)}
             >
-              Files
+              {showFiles ? '▾ Files' : '▸ Files'}
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              className={filterOpen || filterQuery ? 'on' : undefined}
+              aria-pressed={filterOpen}
+              title="Filter files and diff lines (/ or Cmd+F)"
+              onClick={() => {
+                if (filterOpen) {
+                  setFilterQuery('')
+                  setFilterOpen(false)
+                  rootRef.current?.focus()
+                } else {
+                  openFilter()
+                }
+              }}
+            >
+              Filter
             </button>
             <button
               type="button"
@@ -469,9 +676,73 @@ export function ReviewPane({
         </div>
         <div className="review-meta">
           <span className="review-dir">{diff?.root ?? dir}</span>
-          <span className="review-hint">Click a line to comment · Shift+click for a range</span>
+          <span className="review-hint">
+            Click line to comment · j/k files · n/p hunks · / filter
+          </span>
         </div>
       </header>
+
+      {(filterOpen || filterQuery) && (
+        <div className="activity-toolbar" style={{ flex: 'none', padding: '0 12px', gap: 6 }}>
+          <div className="activity-search">
+            <input
+              ref={filterInputRef}
+              type="text"
+              className="activity-search-input"
+              placeholder="Filter files or diff lines… (Esc to close)"
+              aria-label="Filter diff files and content"
+              value={filterQuery}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setFilterQuery('')
+                  setFilterOpen(false)
+                  rootRef.current?.focus()
+                } else if (e.key === 'Enter') {
+                  e.preventDefault()
+                  rootRef.current?.focus()
+                  const first = visibleFiles[0]
+                  if (first) scrollToFile(first.path)
+                }
+              }}
+            />
+          </div>
+          {diff && (
+            <span className="activity-total">
+              {visibleFiles.length}/{diff.files.length}
+            </span>
+          )}
+          {filterQuery && (
+            <button
+              type="button"
+              tabIndex={-1}
+              className="review-small"
+              onClick={() => {
+                setFilterQuery('')
+                filterInputRef.current?.focus()
+              }}
+            >
+              Clear
+            </button>
+          )}
+          <button
+            type="button"
+            tabIndex={-1}
+            className="review-small"
+            title="Close filter (Esc)"
+            aria-label="Close filter"
+            onClick={() => {
+              setFilterQuery('')
+              setFilterOpen(false)
+              rootRef.current?.focus()
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {pending && (
         <div className="review-banner wait">
@@ -517,17 +788,31 @@ export function ReviewPane({
       ) : diff ? (
         <div className="review-body">
           {showFiles && (
-            <aside className="review-files" aria-label="Changed files">
+            <aside
+              className="review-files"
+              aria-label="Changed files"
+              style={isNarrow ? { width: 'min(180px, 42%)' } : undefined}
+            >
               <ul className="review-file-list">
-                {diff.files.map((f) => {
+                {visibleFiles.map((f) => {
                   const [d, base] = splitPath(f.path)
                   const count = commentsByFile.get(f.path)?.length ?? 0
+                  const isActive = activeFilePath === f.path
                   return (
                     <li key={f.path}>
                       <button
                         type="button"
                         tabIndex={-1}
                         className="review-file-item"
+                        aria-current={isActive ? 'true' : undefined}
+                        style={
+                          isActive
+                            ? {
+                                background: 'var(--bg-hover)',
+                                boxShadow: 'inset 2px 0 0 var(--accent)'
+                              }
+                            : undefined
+                        }
                         title={f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
                         onClick={() => scrollToFile(f.path)}
                       >
@@ -579,13 +864,37 @@ export function ReviewPane({
                 ))}
               </div>
             )}
-            {diff.files.map((file) => {
+            {visibleFiles.length === 0 && filterQuery.trim() !== '' && (
+              <div
+                className="review-empty"
+                style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+              >
+                <span>No files match &ldquo;{filterQuery.trim()}&rdquo;.</span>
+                <button
+                  type="button"
+                  className="review-small"
+                  onClick={() => {
+                    setFilterQuery('')
+                    filterInputRef.current?.focus()
+                  }}
+                >
+                  Clear filter
+                </button>
+              </div>
+            )}
+            {visibleFiles.map((file) => {
               const isCollapsed = isFileCollapsed(file)
               const fileComments = commentsByFile.get(file.path) ?? []
+              const isActiveFile = activeFilePath === file.path
               return (
                 <section
                   key={file.path}
                   className="review-file"
+                  style={
+                    isActiveFile
+                      ? { borderColor: 'color-mix(in srgb, var(--accent) 55%, var(--border))' }
+                      : undefined
+                  }
                   ref={(el) => {
                     if (el) fileRefs.current.set(file.path, el)
                     else fileRefs.current.delete(file.path)
@@ -665,9 +974,31 @@ export function ReviewPane({
                           selection?.file === file.path && selection.hunkIndex === hunkIdx
                             ? Math.max(selection.anchorIdx, selection.endIdx)
                             : -1
+                        const key = hunkKey(file.path, hunkIdx)
+                        const isActiveHunk = activeHunkKey === key
                         return (
-                          <div key={`${file.path}:${String(hunkIdx)}`} className="review-hunk">
-                            <div className="review-hunk-head">{hunk.header}</div>
+                          <div
+                            key={key}
+                            className="review-hunk"
+                            ref={(el) => {
+                              if (el) hunkRefs.current.set(key, el)
+                              else hunkRefs.current.delete(key)
+                            }}
+                          >
+                            <div
+                              className="review-hunk-head"
+                              style={
+                                isActiveHunk
+                                  ? {
+                                      background:
+                                        'color-mix(in srgb, var(--accent) 18%, var(--bg-raised))',
+                                      color: 'var(--fg)'
+                                    }
+                                  : undefined
+                              }
+                            >
+                              {hunk.header}
+                            </div>
                             {hunk.lines.map((line, lineIdx) => {
                               const isSelected = lineIdx >= selLo && lineIdx <= selHi
                               const clickable = line.kind !== 'meta'
@@ -746,13 +1077,17 @@ export function ReviewPane({
                                             onChange={(e) => setEditBody(e.target.value)}
                                             onKeyDown={(e) => {
                                               if (e.key === 'Escape') {
+                                                e.preventDefault()
+                                                e.stopPropagation()
                                                 setEditingId(null)
+                                                rootRef.current?.focus()
                                               } else if (
                                                 e.key === 'Enter' &&
                                                 (e.metaKey || e.ctrlKey)
                                               ) {
                                                 e.preventDefault()
                                                 saveEdit(c.id)
+                                                rootRef.current?.focus()
                                               }
                                             }}
                                           />
@@ -794,14 +1129,18 @@ export function ReviewPane({
                                         onChange={(e) => setDraftBody(e.target.value)}
                                         onKeyDown={(e) => {
                                           if (e.key === 'Escape') {
+                                            e.preventDefault()
+                                            e.stopPropagation()
                                             setSelection(null)
                                             setDraftBody('')
+                                            rootRef.current?.focus()
                                           } else if (
                                             e.key === 'Enter' &&
                                             (e.metaKey || e.ctrlKey)
                                           ) {
                                             e.preventDefault()
                                             saveDraftComment(file, hunk)
+                                            rootRef.current?.focus()
                                           }
                                         }}
                                       />

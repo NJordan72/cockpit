@@ -1,7 +1,8 @@
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from 'bun:test'
 import { MAX_STORAGE_BYTES, WidgetStorage } from './storage'
 
 let dir: string
@@ -115,5 +116,102 @@ describe('WidgetStorage', () => {
       ['hello', 'c', 4]
     ])
     expect(storage.get('hello', 'c')).toBe(4)
+  })
+
+  it('notifies on external writes even when no get/set/keys was called first', async () => {
+    storage.watch()
+    await new Promise((r) => setTimeout(r, 200))
+    fs.writeFileSync(path.join(dir, 'fresh.json'), JSON.stringify({ a: 1, b: 'two' }))
+    await waitFor(() => changes.length >= 2)
+    expect(changes).toEqual([
+      ['fresh', 'a', 1],
+      ['fresh', 'b', 'two']
+    ])
+
+    changes = []
+    fs.writeFileSync(path.join(dir, 'fresh.json'), JSON.stringify({ a: 1, b: 'three' }))
+    await waitFor(() => changes.length >= 1)
+    expect(changes).toEqual([['fresh', 'b', 'three']])
+  })
+
+  it('diffs accurately against pre-existing files without calling get/set/keys first', async () => {
+    fs.writeFileSync(path.join(dir, 'existing.json'), JSON.stringify({ a: 1, b: 2 }))
+    storage.watch()
+    // Initial seeding on watch() must not emit spurious change notifications.
+    expect(changes).toEqual([])
+    await new Promise((r) => setTimeout(r, 200))
+    fs.writeFileSync(path.join(dir, 'existing.json'), JSON.stringify({ a: 1, c: 3 }))
+    await waitFor(() => changes.length >= 2)
+    expect(changes).toEqual([
+      ['existing', 'b', undefined],
+      ['existing', 'c', 3]
+    ])
+  })
+
+  it('writes atomically via unique 0o600 temp files and cleans up on failure', () => {
+    const writtenPaths: string[] = []
+    const realWrite = fs.writeFileSync.bind(fs)
+    const writeSpy = spyOn(fs, 'writeFileSync').mockImplementation(
+      (
+        p: fs.PathOrFileDescriptor,
+        data: string | NodeJS.ArrayBufferView,
+        opts?: fs.WriteFileOptions
+      ) => {
+        writtenPaths.push(String(p))
+        realWrite(p, data, opts)
+      }
+    )
+
+    try {
+      storage.set('hello', 'a', 1)
+      storage.set('hello', 'a', 2)
+    } finally {
+      writeSpy.mockRestore()
+    }
+
+    expect(writtenPaths).toHaveLength(2)
+    expect(writtenPaths[0]).not.toBe(writtenPaths[1])
+    for (const p of writtenPaths) {
+      expect(p).not.toBe(path.join(dir, 'hello.json.tmp'))
+      expect(p).toContain(`hello.json.${process.pid}.`)
+      expect(p.endsWith('.tmp')).toBe(true)
+    }
+    const mode = fs.statSync(path.join(dir, 'hello.json')).mode & 0o777
+    expect(mode).toBe(0o600)
+    expect(fs.readdirSync(dir).filter((f) => f.endsWith('.tmp'))).toEqual([])
+
+    const renameSpy = spyOn(fs, 'renameSync').mockImplementation(() => {
+      throw new Error('EXDEV')
+    })
+    try {
+      expect(() => storage.set('hello', 'a', 3)).toThrow('EXDEV')
+    } finally {
+      renameSpy.mockRestore()
+    }
+    expect(fs.readdirSync(dir).filter((f) => f.endsWith('.tmp'))).toEqual([])
+    expect(storage.get('hello', 'a')).toBe(2)
+  })
+
+  it('handles fs.watch error events safely and recovers on next write', () => {
+    const watchers: (EventEmitter & { close: ReturnType<typeof vi.fn> })[] = []
+    const watchSpy = spyOn(fs, 'watch').mockImplementation(() => {
+      const w = Object.assign(new EventEmitter(), { close: vi.fn() })
+      watchers.push(w)
+      return w as unknown as fs.FSWatcher
+    })
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    try {
+      storage.watch()
+      expect(watchers).toHaveLength(1)
+      expect(() => watchers[0]?.emit('error', new Error('EIO'))).not.toThrow()
+      expect(watchers[0]?.close).toHaveBeenCalledTimes(1)
+      // A subsequent write re-establishes watching cleanly.
+      storage.set('hello', 'a', 1)
+      expect(watchers).toHaveLength(2)
+    } finally {
+      watchSpy.mockRestore()
+      warnSpy.mockRestore()
+    }
   })
 })

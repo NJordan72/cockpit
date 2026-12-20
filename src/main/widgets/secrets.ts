@@ -10,8 +10,17 @@ import { WidgetCallError } from './errors'
 
 export const MAX_SECRET_LENGTH = 64 * 1024
 
+export interface SecretCrypto {
+  isAsyncEncryptionAvailable(): Promise<boolean>
+  encryptStringAsync(plainText: string): Promise<Buffer>
+  decryptStringAsync(encrypted: Buffer): Promise<{ result: string; shouldReEncrypt: boolean }>
+}
+
 export class SecretStore {
-  constructor(readonly dir: string) {}
+  constructor(
+    readonly dir: string,
+    private readonly crypto: SecretCrypto = safeStorage
+  ) {}
 
   async get(widgetId: string, name: string): Promise<string | null> {
     let blob: Buffer
@@ -21,28 +30,40 @@ export class SecretStore {
       return null
     }
     await this.ensureAvailable()
+    let decrypted: { result: string; shouldReEncrypt: boolean }
     try {
-      const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(blob)
-      if (shouldReEncrypt) await this.set(widgetId, name, result)
-      return result
+      decrypted = await this.crypto.decryptStringAsync(blob)
     } catch (err) {
       // Encrypted with a key we no longer have (the Keychain item was reset).
       // Treat it as missing so the user is asked again.
       console.warn(`secret ${widgetId}/${name} could not be decrypted:`, err)
       return null
     }
+    if (decrypted.shouldReEncrypt) {
+      try {
+        await this.set(widgetId, name, decrypted.result)
+      } catch (err) {
+        console.warn(`secret ${widgetId}/${name} could not be re-encrypted:`, err)
+      }
+    }
+    return decrypted.result
   }
 
   async set(widgetId: string, name: string, value: string): Promise<void> {
     await this.ensureAvailable()
-    const blob = await safeStorage.encryptStringAsync(value)
+    const blob = await this.crypto.encryptStringAsync(value)
     const dir = path.join(this.dir, widgetId)
     await fs.mkdir(dir, { recursive: true, mode: 0o700 })
     const file = this.file(widgetId, name)
     // Unique, so two writes of the same secret can't rename each other's file away.
-    const tmp = `${file}.${randomUUID()}.tmp`
-    await fs.writeFile(tmp, blob, { mode: 0o600 })
-    await fs.rename(tmp, file)
+    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      await fs.writeFile(tmp, blob, { mode: 0o600 })
+      await fs.rename(tmp, file)
+    } catch (err) {
+      await fs.rm(tmp, { force: true }).catch(() => undefined)
+      throw err
+    }
   }
 
   async delete(widgetId: string, name: string): Promise<void> {
@@ -55,7 +76,7 @@ export class SecretStore {
   }
 
   private async ensureAvailable(): Promise<void> {
-    if (!(await safeStorage.isAsyncEncryptionAvailable())) {
+    if (!(await this.crypto.isAsyncEncryptionAvailable())) {
       throw new WidgetCallError(
         'unavailable',
         'secret storage is unavailable (safeStorage could not reach the Keychain)'

@@ -102,3 +102,33 @@ export function arrange(
   const left = chosen.flatMap((d) => slots.get(d.id) ?? [])
   return out.map((r) => r ?? left.shift() ?? first.workArea)
 }
+
+/**
+ * Displays other than `activeDisplayId` that should be covered while kids mode
+ * is active, ordered left-to-right then top-to-bottom.
+ */
+export function otherDisplays<D extends Pick<DisplayInfo, 'id' | 'workArea'>>(
+  displays: readonly D[],
+  activeDisplayId: number | null
+): D[] {
+  return [...displays]
+    .filter((d) => d.id !== activeDisplayId)
+    .sort((a, b) => a.workArea.x - b.workArea.x || a.workArea.y - b.workArea.y)
+}
+
+/**
+ * Reconciles currently open kids-mode cover display ids against attached
+ * displays: returns displays that need a new cover and display ids whose
+ * covers should be destroyed.
+ */
+export function diffCoverDisplays<D extends Pick<DisplayInfo, 'id' | 'workArea'>>(
+  displays: readonly D[],
+  activeDisplayId: number | null,
+  openCoverIds: ReadonlySet<number>
+): { add: D[]; remove: number[] } {
+  const needed = otherDisplays(displays, activeDisplayId)
+  const neededIds = new Set(needed.map((d) => d.id))
+  const add = needed.filter((d) => !openCoverIds.has(d.id))
+  const remove = [...openCoverIds].filter((id) => !neededIds.has(id))
+  return { add, remove }
+}

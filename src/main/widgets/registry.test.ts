@@ -1,7 +1,8 @@
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from 'bun:test'
 import type { WidgetInfo } from '@shared/widgets'
 import { WidgetRegistry } from './registry'
 
@@ -92,5 +93,73 @@ describe('WidgetRegistry', () => {
     fs.rmSync(path.join(widgetsDir, 'late'), { recursive: true })
     await waitFor(() => registry.list().length === 0)
     expect(registry.list()).toEqual([])
+  })
+
+  it('handles fs.watch error events on root and widget folder watchers without crashing', () => {
+    makeWidget(path.join(widgetsDir, 'demo'), 'demo')
+    const watchers: (EventEmitter & { close: ReturnType<typeof vi.fn> })[] = []
+    const watchSpy = spyOn(fs, 'watch').mockImplementation(() => {
+      const w = Object.assign(new EventEmitter(), { close: vi.fn() })
+      watchers.push(w)
+      return w as unknown as fs.FSWatcher
+    })
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      registry.start()
+      // One watcher for the widget folder and one for the widgets root dir.
+      expect(watchers).toHaveLength(2)
+      for (const w of watchers) {
+        expect(() => w.emit('error', new Error('ENOENT: watched dir removed'))).not.toThrow()
+        expect(w.close).toHaveBeenCalledTimes(1)
+      }
+      expect(warnSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      watchSpy.mockRestore()
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('survives fs.watch throwing synchronously on start', () => {
+    makeWidget(path.join(widgetsDir, 'demo'), 'demo')
+    const watchSpy = spyOn(fs, 'watch').mockImplementation(() => {
+      throw new Error('EMFILE')
+    })
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      expect(() => registry.start()).not.toThrow()
+      expect(registry.list().map((w) => w.id)).toEqual(['demo'])
+    } finally {
+      watchSpy.mockRestore()
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('handles realpathSync TOCTOU races when a widget folder vanishes during scan', () => {
+    makeWidget(path.join(widgetsDir, 'vanished'), 'vanished')
+    const repo = path.join(tmp, 'repo', 'linked')
+    makeWidget(repo, 'linked')
+    fs.symlinkSync(repo, path.join(widgetsDir, 'linked'))
+
+    const real = fs.realpathSync.bind(fs)
+    const realpathSpy = spyOn(fs, 'realpathSync').mockImplementation(((
+      p: fs.PathLike,
+      opts?: fs.EncodingOption
+    ) => {
+      const target = String(p)
+      if (target.endsWith(`${path.sep}vanished`) || target.endsWith(`${path.sep}linked`)) {
+        const err = new Error('ENOENT') as NodeJS.ErrnoException
+        err.code = 'ENOENT'
+        throw err
+      }
+      return real(p, opts)
+    }) as typeof fs.realpathSync)
+
+    try {
+      expect(() => registry.start()).not.toThrow()
+      expect(registry.get('vanished')).toBeUndefined()
+      expect(registry.get('linked')?.info.error).toMatch(/broken symlink/)
+    } finally {
+      realpathSpy.mockRestore()
+    }
   })
 })

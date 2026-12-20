@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { mergedAndClean, type RepoTaskSettings, type TaskInfo } from '@shared/tasks'
 import {
   defaultBranch,
@@ -348,6 +349,83 @@ describe('TaskStore', () => {
     expect(later).toMatchObject({ pr: { number: 3 }, prError: 'could not connect', inPr: false })
     if (later) expect(mergedAndClean(later)).toBe(false)
   })
+
+  it('survives a worktree disappearing mid-scan when fs.stat(dir) fails', async () => {
+    const tasks = store()
+    const a = await tasks.create({ repo, branch: 'feat/vanish' })
+    const b = await tasks.create({ repo, branch: 'feat/stay' })
+    if (!a.ok || !b.ok) throw new Error('not made')
+
+    const realStat = fsp.stat.bind(fsp)
+    const statSpy = spyOn(fsp, 'stat').mockImplementation(((
+      p: Parameters<typeof fsp.stat>[0],
+      opts?: Parameters<typeof fsp.stat>[1]
+    ) => {
+      if (String(p) === a.path) {
+        const err = Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+        return Promise.reject(err)
+      }
+      return realStat(p, opts)
+    }) as typeof fsp.stat)
+    try {
+      const list = await tasks.refresh()
+      expect(list.map((t) => t.branch)).toEqual(['feat/stay'])
+    } finally {
+      statSpy.mockRestore()
+    }
+  })
+
+  it('keeps PR lookup results when a concurrent scan replaces task entries', async () => {
+    let releaseGh = (): void => undefined
+    let ghStarted = (): void => undefined
+    const ghInFlight = new Promise<void>((r) => (ghStarted = r))
+    const ghGate = new Promise<void>((r) => (releaseGh = r))
+    let head = ''
+
+    const tasks = store(async (_cwd, args) => {
+      if (args.includes('feat/race')) {
+        ghStarted()
+        await ghGate
+        return {
+          out: JSON.stringify([
+            {
+              number: 11,
+              title: 'Race PR',
+              url: 'https://github.com/o/r/pull/11',
+              state: 'OPEN',
+              headRefOid: head
+            }
+          ])
+        }
+      }
+      return { out: '[]' }
+    })
+
+    const first = await tasks.create({ repo, branch: 'feat/race' })
+    if (!first.ok) throw new Error(first.error)
+    commit(first.path, 'race.txt', 'race\n')
+    head = git(first.path, 'rev-parse', 'HEAD')
+
+    const refreshing = tasks.refresh(true)
+    await ghInFlight
+
+    // Trigger a concurrent scan (via create) while gh lookup for feat/race is in flight,
+    // replacing all TaskInfo object references in this.tasks.
+    const second = await tasks.create({ repo, branch: 'feat/other' })
+    if (!second.ok) throw new Error(second.error)
+
+    releaseGh()
+    await refreshing
+
+    const raced = tasks.list().find((t) => t.branch === 'feat/race')
+    expect(raced).toMatchObject({
+      branch: 'feat/race',
+      pr: { number: 11, title: 'Race PR', state: 'open' },
+      prError: null,
+      inPr: true
+    })
+    expect(tasks.list().some((t) => t.branch === 'feat/other')).toBe(true)
+  })
 })
 
 describe('detectRepoSetup', () => {
@@ -396,6 +474,23 @@ describe('detectRepoSetup', () => {
     fs.mkdirSync(sub, { recursive: true })
     fs.writeFileSync(path.join(repo, 'bun.lock'), '')
     expect(await detectRepoSetup(sub)).toEqual({
+      repo,
+      copy: [],
+      setup: 'bun install'
+    })
+  })
+
+  it('does not suggest tracked .env files when git ls-files fails', async () => {
+    commit(repo, '.env.example', 'KEY=\n')
+    fs.writeFileSync(path.join(repo, '.env'), 'KEY=secret\n')
+    const failGit = () => Promise.resolve({ code: 128, stdout: '', stderr: 'fatal' })
+
+    // Without a lockfile, nothing should be suggested if git ls-files fails.
+    expect(await detectRepoSetup(repo, failGit)).toBeNull()
+
+    // With a lockfile, keep the setup command but leave copy empty.
+    fs.writeFileSync(path.join(repo, 'bun.lock'), '')
+    expect(await detectRepoSetup(repo, failGit)).toEqual({
       repo,
       copy: [],
       setup: 'bun install'
