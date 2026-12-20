@@ -63,9 +63,9 @@ describe('measureCellMetrics', () => {
       options: { fontFamily: 'Mono', fontSize: 13 },
       _core: { _renderService: { dimensions: { css: { cell: { width: 8.2, height: 18 } } } } }
     }
-    expect(measureCellMetrics('Mono', 13, 1.1, [wrongFont, hiddenSameFont, visibleSameFont])).toEqual(
-      { width: 8.2, height: 18 }
-    )
+    expect(
+      measureCellMetrics('Mono', 13, 1.1, [wrongFont, hiddenSameFont, visibleSameFont])
+    ).toEqual({ width: 8.2, height: 18 })
   })
 
   it('falls back to font metrics when no mounted terminal matches', () => {
