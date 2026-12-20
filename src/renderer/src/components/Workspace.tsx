@@ -31,6 +31,8 @@ interface Props {
   reviewFocusFiles?: Readonly<Record<string, string>>
   /** Reports live terminal OSC 0/2 title updates without mutating saved layout. */
   onTerminalTitle?: (paneId: string, title: string | null) => void
+  /** Open the split picker for a specific pane (e.g. from its right-click menu). */
+  onSplitPane?: (paneId: string, direction: 'row' | 'column') => void
   dispatch: (a: LayoutAction) => void
 }
 
@@ -62,6 +64,7 @@ export function Workspace({
   labels,
   reviewFocusFiles,
   onTerminalTitle,
+  onSplitPane,
   dispatch
 }: Props): React.JSX.Element {
   const ref = useRef<HTMLDivElement>(null)
@@ -220,21 +223,28 @@ export function Workspace({
                 }
               />
             ) : (
-              <TerminalPane
-                pane={pane}
-                presetName={presets.find((p) => p.id === pane.presetId)?.name ?? pane.presetId}
-                settings={settings}
-                theme={theme}
-                focused={tab.activePaneId === pane.id && (multi || visible)}
-                visible={visible}
-                labels={paneLabels}
-                initialCols={initialGrid?.cols}
-                initialRows={initialGrid?.rows}
-                estimateInitialSize={estimateInitialSize}
-                onTitleChange={(title) => onTerminalTitle?.(pane.id, title)}
-                onFocus={() => dispatch({ type: 'focusPane', paneId: pane.id })}
-                onStarted={(cwd) => dispatch({ type: 'setCwd', paneId: pane.id, cwd })}
-              />
+              (() => {
+                const preset = presets.find((p) => p.id === pane.presetId)
+                return (
+                  <TerminalPane
+                    pane={pane}
+                    presetName={preset?.name ?? pane.presetId}
+                    isRemote={Boolean(preset?.host)}
+                    settings={settings}
+                    theme={theme}
+                    focused={tab.activePaneId === pane.id && (multi || visible)}
+                    visible={visible}
+                    labels={paneLabels}
+                    initialCols={initialGrid?.cols}
+                    initialRows={initialGrid?.rows}
+                    estimateInitialSize={estimateInitialSize}
+                    onTitleChange={(title) => onTerminalTitle?.(pane.id, title)}
+                    onSplit={onSplitPane ? (dir) => onSplitPane(pane.id, dir) : undefined}
+                    onFocus={() => dispatch({ type: 'focusPane', paneId: pane.id })}
+                    onStarted={(cwd) => dispatch({ type: 'setCwd', paneId: pane.id, cwd })}
+                  />
+                )
+              })()
             )}
           </div>
         )

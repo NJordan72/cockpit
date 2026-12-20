@@ -646,9 +646,10 @@ export function App(): React.JSX.Element {
   useEffect(() => api.config.onAppearanceCommand(runAppearance), [api, runAppearance])
 
   const openPicker = useCallback(
-    async (mode: PickerState['mode']) => {
+    async (mode: PickerState['mode'], paneId?: string) => {
       const tab = activeTab(layoutRef.current)
-      const pane = tab ? findPane(tab.root, tab.activePaneId) : null
+      const targetId = paneId ?? tab?.activePaneId ?? null
+      const pane = tab && targetId ? findPane(tab.root, targetId) : null
       if (mode !== 'tab' && !pane) return
       const live = pane ? await api.pty.cwd(pane.id) : null
       setPicker({
@@ -1795,6 +1796,7 @@ export function App(): React.JSX.Element {
                             labels={labels}
                             reviewFocusFiles={reviewFocusFiles}
                             onTerminalTitle={handleTerminalTitle}
+                            onSplitPane={(paneId, dir) => void openPicker(dir, paneId)}
                             dispatch={dispatch}
                           />
                         </AgentHandoffContext.Provider>
