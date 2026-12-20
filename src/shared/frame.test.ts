@@ -1,19 +1,26 @@
 import { describe, expect, it } from 'bun:test'
 import {
+  canMovePanel,
   dragDivider,
   edges,
+  equalizeSplit,
   findNode,
+  findPanelSlot,
   hasTerminals,
   isShown,
+  movePanel,
+  normalizeFrame,
   panel,
   panels,
   placeWidgets,
   readFrame,
+  reorderTabInFrame,
   setActiveTab,
   toggleCollapsed,
   toggleMode,
   visiblePanels,
   widgetHomes,
+  type DropZone,
   type FrameNode,
   type FrameState
 } from './frame'
@@ -507,5 +514,484 @@ describe('widgetHomes', () => {
   it('sends widgets nobody places to a window without terminals, if there is one', () => {
     expect(widgetHomes([classic, panelsOnly], ['a', 'b'])).toEqual([[], ['a', 'b']])
     expect(widgetHomes([classic, classic], ['a'])).toEqual([['a'], []])
+  })
+})
+
+describe('findPanelSlot', () => {
+  const classic = builtInLayout('classic') ?? readFrame(null)
+
+  it('finds nested panels with their immediate parent and sibling index', () => {
+    const slot = findPanelSlot(classic, 'tasks')
+    expect(slot?.panel.panel).toBe('tasks')
+    expect(slot?.parent?.id).toBe('repo')
+    expect(slot?.index).toBe(1)
+
+    const ws = findPanelSlot(classic, 'workspace')
+    expect(ws?.parent?.id).toBe('main')
+    expect(ws?.index).toBe(0)
+  })
+
+  it('returns null for container ids and missing ids', () => {
+    expect(findPanelSlot(classic, 'sidebar')).toBeNull()
+    expect(findPanelSlot(classic, 'repo')).toBeNull()
+    expect(findPanelSlot(classic, 'missing')).toBeNull()
+  })
+
+  it('handles a panel as root', () => {
+    const root = panel('workspace')
+    expect(findPanelSlot(root, 'workspace')).toEqual({ panel: root, parent: null, index: -1 })
+  })
+})
+
+describe('normalizeFrame', () => {
+  it('is idempotent on every built-in layout', () => {
+    for (const l of BUILT_IN_LAYOUTS) {
+      const once = normalizeFrame(l.tree)
+      expect(once).toEqual(l.tree)
+      expect(normalizeFrame(once)).toEqual(once)
+    }
+  })
+
+  it('prunes empty non-rest containers and keeps empty widgets:rest containers', () => {
+    const raw: FrameNode = {
+      type: 'split',
+      id: 'root',
+      direction: 'row',
+      children: [
+        panel('tabbar'),
+        panel('workspace'),
+        { type: 'split', id: 'empty-split', direction: 'column', children: [] },
+        { type: 'tabs', id: 'empty-tabs', active: null, children: [] },
+        {
+          type: 'split',
+          id: 'widgets',
+          direction: 'column',
+          title: 'Widgets',
+          widgets: 'rest',
+          children: []
+        }
+      ]
+    }
+    const norm = normalizeFrame(raw)
+    expect(findNode(norm, 'empty-split')).toBeNull()
+    expect(findNode(norm, 'empty-tabs')).toBeNull()
+    expect(findNode(norm, 'widgets')).toMatchObject({ widgets: 'rest', children: [] })
+    expect(normalizeFrame(norm)).toEqual(norm)
+  })
+
+  it('unwraps single-child untitled non-rest splits and tabs while transferring sizing', () => {
+    const raw: FrameNode = {
+      type: 'split',
+      id: 'root',
+      direction: 'row',
+      children: [
+        panel('workspace'),
+        {
+          type: 'tabs',
+          id: 'single-tab',
+          size: 280,
+          active: 'clock',
+          children: [panel('clock', { size: 99 })]
+        },
+        {
+          type: 'split',
+          id: 'single-split',
+          direction: 'column',
+          flex: 2,
+          children: [panel('monitor', { flex: 5 })]
+        },
+        {
+          type: 'tabs',
+          id: 'titled-tab',
+          title: 'Pinned',
+          active: 'missing',
+          children: [panel('prs')]
+        }
+      ]
+    }
+    const norm = normalizeFrame(raw)
+    expect(findNode(norm, 'single-tab')).toBeNull()
+    expect(findNode(norm, 'single-split')).toBeNull()
+    expect(findNode(norm, 'clock')).toMatchObject({ size: 280 })
+    expect(findNode(norm, 'monitor')).toMatchObject({ flex: 2 })
+    expect(findNode(norm, 'titled-tab')).toMatchObject({ type: 'tabs', active: 'prs' })
+    expect(normalizeFrame(norm)).toEqual(norm)
+  })
+
+  it('flattens plain same-direction nested splits without disturbing sized or titled splits', () => {
+    const raw: FrameNode = {
+      type: 'split',
+      id: 'root',
+      direction: 'row',
+      children: [
+        panel('workspace'),
+        {
+          type: 'split',
+          id: 'inner-plain',
+          direction: 'row',
+          children: [panel('clock'), panel('monitor')]
+        },
+        {
+          type: 'split',
+          id: 'inner-sized',
+          direction: 'row',
+          size: 300,
+          children: [panel('prs'), panel('tasks')]
+        }
+      ]
+    }
+    const norm = normalizeFrame(raw)
+    expect(findNode(norm, 'inner-plain')).toBeNull()
+    expect(findNode(norm, 'inner-sized')).not.toBeNull()
+    expect(norm.type === 'split' && norm.children.map((c) => c.id)).toEqual([
+      'workspace',
+      'clock',
+      'monitor',
+      'inner-sized'
+    ])
+  })
+
+  it('strips collapsed outside column splits and repairs dangling active tabs', () => {
+    const raw: FrameNode = {
+      type: 'split',
+      id: 'root',
+      direction: 'row',
+      children: [
+        panel('workspace', { collapsed: true }),
+        {
+          type: 'tabs',
+          id: 't',
+          active: 'gone',
+          children: [panel('clock', { collapsed: true }), panel('monitor', { collapsed: true })]
+        }
+      ]
+    }
+    const norm = normalizeFrame(raw)
+    expect(findNode(norm, 'workspace')?.collapsed).toBeUndefined()
+    expect(findNode(norm, 'clock')?.collapsed).toBeUndefined()
+    expect(findNode(norm, 't')).toMatchObject({ active: 'clock' })
+  })
+
+  it('keeps panels-only root a container with terminals: false', () => {
+    const raw: FrameNode = {
+      type: 'split',
+      id: 'root',
+      direction: 'row',
+      terminals: false,
+      children: [panel('clock')]
+    }
+    const norm = normalizeFrame(raw)
+    expect(hasTerminals(norm)).toBe(false)
+    expect(norm.type).toBe('split')
+  })
+})
+
+describe('movePanel and canMovePanel', () => {
+  const classicWithWidgets = (): FrameNode =>
+    placeWidgets(builtInLayout('classic') ?? readFrame(null), ['hello', 'stories'])
+  const cockpit = (): FrameNode => builtInLayout('cockpit') ?? readFrame(null)
+  const panelsOnly = (): FrameNode => builtInLayout('panels') ?? readFrame(null)
+
+  const panelIds = (n: FrameNode): string[] =>
+    panels(n)
+      .map((p) => p.id)
+      .sort()
+
+  it('rejects self-drops, missing ids, and workspace/tabbar tabification as no-ops', () => {
+    const tree = classicWithWidgets()
+    const zones: DropZone[] = ['left', 'right', 'top', 'bottom', 'tab']
+    for (const z of zones) {
+      expect(canMovePanel(tree, 'activity', 'activity', z)).toBe(false)
+      expect(movePanel(tree, 'activity', 'activity', z)).toBe(tree)
+      expect(canMovePanel(tree, 'nope', 'activity', z)).toBe(false)
+      expect(canMovePanel(tree, 'activity', 'nope', z)).toBe(false)
+    }
+    expect(canMovePanel(tree, 'activity', 'workspace', 'tab')).toBe(false)
+    expect(movePanel(tree, 'activity', 'workspace', 'tab')).toBe(tree)
+    expect(canMovePanel(tree, 'workspace', 'activity', 'tab')).toBe(false)
+    expect(canMovePanel(tree, 'activity', 'tabbar', 'tab')).toBe(false)
+    expect(canMovePanel(tree, 'tabbar', 'activity', 'tab')).toBe(false)
+  })
+
+  it('treats dropping back onto the exact adjacent side as a no-op without losing sizing', () => {
+    const tree = cockpit()
+    // image (flex: 3) is already immediately left of clock (flex: 1) inside banner(row).
+    expect(canMovePanel(tree, 'image', 'clock', 'left')).toBe(false)
+    expect(movePanel(tree, 'image', 'clock', 'left')).toBe(tree)
+    expect(canMovePanel(tree, 'clock', 'image', 'right')).toBe(false)
+    expect(movePanel(tree, 'clock', 'image', 'right')).toBe(tree)
+    // Swapping to the opposite side is valid.
+    expect(canMovePanel(tree, 'clock', 'image', 'left')).toBe(true)
+    const swapped = movePanel(tree, 'clock', 'image', 'left')
+    const banner = findNode(swapped, 'banner')
+    expect(banner?.type === 'split' && banner.children.map((c) => c.id)).toEqual(['clock', 'image'])
+    expect(readFrame(swapped)).toEqual(swapped)
+  })
+
+  it('moves a split panel into another standalone panel as tabs, inheriting sizing', () => {
+    const tree = classicWithWidgets()
+    const before = panelIds(tree)
+    const next = movePanel(tree, 'sessions', 'activity', 'tab')
+    expect(panelIds(next)).toEqual(before)
+    expect(readFrame(next)).toEqual(next)
+
+    const activitySlot = findPanelSlot(next, 'activity')
+    const sessionsSlot = findPanelSlot(next, 'sessions')
+    expect(activitySlot?.parent?.type).toBe('tabs')
+    expect(activitySlot?.parent?.id).toBe(sessionsSlot?.parent?.id)
+    expect(activitySlot?.parent).toMatchObject({
+      type: 'tabs',
+      size: 320,
+      active: 'sessions'
+    })
+  })
+
+  it('moves a panel into an existing tabs group instead of nesting tabs', () => {
+    const tree = classicWithWidgets()
+    const next = movePanel(tree, 'activity', 'prs', 'tab')
+    expect(panelIds(next)).toEqual(panelIds(tree))
+    expect(readFrame(next)).toEqual(next)
+
+    const repo = findNode(next, 'repo')
+    expect(repo?.type).toBe('tabs')
+    if (repo?.type === 'tabs') {
+      expect(repo.active).toBe('activity')
+      expect(repo.children.map((c) => c.id)).toEqual([
+        'prs',
+        'activity',
+        'tasks',
+        'runs',
+        'commands'
+      ])
+    }
+  })
+
+  it('moves a tab out to split beside another panel, updating active tab and collapsing 1-tab groups', () => {
+    const tree = classicWithWidgets()
+    // Pull active 'prs' tab out of 4-tab 'repo' to the left of workspace.
+    const step1 = movePanel(tree, 'prs', 'workspace', 'left')
+    expect(panelIds(step1)).toEqual(panelIds(tree))
+    expect(readFrame(step1)).toEqual(step1)
+    expect(findNode(step1, 'repo')).toMatchObject({ type: 'tabs', active: 'tasks' })
+    const main = findNode(step1, 'main')
+    expect(main?.type === 'split' && main.children.map((c) => c.id)).toEqual([
+      'prs',
+      'workspace',
+      'sidebar'
+    ])
+
+    // Now test collapsing a 2-tab untitled group when one tab is dragged out to split right of the other.
+    const twoTab: FrameNode = readFrame({
+      type: 'split',
+      id: 'root',
+      direction: 'row',
+      children: [
+        panel('tabbar'),
+        panel('workspace'),
+        {
+          type: 'tabs',
+          id: 'pair',
+          size: 300,
+          active: 'prs',
+          children: [panel('prs'), panel('tasks')]
+        },
+        {
+          type: 'split',
+          id: 'widgets',
+          direction: 'column',
+          title: 'Widgets',
+          widgets: 'rest',
+          children: []
+        }
+      ]
+    })
+    const unTabbed = movePanel(twoTab, 'tasks', 'prs', 'right')
+    expect(findNode(unTabbed, 'pair')).toBeNull()
+    expect(panelIds(unTabbed)).toEqual(panelIds(twoTab))
+    expect(readFrame(unTabbed)).toEqual(unTabbed)
+    const rootChildren = unTabbed.type === 'split' ? unTabbed.children.map((c) => c.id) : []
+    expect(rootChildren).toEqual(['tabbar', 'workspace', 'prs', 'tasks', 'widgets'])
+  })
+
+  it('splits above/below/left/right around workspace safely without losing or duplicating it', () => {
+    const tree = classicWithWidgets()
+    const origIds = panelIds(tree)
+    for (const zone of ['left', 'right', 'top', 'bottom'] as const) {
+      const next = movePanel(tree, 'widget:hello', 'workspace', zone)
+      expect(panelIds(next)).toEqual(origIds)
+      expect(panels(next).filter((p) => p.panel === 'workspace')).toHaveLength(1)
+      expect(readFrame(next)).toEqual(next)
+      expect(normalizeFrame(next)).toEqual(next)
+    }
+  })
+
+  it('moves widgets out of widgets:rest across branches while keeping the widgets:rest anchor', () => {
+    let tree = classicWithWidgets()
+    const origIds = panelIds(tree)
+    tree = movePanel(tree, 'widget:hello', 'workspace', 'left')
+    tree = movePanel(tree, 'widget:stories', 'widget:hello', 'tab')
+    expect(panelIds(tree)).toEqual(origIds)
+    expect(findNode(tree, 'widgets')).toMatchObject({ widgets: 'rest', children: [] })
+    expect(findPanelSlot(tree, 'widget:hello')?.parent?.type).toBe('tabs')
+    expect(findPanelSlot(tree, 'widget:stories')?.parent?.id).toBe(
+      findPanelSlot(tree, 'widget:hello')?.parent?.id
+    )
+    expect(readFrame(tree)).toEqual(tree)
+  })
+
+  it('collapses emptied intermediate splits and unfolds collapsed panels on move', () => {
+    let tree = toggleCollapsed(cockpit(), 'monitor')
+    expect(findNode(tree, 'monitor')?.collapsed).toBe(true)
+    tree = movePanel(tree, 'monitor', 'workspace', 'left')
+    expect(findNode(tree, 'monitor')?.collapsed).toBeUndefined()
+    // Move clock out of banner(row) -> banner collapses down to image alone.
+    const next = movePanel(tree, 'clock', 'sessions', 'bottom')
+    expect(findNode(next, 'banner')).toBeNull()
+    expect(findNode(next, 'image')?.size).toBe(180)
+    expect(panelIds(next)).toEqual(panelIds(tree))
+    expect(readFrame(next)).toEqual(next)
+  })
+
+  it('preserves terminals:false on panels-only layouts across moves', () => {
+    let tree = panelsOnly()
+    const origIds = panelIds(tree)
+    tree = movePanel(tree, 'clock', 'activity', 'top')
+    tree = movePanel(tree, 'monitor', 'activity', 'tab')
+    expect(hasTerminals(tree)).toBe(false)
+    expect(panelIds(tree)).toEqual(origIds)
+    expect(readFrame(tree)).toEqual(tree)
+  })
+
+  it('does not mutate the input tree and stays within MAX_DEPTH', () => {
+    const tree = classicWithWidgets()
+    const snapshot = JSON.stringify(tree)
+    const next = movePanel(tree, 'activity', 'workspace', 'bottom')
+    expect(JSON.stringify(tree)).toBe(snapshot)
+    expect(next).not.toBe(tree)
+
+    // Construct a tree at depth 8 and confirm a move that would push depth to 9 is rejected.
+    let deep: FrameNode = {
+      type: 'split',
+      id: 'leaf-split',
+      direction: 'row',
+      title: 'L8',
+      children: [panel('clock'), panel('monitor')]
+    }
+    for (let i = 7; i >= 2; i--) {
+      deep = {
+        type: 'split',
+        id: `lvl-${String(i)}`,
+        direction: i % 2 === 0 ? 'column' : 'row',
+        title: `L${String(i)}`,
+        children: [deep]
+      }
+    }
+    const maxTree: FrameNode = {
+      type: 'split',
+      id: 'root',
+      direction: 'row',
+      children: [panel('tabbar'), panel('workspace'), panel('prs'), deep]
+    }
+    // Depth of clock is 8 (root=0, lvl-2=1 .. lvl-7=6, leaf-split=7, clock=8).
+    // Wrapping clock in a new column split would push clock to depth 9 -> rejected.
+    expect(canMovePanel(maxTree, 'prs', 'clock', 'top')).toBe(false)
+    expect(movePanel(maxTree, 'prs', 'clock', 'top')).toBe(maxTree)
+  })
+})
+
+describe('reorderTabInFrame', () => {
+  const classic = builtInLayout('classic') ?? readFrame(null)
+
+  it('reorders tabs forward and backward without mutating input', () => {
+    const snapshot = JSON.stringify(classic)
+    const forward = reorderTabInFrame(classic, 'repo', 'prs', 'runs')
+    expect(JSON.stringify(classic)).toBe(snapshot)
+    const r1 = findNode(forward, 'repo')
+    expect(r1?.type === 'tabs' && r1.children.map((c) => c.id)).toEqual([
+      'tasks',
+      'runs',
+      'prs',
+      'commands'
+    ])
+
+    const backward = reorderTabInFrame(forward, 'repo', 'commands', 'tasks')
+    const r2 = findNode(backward, 'repo')
+    expect(r2?.type === 'tabs' && r2.children.map((c) => c.id)).toEqual([
+      'commands',
+      'tasks',
+      'runs',
+      'prs'
+    ])
+  })
+
+  it('returns the same tree for no-ops or non-tabs targets', () => {
+    expect(reorderTabInFrame(classic, 'repo', 'prs', 'prs')).toBe(classic)
+    expect(reorderTabInFrame(classic, 'repo', 'prs', 'missing')).toBe(classic)
+    expect(reorderTabInFrame(classic, 'sidebar', 'sessions', 'activity')).toBe(classic)
+  })
+})
+
+describe('equalizeSplit', () => {
+  const split = (children: FrameNode[], direction: 'row' | 'column' = 'row'): FrameNode => ({
+    type: 'split',
+    id: 's',
+    direction,
+    children
+  })
+
+  it('equalizes two flexible neighbours to the average of their shares', () => {
+    const tree = split([panel('image', { flex: 3 }), panel('clock', { flex: 1 })])
+    const next = equalizeSplit(tree, 's', ['image', 'clock'])
+    expect(findNode(next, 'image')?.flex).toBe(2)
+    expect(findNode(next, 'clock')?.flex).toBe(2)
+  })
+
+  it('equalizes two fixed-size neighbours to the average pixel size', () => {
+    const tree = split([panel('activity', { size: 320 }), panel('clock', { size: 180 })], 'column')
+    const next = equalizeSplit(tree, 's', ['activity', 'clock'])
+    expect(findNode(next, 'activity')?.size).toBe(250)
+    expect(findNode(next, 'clock')?.size).toBe(250)
+  })
+
+  it('equalizes a fixed and a flexible neighbour into equal flex shares', () => {
+    const tree = split([panel('workspace'), panel('clock', { size: 500 })])
+    const next = equalizeSplit(tree, 's', ['workspace', 'clock'])
+    expect(findNode(next, 'workspace')?.flex).toBe(1)
+    expect(findNode(next, 'clock')?.flex).toBe(1)
+    expect(findNode(next, 'clock')?.size).toBeUndefined()
+  })
+
+  it('leaves auto-sized or collapsed neighbours unchanged', () => {
+    const autoTree = split([panel('image', { size: 180 }), panel('tabbar')], 'column')
+    expect(equalizeSplit(autoTree, 's', ['image', 'tabbar'])).toBe(autoTree)
+
+    const foldedTree = split(
+      [panel('activity', { size: 200, collapsed: true }), panel('clock', { size: 100 })],
+      'column'
+    )
+    expect(equalizeSplit(foldedTree, 's', ['activity', 'clock'])).toBe(foldedTree)
+  })
+
+  it('equalizes all resizable children when ids are omitted', () => {
+    const fixedOnly = split([
+      panel('clock', { size: 100 }),
+      panel('image', { size: 300 }),
+      panel('sessions')
+    ])
+    const eqFixed = equalizeSplit(fixedOnly, 's')
+    expect(findNode(eqFixed, 'clock')?.size).toBe(200)
+    expect(findNode(eqFixed, 'image')?.size).toBe(200)
+    expect(findNode(eqFixed, 'sessions')?.size).toBeUndefined()
+
+    const mixed = split([
+      panel('clock', { size: 100 }),
+      panel('workspace', { flex: 3 }),
+      panel('sessions')
+    ])
+    const eqMixed = equalizeSplit(mixed, 's')
+    expect(findNode(eqMixed, 'clock')?.size).toBeUndefined()
+    expect(findNode(eqMixed, 'clock')?.flex).toBe(1)
+    expect(findNode(eqMixed, 'workspace')?.flex).toBe(1)
+    expect(findNode(eqMixed, 'sessions')?.size).toBeUndefined()
   })
 })
