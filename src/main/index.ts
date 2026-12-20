@@ -95,7 +95,7 @@ import { copyCommand, remoteTarget } from './agents/remote'
 import { serveAssets } from './assets'
 import { BranchTracker } from './branches'
 import { ConfigStore } from './config'
-import { listDirs, processCwd, processCwdSync, resolveCwd } from './dirs'
+import { listDirs, processCwd, processCwdsSync, resolveCwd } from './dirs'
 import {
   arrange,
   diffCoverDisplays,
@@ -1029,8 +1029,11 @@ function setKids(active: boolean, from: CockpitWindow | null = null): void {
   windowsChanged()
   applyMenu()
   updateFocus()
-  // Run items wait while kids mode is on.
-  if (!active) runs?.poke()
+  // Run items and deferred update offers wait while kids mode is on.
+  if (!active) {
+    runs?.poke()
+    if (!quitting) updates?.nudge()
+  }
   if (target) send(target, IPC.kidsChanged, active)
 }
 
@@ -1069,24 +1072,41 @@ function persistSessionId(paneId: string): void {
 
 /** Record where each live pane's process is now, and its agent session id, for relaunch. */
 function captureCwds(only?: CockpitWindow): void {
-  const pids = ptys.pids()
-  const update = (n: LayoutNode): LayoutNode => {
-    if (n.type === 'split') return { ...n, children: n.children.map(update) }
-    const pid = pids.get(n.id)
-    // A remote pane's local process is ssh, wherever it started.
-    const cwd = pid === undefined || paneHost(n) ? null : processCwdSync(pid)
-    const live = isTerminalPane(n) ? agents.status(n.id)?.sessionId : null
-    const next: PaneNode = cwd ? { ...n, cwd: abbreviateHome(cwd) } : n
-    return live && validSessionId(live) ? { ...next, sessionId: live } : next
-  }
   const live = new Set(windows.filter((w) => w.shown && (!only || w === only)).map((w) => w.id))
   if (live.size === 0) return
+  const savedWindows = config.get().windows
+  const pids = ptys.pids()
+  const missingPids: number[] = []
+  const collectPids = (n: LayoutNode): void => {
+    if (n.type === 'split') {
+      for (const c of n.children) collectPids(c)
+      return
+    }
+    if (paneHost(n) || agents.activity.cwd(n.id)) return
+    const pid = pids.get(n.id)
+    if (pid !== undefined) missingPids.push(pid)
+  }
+  for (const s of savedWindows) {
+    if (!live.has(s.id)) continue
+    for (const t of s.tabs) collectPids(t.root)
+  }
+  const pidCwds = processCwdsSync(missingPids)
+  const update = (n: LayoutNode): LayoutNode => {
+    if (n.type === 'split') return { ...n, children: n.children.map(update) }
+    // A remote pane's local process is ssh, wherever it started.
+    let cwd: string | null = null
+    if (!paneHost(n)) {
+      const pid = pids.get(n.id)
+      cwd = agents.activity.cwd(n.id) ?? (pid === undefined ? null : (pidCwds.get(pid) ?? null))
+    }
+    const sessionId = isTerminalPane(n) ? agents.status(n.id)?.sessionId : null
+    const next: PaneNode = cwd ? { ...n, cwd: abbreviateHome(cwd) } : n
+    return sessionId && validSessionId(sessionId) ? { ...next, sessionId } : next
+  }
   config.setWindows(
-    config
-      .get()
-      .windows.map((s) =>
-        live.has(s.id) ? { ...s, tabs: s.tabs.map((t) => ({ ...t, root: update(t.root) })) } : s
-      )
+    savedWindows.map((s) =>
+      live.has(s.id) ? { ...s, tabs: s.tabs.map((t) => ({ ...t, root: update(t.root) })) } : s
+    )
   )
 }
 
@@ -1668,7 +1688,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.runsList, async (e): Promise<RunView[]> => {
     if (!trusted(e)) throw new Error('untrusted sender')
     if (!runs) return []
-    await runs.idle()
+    await runs.ready()
     return runs.list()
   })
   ipcMain.handle(IPC.runsStart, async (e, req: unknown): Promise<RunResult> => {

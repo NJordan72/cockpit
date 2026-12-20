@@ -1168,6 +1168,23 @@ button.label-row:hover .label-title {
   color: var(--green);
 }
 
+.toolbar-plan.rejected {
+  color: var(--muted);
+}
+
+.toolbar-plan.rejected .toolbar-plan-mark {
+  color: var(--danger);
+}
+
+.toolbar-plan-badge {
+  padding: 0 4px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+  font-size: 10px;
+  line-height: 15px;
+}
+
 .toolbar-plan-count {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -2599,6 +2616,13 @@ button.icon:hover,
 
 .plan-status.proposed {
   color: var(--yellow);
+}
+
+.plan-status.rejected {
+  padding: 1px 6px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
 }
 
 .plan-when {

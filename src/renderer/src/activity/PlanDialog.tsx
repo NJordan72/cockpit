@@ -28,15 +28,18 @@ export function pickPlan(plans: AgentPlan[], chosen: string | null): AgentPlan |
   return (chosen === null ? undefined : plans.find((p) => planKey(p) === chosen)) ?? plans[0]
 }
 
-/** "Approved", "14:05 · 2 rounds", and the longer form for a tooltip. */
+/** "Approved", "Rejected", or "Proposed", plus "14:05 · 2 rounds" and tooltip. */
 export function planStatus(plan: AgentPlan): { label: string; when: string; title: string } {
-  const label = plan.status === 'approved' ? 'Approved' : 'Proposed'
+  const label =
+    plan.status === 'approved' ? 'Approved' : plan.status === 'rejected' ? 'Rejected' : 'Proposed'
   const rounds = plan.rounds > 1 ? ` · ${String(plan.rounds)} rounds` : ''
   const proposed = new Date(plan.proposed).toLocaleString()
   const title =
     plan.status === 'approved'
       ? `Proposed ${proposed}\nApproved ${new Date(plan.at).toLocaleString()}`
-      : `Proposed ${proposed}${plan.rounds > 1 ? `\nLast proposed ${new Date(plan.at).toLocaleString()}` : ''}\nNot approved (yet)`
+      : plan.status === 'rejected'
+        ? `Proposed ${proposed}\nRejected ${new Date(plan.at).toLocaleString()}`
+        : `Proposed ${proposed}${plan.rounds > 1 ? `\nLast proposed ${new Date(plan.at).toLocaleString()}` : ''}\nNot approved (yet)`
   return { label, when: formatClock(plan.at) + rounds, title }
 }
 
@@ -84,7 +87,7 @@ async function choosePlan(
   const chosen = await window.cockpit.menu(
     plans.map((p, i) => ({
       id: String(i),
-      label: `${p.title || 'Untitled plan'} · ${p.status === 'approved' ? 'approved' : 'proposed'} ${formatClock(p.at)}`,
+      label: `${p.title || 'Untitled plan'} · ${p.status} ${formatClock(p.at)}`,
       checked: p === current
     }))
   )
