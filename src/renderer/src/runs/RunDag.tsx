@@ -1,7 +1,7 @@
 import { useId, useMemo } from 'react'
 import type { ItemState, RunItem } from '@shared/runs'
 import { layoutDag } from './dag'
-import { itemDot, phaseLabel } from './model'
+import { itemDot, phaseLabel, rebaseBadge } from './model'
 
 interface Props {
   items: readonly RunItem[]
@@ -57,10 +57,27 @@ export function RunDag({ items, states, onSelect, onContextMenu }: Props): React
           const s = states?.[node.id]
           const phase = s ? s.phase : 'draft'
           const dot = s ? itemDot(s) : 'idle'
+          const badge = s ? rebaseBadge(s) : null
           const interactive = Boolean(onSelect ?? onContextMenu)
           const tip = s
-            ? `${node.id}: ${node.title} (${phaseLabel(s)}${s.pr ? ` · #${String(s.pr.number)}` : ''})`
+            ? `${node.id}: ${node.title} (${phaseLabel(s)}${s.pr ? ` · #${String(s.pr.number)}` : ''}${badge ? ` · ${badge.title}` : ''})`
             : `${node.id}: ${node.title}${node.external ? ' (outside the run)' : ''}`
+          const badgeColor =
+            badge?.status === 'conflict'
+              ? 'var(--danger)'
+              : badge?.status === 'rebasing'
+                ? 'var(--yellow)'
+                : badge?.status === 'rebased'
+                  ? 'var(--green)'
+                  : undefined
+          const badgeChar =
+            badge?.status === 'conflict'
+              ? '!'
+              : badge?.status === 'rebasing'
+                ? '↻'
+                : badge?.status === 'rebased'
+                  ? '✓'
+                  : null
           return (
             <g
               key={node.id}
@@ -77,11 +94,27 @@ export function RunDag({ items, states, onSelect, onContextMenu }: Props): React
               }
             >
               <title>{tip}</title>
-              <rect width={node.width} height={node.height} rx={5} ry={5} />
+              <rect
+                width={node.width}
+                height={node.height}
+                rx={5}
+                ry={5}
+                style={badge?.status === 'conflict' ? { stroke: 'var(--danger)' } : undefined}
+              />
               <circle cx={10} cy={12} r={3.5} className={`run-dag-dot ${dot}`} />
               <text x={19} y={15} className="run-dag-id">
-                {clip(node.id, 15)}
+                {clip(node.id, badgeChar ? 12 : 15)}
               </text>
+              {badgeChar && badgeColor && (
+                <text
+                  x={node.width - 10}
+                  y={15}
+                  textAnchor="middle"
+                  style={{ fill: badgeColor, fontSize: 10, fontWeight: 700 }}
+                >
+                  {badgeChar}
+                </text>
+              )}
               <text x={8} y={29} className="run-dag-title">
                 {clip(node.title, 19)}
               </text>

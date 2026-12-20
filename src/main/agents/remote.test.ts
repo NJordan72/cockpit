@@ -8,7 +8,9 @@ import { agentLaunch, shQuote } from './launch'
 import {
   copyCommand,
   inlineHookCommand,
+  listSshHosts,
   machineName,
+  parseSshConfig,
   remoteClaudeSettings,
   remoteCommand,
   remoteDir,
@@ -309,5 +311,120 @@ describe('remote Claude settings', () => {
     const p = remoteSocketPath('0b6f2a54-5d0e-4a8c-9d3e-2f1a7c6b5e4d')
     expect(p).toBe('/tmp/cockpit-0b6f2a54-5d0e-4a8c-9d3e-2f1a7c6b5e4d.sock')
     expect(Buffer.byteLength(p)).toBeLessThan(104)
+  })
+})
+
+describe('parseSshConfig', () => {
+  it('extracts concrete Host aliases, HostName, User, and Port while filtering wildcards and Match blocks', () => {
+    const config = `
+      # Leading comment
+      Host devbox
+        HostName 10.0.1.5
+        User nick
+        Port 2222
+
+      HOST web-1 web-2 *.staging node-? !web-bad -flag
+        hostname=192.168.1.20
+        user = "deploy"
+        port = 22
+
+      Match host prod-*
+        User match-user
+        HostName should-not-leak.example.com
+
+      Host *
+        ServerAliveInterval 60
+        User wildcard-user
+
+      Host devbox
+        HostName 10.9.9.9
+        User overwritten-ignored
+
+      Host bare-box
+    `
+    expect(parseSshConfig(config)).toEqual([
+      { alias: 'devbox', hostName: '10.0.1.5', user: 'nick', port: 2222 },
+      { alias: 'web-1', hostName: '192.168.1.20', user: 'deploy', port: 22 },
+      { alias: 'web-2', hostName: '192.168.1.20', user: 'deploy', port: 22 },
+      { alias: 'bare-box' }
+    ])
+  })
+
+  it('deduplicates repeated Host blocks using first-value-wins and fills missing fields', () => {
+    const config = `
+      Host gpu
+        HostName gpu.internal
+
+      Host gpu
+        HostName ignored.internal
+        User ml
+        Port 99999
+    `
+    expect(parseSshConfig(config)).toEqual([{ alias: 'gpu', hostName: 'gpu.internal', user: 'ml' }])
+  })
+})
+
+describe('listSshHosts', () => {
+  it('resolves Include globs in lexical order and protects against direct, mutual, and symlink cycles', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-ssh-'))
+    try {
+      const sshDir = path.join(tmp, '.ssh')
+      const confD = path.join(sshDir, 'config.d')
+      const nested = path.join(sshDir, 'nested')
+      fs.mkdirSync(confD, { recursive: true })
+      fs.mkdirSync(nested, { recursive: true })
+
+      // Main config includes a glob, a missing path, a directory, and itself (self-cycle).
+      fs.writeFileSync(
+        path.join(sshDir, 'config'),
+        [
+          'Include config.d/*.conf missing.conf config.d',
+          'Include config',
+          'Host main-box',
+          '  HostName 10.0.0.1',
+          '  User alice',
+          'Host box-a',
+          '  User should-not-override'
+        ].join('\n')
+      )
+      fs.writeFileSync(
+        path.join(confD, '01-first.conf'),
+        [
+          'Host box-a',
+          '  HostName a.example.com',
+          '  User first',
+          'Include nested/cycle-a.conf'
+        ].join('\n')
+      )
+      fs.writeFileSync(
+        path.join(confD, '02-second.conf'),
+        ['Host box-b *.ignored', '  HostName b.example.com'].join('\n')
+      )
+      // Mutual include cycle: cycle-a -> cycle-b -> cycle-a + symlink back to config.
+      fs.writeFileSync(
+        path.join(nested, 'cycle-a.conf'),
+        ['Host cycle-1', '  User c1', 'Include nested/cycle-b.conf'].join('\n')
+      )
+      fs.writeFileSync(
+        path.join(nested, 'cycle-b.conf'),
+        ['Host cycle-2', '  User c2', 'Include nested/cycle-a.conf nested/link-config'].join('\n')
+      )
+      fs.symlinkSync(path.join(sshDir, 'config'), path.join(nested, 'link-config'))
+
+      expect(await listSshHosts(sshDir)).toEqual([
+        { alias: 'box-a', hostName: 'a.example.com', user: 'first' },
+        { alias: 'cycle-1', user: 'c1' },
+        { alias: 'cycle-2', user: 'c2' },
+        { alias: 'box-b', hostName: 'b.example.com' },
+        { alias: 'main-box', hostName: '10.0.0.1', user: 'alice' }
+      ])
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('returns an empty list when the ssh config directory or file does not exist', async () => {
+    const missing = path.join(os.tmpdir(), `cockpit-no-ssh-${String(Date.now())}`)
+    expect(await listSshHosts(missing)).toEqual([])
   })
 })

@@ -7,8 +7,20 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { PrChecks } from '@shared/prs'
 import {
+  buildCleanupBadges,
+  classifyWorktreeOrigin,
+  cleanupCandidateId,
+  isProtectedBranch,
   isRepoPath,
+  NON_COCKPIT_IDLE_MS,
+  pathContains,
   worktreeName,
+  type CleanupApplyResult,
+  type CleanupCandidate,
+  type CleanupItemResult,
+  type CleanupListOptions,
+  type CleanupReason,
+  type CleanupSelection,
   type NewTask,
   type NewTaskResult,
   type RepoSetupSuggestion,
@@ -17,7 +29,8 @@ import {
   type TaskPr
 } from '@shared/tasks'
 import { shQuote } from './agents/launch'
-import { parseStatus, runGit, type GitRun } from './git'
+import { activeProcessCwds as readActiveProcessCwds } from './dirs'
+import { gitRevParse, gitWorktreePrune, parseStatus, runGit, type GitRun } from './git'
 import { abbreviateHome, expandHome } from './paths'
 import { gh as runGh, review, rollup } from './prs'
 
@@ -27,6 +40,8 @@ export interface Worktree {
   /** Without refs/heads/; null when detached. */
   branch: string | null
   bare: boolean
+  /** True when git reports the worktree directory is missing/prunable. */
+  prunable?: boolean
 }
 
 /** `git worktree list --porcelain -z` output. The main checkout comes first. */
@@ -43,6 +58,8 @@ export function parseWorktrees(out: string): Worktree[] {
       cur.branch = field.slice('branch '.length).replace(/^refs\/heads\//, '')
     } else if (cur && field === 'bare') {
       cur.bare = true
+    } else if (cur && (field === 'prunable' || field.startsWith('prunable '))) {
+      cur.prunable = true
     }
   }
   return list
@@ -244,6 +261,115 @@ export interface TaskStoreOptions {
   prMaxAgeMs?: number
   /** For tests. */
   gh?: Gh
+  /** Active OS process cwds for non-Cockpit worktree safety; defaults to `lsof -d cwd`. */
+  activeProcessCwds?: () => Promise<ReadonlySet<string>>
+}
+
+interface VerifiedCleanup {
+  repoAbs: string
+  kind: CleanupCandidate['kind']
+  pathAbs: string | null
+  branch: string | null
+  headOid: string | null
+  reason: CleanupReason
+}
+
+async function normalizePathSet(dirs: Iterable<string>): Promise<string[]> {
+  const out = new Set<string>()
+  for (const raw of dirs) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const abs = path.resolve(expandHome(trimmed))
+    out.add(abs)
+    const real = await fs.realpath(abs).catch(() => null)
+    if (real) out.add(real)
+  }
+  return [...out]
+}
+
+async function worktreeLastTouchedMs(wtAbs: string): Promise<number> {
+  const dirStat = await fs.stat(wtAbs).catch(() => null)
+  let latest = dirStat?.mtimeMs ?? 0
+  const dotGitPath = path.join(wtAbs, '.git')
+  const dotGitText = await fs.readFile(dotGitPath, 'utf8').catch(() => '')
+  const match = /^gitdir:\s*(.+)$/m.exec(dotGitText)
+  if (match?.[1]) {
+    const gitDir = path.resolve(wtAbs, match[1].trim())
+    for (const file of ['HEAD', 'index']) {
+      const st = await fs.stat(path.join(gitDir, file)).catch(() => null)
+      if (st && st.mtimeMs > latest) latest = st.mtimeMs
+    }
+  }
+  return latest
+}
+
+async function isAncestor(cwd: string, commit: string, ancestorOf: string): Promise<boolean> {
+  return (await git(cwd, ['merge-base', '--is-ancestor', commit, ancestorOf])).code === 0
+}
+
+/**
+ * True when `oid` lies on `ref`'s first-parent spine (e.g. a freshly branched
+ * task that never added commits of its own, even if `ref` later advanced).
+ * False for side-branch commits merged into `ref` via a merge commit.
+ */
+async function isOnFirstParent(
+  cwd: string,
+  oid: string,
+  ref: string,
+  refHeadOid: string | null
+): Promise<boolean> {
+  if (refHeadOid && oid === refHeadOid) return true
+  const r = await git(cwd, ['rev-list', '--first-parent', '--parents', `${oid}..${ref}`])
+  if (r.code !== 0) return false
+  const lines = r.stdout.trim().split('\n').filter(Boolean)
+  const oldest = lines.at(-1)
+  if (!oldest) return true
+  const [, firstParent] = oldest.split(' ')
+  return firstParent === oid
+}
+
+async function countUnpushed(cwd: string, oid: string): Promise<number | null> {
+  const r = await git(cwd, ['rev-list', '--count', oid, '--not', '--remotes'])
+  if (r.code !== 0) return null
+  const n = Number(r.stdout.trim())
+  return Number.isFinite(n) && n >= 0 ? n : null
+}
+
+async function listLocalBranches(mainAbs: string): Promise<{ branch: string; oid: string }[]> {
+  const r = await git(mainAbs, [
+    'for-each-ref',
+    '--format=%(refname:short)%00%(objectname)',
+    'refs/heads'
+  ])
+  if (r.code !== 0) return []
+  const out: { branch: string; oid: string }[] = []
+  for (const line of r.stdout.split('\n')) {
+    if (!line) continue
+    const [branch = '', oid = ''] = line.split('\0')
+    if (branch && oid) out.push({ branch, oid })
+  }
+  return out
+}
+
+async function fetchBranchPr(cwd: string, branch: string, gh: Gh): Promise<TaskPr | null> {
+  const r = await gh(cwd, [
+    'pr',
+    'list',
+    '--head',
+    branch,
+    '--state',
+    'all',
+    '--limit',
+    '1',
+    '--json',
+    PR_FIELDS
+  ])
+  if (!('out' in r)) return null
+  try {
+    return parseTaskPr(JSON.parse(r.out))
+  } catch {
+    return null
+  }
 }
 
 interface PrEntry {
@@ -268,6 +394,8 @@ export class TaskStore {
   private readonly lookups = new Map<string, Promise<void>>()
   /** Setup commands waiting for their worktree's first terminal, by absolute path. */
   private readonly setups = new Map<string, string>()
+  /** Verified candidates from the last `listCleanupCandidates` scan, for TOCTOU checks. */
+  private verifiedCleanup = new Map<string, VerifiedCleanup>()
   private chain: Promise<unknown> = Promise.resolve()
   private realDir: string | null = null
   private scannedAt = 0
@@ -416,13 +544,550 @@ export class TaskStore {
       if (r.code !== 0)
         return { ok: false, error: firstLine(r.stderr) || 'git worktree remove failed' }
       if (opts.deleteBranch && task.branch) await git(main, ['branch', '-D', task.branch])
-      await git(main, ['worktree', 'prune'])
+      await gitWorktreePrune(main)
       // The repository's folder, once its last task is gone.
       await fs.rmdir(path.dirname(abs)).catch(() => undefined)
       this.prs.delete(abs)
       this.setups.delete(abs)
       await this.scan()
       return { ok: true }
+    })
+  }
+
+  /**
+   * Scans known task repositories (plus `repos` and any git repos under
+   * `opts.projectsDir`) for safe cleanup candidates:
+   *  (a) clean, merged non-main worktrees (Cockpit, .claude/worktrees, or external/temp),
+   *  (b) stale/prunable worktree metadata whose checkout folders are gone, and
+   *  (c) merged local branches not checked out in any worktree and not the default branch.
+   * Never suggests dirty worktrees, unpushed commits, default/main branches,
+   * remote branches, worktrees with an active Cockpit pane, or non-Cockpit
+   * worktrees that are recently touched or hold an active OS process.
+   */
+  async listCleanupCandidates(
+    repos: readonly string[] = [],
+    activeCwds: readonly string[] = [],
+    opts: CleanupListOptions = {}
+  ): Promise<CleanupCandidate[]> {
+    await this.serial(() => this.scan())
+    const root = await this.root()
+    const now = opts.now ?? Date.now()
+    const minIdleMs = opts.minNonCockpitIdleMs ?? NON_COCKPIT_IDLE_MS
+    const gh = this.opts.gh ?? runGh
+
+    const repoDirs = new Set<string>()
+    for (const t of this.tasks) repoDirs.add(t.repo)
+    for (const r of repos) if (r.trim()) repoDirs.add(r)
+    if (opts.projectsDir?.trim()) {
+      const projRoot = expandHome(opts.projectsDir.trim())
+      for (const name of await readdir(projRoot)) {
+        repoDirs.add(path.join(projRoot, name))
+      }
+    }
+
+    const canonicalRepos = new Set<string>()
+    for (const dir of repoDirs) {
+      const main = await mainCheckout(dir)
+      if (!main.ok) continue
+      const real = await fs.realpath(main.path).catch(() => path.resolve(main.path))
+      canonicalRepos.add(real)
+    }
+
+    const activeAbs = await normalizePathSet(activeCwds)
+    let externalAbs: string[] | null = null
+    const getExternalCwds = async (): Promise<string[]> => {
+      if (externalAbs !== null) return externalAbs
+      const readExternal = this.opts.activeProcessCwds ?? readActiveProcessCwds
+      const raw = await readExternal().catch(() => new Set<string>())
+      externalAbs = await normalizePathSet(raw)
+      return externalAbs
+    }
+
+    const candidates: CleanupCandidate[] = []
+    const verified = new Map<string, VerifiedCleanup>()
+
+    for (const mainAbs of [...canonicalRepos].sort()) {
+      const repoAbbr = abbreviateHome(mainAbs)
+      const list = await git(mainAbs, ['worktree', 'list', '--porcelain', '-z'])
+      if (list.code !== 0) continue
+      const worktrees = parseWorktrees(list.stdout)
+      const mainWt = worktrees[0]
+      if (!mainWt || mainWt.bare) continue
+
+      const remote = await pickRemote(mainAbs)
+      const defRef = await baseRef(mainAbs, remote)
+      const defBranchName =
+        defRef && remote ? defRef.slice(remote.length + 1) : (mainWt.branch ?? null)
+      const defHeadOid = defRef ? await gitRevParse(mainAbs, `refs/remotes/${defRef}`) : null
+
+      const checkedOutBranches = new Set<string>()
+      for (const w of worktrees) {
+        if (w.branch) checkedOutBranches.add(w.branch)
+      }
+
+      const prCache = new Map<string, TaskPr | null>()
+      for (const [wtPath, entry] of this.prs.entries()) {
+        if (
+          entry.pr &&
+          this.tasks.some((t) => expandHome(t.path) === wtPath && t.repo === repoAbbr)
+        ) {
+          prCache.set(entry.branch, entry.pr)
+        }
+      }
+      const lookupPr = async (cwd: string, branch: string): Promise<TaskPr | null> => {
+        if (prCache.has(branch)) return prCache.get(branch) ?? null
+        if (!remote) return null
+        const pr = await fetchBranchPr(cwd, branch, gh)
+        prCache.set(branch, pr)
+        return pr
+      }
+
+      // (a) & (b) Non-main worktrees and prunable worktree metadata.
+      for (const w of worktrees.slice(1)) {
+        if (w.bare) continue
+        const folderExists = await exists(w.path)
+        if (!folderExists) {
+          const wtAbbr = abbreviateHome(w.path)
+          const id = cleanupCandidateId('prunable-worktree', repoAbbr, wtAbbr)
+          const origin = classifyWorktreeOrigin(w.path, root, mainAbs)
+          candidates.push({
+            id,
+            kind: 'prunable-worktree',
+            repo: repoAbbr,
+            path: wtAbbr,
+            branch: w.branch,
+            deleteBranch: false,
+            origin,
+            reason: 'missing-dir',
+            pr: null,
+            recommended: true,
+            badges: buildCleanupBadges({
+              kind: 'prunable-worktree',
+              origin,
+              reason: 'missing-dir'
+            })
+          })
+          verified.set(id, {
+            repoAbs: mainAbs,
+            kind: 'prunable-worktree',
+            pathAbs: path.resolve(w.path),
+            branch: w.branch,
+            headOid: w.head,
+            reason: 'missing-dir'
+          })
+          continue
+        }
+        if (w.prunable) continue
+
+        const wtAbs = await fs.realpath(w.path).catch(() => path.resolve(w.path))
+        if (wtAbs === mainAbs) continue
+        if (activeAbs.some((cwd) => pathContains(wtAbs, cwd))) continue
+
+        const status = await git(wtAbs, [
+          'status',
+          '--porcelain=v2',
+          '--branch',
+          '-z',
+          '--untracked-files=normal'
+        ])
+        if (status.code !== 0 || parseStatus(status.stdout).changed > 0) continue
+
+        const origin = classifyWorktreeOrigin(wtAbs, root, mainAbs)
+        const mtimeMs = await worktreeLastTouchedMs(wtAbs)
+        if (origin !== 'cockpit') {
+          const ext = await getExternalCwds()
+          if (ext.some((cwd) => pathContains(wtAbs, cwd))) continue
+          if (now - mtimeMs < minIdleMs) continue
+        }
+
+        if (w.branch && isProtectedBranch(w.branch, defBranchName, mainWt.branch)) continue
+        const headOid = (await gitRevParse(wtAbs, 'HEAD')) ?? w.head
+        if (!headOid || !remote) continue
+
+        const unpushed = await countUnpushed(wtAbs, headOid)
+        let reason: CleanupReason | null = null
+        let mergedPr: TaskPr | null = null
+
+        const cachedPr = w.branch ? (prCache.get(w.branch) ?? null) : null
+        if (cachedPr?.state === 'merged' && (await headInPr(wtAbs, headOid, cachedPr))) {
+          reason = 'pr-merged'
+          mergedPr = cachedPr
+        } else if (defRef && unpushed === 0 && (await isAncestor(mainAbs, headOid, defRef))) {
+          // A newly created Cockpit task starts on origin/<default>'s first-parent
+          // spine with 0 commits of its own; keep it until it's idle even if default advances.
+          const freshlyBranchedCockpit =
+            origin === 'cockpit' &&
+            now - mtimeMs < minIdleMs &&
+            (await isOnFirstParent(mainAbs, headOid, defRef, defHeadOid))
+          if (!freshlyBranchedCockpit) {
+            reason = 'in-default'
+          }
+        }
+        if (!reason && w.branch) {
+          const pr = await lookupPr(wtAbs, w.branch)
+          if (pr?.state === 'merged' && (await headInPr(wtAbs, headOid, pr))) {
+            reason = 'pr-merged'
+            mergedPr = pr
+          }
+        }
+        if (!reason) continue
+
+        const deleteBranch =
+          w.branch !== null && !isProtectedBranch(w.branch, defBranchName, mainWt.branch)
+        const wtAbbr = abbreviateHome(wtAbs)
+        const id = cleanupCandidateId('worktree', repoAbbr, wtAbbr)
+        candidates.push({
+          id,
+          kind: 'worktree',
+          repo: repoAbbr,
+          path: wtAbbr,
+          branch: w.branch,
+          deleteBranch,
+          origin,
+          reason,
+          pr: mergedPr
+            ? { number: mergedPr.number, title: mergedPr.title, url: mergedPr.url }
+            : null,
+          mtimeMs,
+          recommended: true,
+          badges: buildCleanupBadges({
+            kind: 'worktree',
+            origin,
+            reason,
+            pr: mergedPr,
+            defaultBranch: defBranchName,
+            deleteBranch
+          })
+        })
+        verified.set(id, {
+          repoAbs: mainAbs,
+          kind: 'worktree',
+          pathAbs: wtAbs,
+          branch: w.branch,
+          headOid,
+          reason
+        })
+      }
+
+      // (c) Merged local branches not checked out in any worktree and not the default branch.
+      if (!remote) continue
+      const localBranches = await listLocalBranches(mainAbs)
+      const needsPrCheck: { branch: string; oid: string }[] = []
+
+      for (const { branch, oid } of localBranches) {
+        if (checkedOutBranches.has(branch)) continue
+        if (isProtectedBranch(branch, defBranchName, mainWt.branch)) continue
+        const unpushed = await countUnpushed(mainAbs, oid)
+        if (defRef && unpushed === 0 && (await isAncestor(mainAbs, oid, defRef))) {
+          const id = cleanupCandidateId('branch', repoAbbr, branch)
+          candidates.push({
+            id,
+            kind: 'branch',
+            repo: repoAbbr,
+            path: null,
+            branch,
+            deleteBranch: true,
+            reason: 'in-default',
+            pr: null,
+            recommended: true,
+            badges: buildCleanupBadges({
+              kind: 'branch',
+              reason: 'in-default',
+              defaultBranch: defBranchName
+            })
+          })
+          verified.set(id, {
+            repoAbs: mainAbs,
+            kind: 'branch',
+            pathAbs: null,
+            branch,
+            headOid: oid,
+            reason: 'in-default'
+          })
+        } else {
+          needsPrCheck.push({ branch, oid })
+        }
+      }
+
+      // Query gh for non-ancestor branches (e.g., squash-merged PRs) with bounded concurrency.
+      const queue = [...needsPrCheck]
+      const worker = async (): Promise<void> => {
+        for (let next = queue.shift(); next; next = queue.shift()) {
+          const pr = await lookupPr(mainAbs, next.branch)
+          if (pr?.state !== 'merged') continue
+          if (!(await headInPr(mainAbs, next.oid, pr))) continue
+          const id = cleanupCandidateId('branch', repoAbbr, next.branch)
+          candidates.push({
+            id,
+            kind: 'branch',
+            repo: repoAbbr,
+            path: null,
+            branch: next.branch,
+            deleteBranch: true,
+            reason: 'pr-merged',
+            pr: { number: pr.number, title: pr.title, url: pr.url },
+            recommended: true,
+            badges: buildCleanupBadges({
+              kind: 'branch',
+              reason: 'pr-merged',
+              pr,
+              defaultBranch: defBranchName
+            })
+          })
+          verified.set(id, {
+            repoAbs: mainAbs,
+            kind: 'branch',
+            pathAbs: null,
+            branch: next.branch,
+            headOid: next.oid,
+            reason: 'pr-merged'
+          })
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(GH_PARALLEL, queue.length) }, worker))
+    }
+
+    const kindRank: Record<CleanupCandidate['kind'], number> = {
+      'prunable-worktree': 0,
+      worktree: 1,
+      branch: 2
+    }
+    candidates.sort(
+      (a, b) =>
+        a.repo.localeCompare(b.repo) ||
+        kindRank[a.kind] - kindRank[b.kind] ||
+        (a.branch ?? a.path ?? '').localeCompare(b.branch ?? b.path ?? '')
+    )
+    this.verifiedCleanup = verified
+    return candidates
+  }
+
+  /**
+   * Safely removes the user-selected worktrees, prunable metadata, and merged
+   * local branches, re-verifying cleanliness, active pane safety, default
+   * branch protection, and unchanged HEADs immediately before each removal.
+   * Never uses `git worktree remove --force` and never deletes remote branches.
+   */
+  cleanUpCandidates(
+    selected: readonly CleanupSelection[],
+    activeCwds: readonly string[] = []
+  ): Promise<CleanupApplyResult> {
+    return this.serial(async (): Promise<CleanupApplyResult> => {
+      const root = await this.root()
+      const gh = this.opts.gh ?? runGh
+      const activeAbs = await normalizePathSet(activeCwds)
+      let externalAbs: string[] | null = null
+      const getExternalCwds = async (): Promise<string[]> => {
+        if (externalAbs !== null) return externalAbs
+        const readExternal = this.opts.activeProcessCwds ?? readActiveProcessCwds
+        const raw = await readExternal().catch(() => new Set<string>())
+        externalAbs = await normalizePathSet(raw)
+        return externalAbs
+      }
+      const order: Record<CleanupSelection['kind'], number> = {
+        'prunable-worktree': 0,
+        worktree: 1,
+        branch: 2
+      }
+      const ordered = [...selected].sort((a, b) => order[a.kind] - order[b.kind])
+      const results: CleanupItemResult[] = []
+      const prunedRepos = new Set<string>()
+      const touchedRepos = new Set<string>()
+
+      for (const item of ordered) {
+        const fail = (error: string): void => {
+          results.push({ id: item.id, ok: false, error })
+        }
+        const found = await mainCheckout(item.repo)
+        if (!found.ok) {
+          fail(found.error)
+          continue
+        }
+        const mainAbs = await fs.realpath(found.path).catch(() => path.resolve(found.path))
+        const list = await git(mainAbs, ['worktree', 'list', '--porcelain', '-z'])
+        if (list.code !== 0) {
+          fail('Could not list repository worktrees')
+          continue
+        }
+        const worktrees = parseWorktrees(list.stdout)
+        const mainWt = worktrees[0]
+        if (!mainWt || mainWt.bare) {
+          fail('Invalid repository checkout')
+          continue
+        }
+        const remote = await pickRemote(mainAbs)
+        const defRef = await baseRef(mainAbs, remote)
+        const defBranchName =
+          defRef && remote ? defRef.slice(remote.length + 1) : (mainWt.branch ?? null)
+        const verified = this.verifiedCleanup.get(item.id)
+
+        if (item.kind === 'prunable-worktree') {
+          if (!item.path) {
+            fail('Missing worktree path')
+            continue
+          }
+          const wtAbs = path.resolve(expandHome(item.path))
+          if (await exists(wtAbs)) {
+            fail('Worktree folder still exists on disk')
+            continue
+          }
+          const r = await gitWorktreePrune(mainAbs)
+          if (r.code !== 0) {
+            fail(firstLine(r.stderr) || 'git worktree prune failed')
+            continue
+          }
+          prunedRepos.add(mainAbs)
+          touchedRepos.add(mainAbs)
+          this.verifiedCleanup.delete(item.id)
+          results.push({ id: item.id, ok: true })
+          continue
+        }
+
+        if (item.kind === 'worktree') {
+          if (!item.path) {
+            fail('Missing worktree path')
+            continue
+          }
+          const resolved = path.resolve(expandHome(item.path))
+          const wtAbs = await fs.realpath(resolved).catch(() => resolved)
+          if (wtAbs === mainAbs) {
+            fail('Cannot remove the main checkout')
+            continue
+          }
+          const wtEntry = worktrees.slice(1).find((w) => {
+            return path.resolve(w.path) === wtAbs || path.resolve(w.path) === resolved
+          })
+          if (!wtEntry) {
+            fail('Worktree is no longer registered')
+            continue
+          }
+          if (activeAbs.some((cwd) => pathContains(wtAbs, cwd))) {
+            fail('Worktree has an active terminal')
+            continue
+          }
+          if (classifyWorktreeOrigin(wtAbs, root, mainAbs) !== 'cockpit') {
+            const ext = await getExternalCwds()
+            if (ext.some((cwd) => pathContains(wtAbs, cwd))) {
+              fail('Worktree has an active process')
+              continue
+            }
+          }
+          if (
+            (item.branch && wtEntry.branch !== item.branch) ||
+            (verified?.branch && wtEntry.branch !== verified.branch)
+          ) {
+            fail('Worktree branch changed since scan')
+            continue
+          }
+          const status = await git(wtAbs, [
+            'status',
+            '--porcelain=v2',
+            '--branch',
+            '-z',
+            '--untracked-files=normal'
+          ])
+          if (status.code !== 0 || parseStatus(status.stdout).changed > 0) {
+            fail('Worktree has uncommitted changes')
+            continue
+          }
+          const headOid = await gitRevParse(wtAbs, 'HEAD')
+          if (!headOid) {
+            fail('Could not read worktree HEAD')
+            continue
+          }
+          if (verified?.headOid && headOid !== verified.headOid) {
+            fail('Worktree HEAD changed since scan')
+            continue
+          }
+          if (!verified) {
+            // Direct invocation without prior scan: still enforce merged/unpushed safety.
+            const unpushed = remote ? await countUnpushed(wtAbs, headOid) : null
+            const inDef =
+              defRef !== null && unpushed === 0 && (await isAncestor(mainAbs, headOid, defRef))
+            let mergedPrOk = false
+            if (!inDef && wtEntry.branch && remote) {
+              const pr = await fetchBranchPr(wtAbs, wtEntry.branch, gh)
+              mergedPrOk = pr?.state === 'merged' && (await headInPr(wtAbs, headOid, pr))
+            }
+            if (!inDef && !mergedPrOk) {
+              fail('Worktree has unmerged or unpushed commits')
+              continue
+            }
+          }
+
+          const removed = await git(mainAbs, ['worktree', 'remove', wtAbs], ADD_MS)
+          if (removed.code !== 0) {
+            fail(firstLine(removed.stderr) || 'git worktree remove failed')
+            continue
+          }
+          const branchToDelete = item.deleteBranch ? wtEntry.branch : null
+          if (branchToDelete && !isProtectedBranch(branchToDelete, defBranchName, mainWt.branch)) {
+            await git(mainAbs, ['branch', '-D', branchToDelete])
+          }
+          if (pathContains(root, wtAbs)) {
+            await fs.rmdir(path.dirname(wtAbs)).catch(() => undefined)
+          }
+          this.prs.delete(wtAbs)
+          this.setups.delete(wtAbs)
+          this.verifiedCleanup.delete(item.id)
+          touchedRepos.add(mainAbs)
+          results.push({ id: item.id, ok: true })
+          continue
+        }
+
+        // kind === 'branch'
+        const branch = item.branch?.trim() ?? ''
+        if (!branch) {
+          fail('Missing branch name')
+          continue
+        }
+        if (isProtectedBranch(branch, defBranchName, mainWt.branch)) {
+          fail('Cannot delete the default branch')
+          continue
+        }
+        if (worktrees.some((w) => w.branch === branch)) {
+          fail(`Branch ${branch} is checked out in a worktree`)
+          continue
+        }
+        const currentOid = await gitRevParse(mainAbs, `refs/heads/${branch}`)
+        if (!currentOid) {
+          fail(`Branch ${branch} does not exist`)
+          continue
+        }
+        if (verified?.headOid && currentOid !== verified.headOid) {
+          fail(`Branch ${branch} changed since scan`)
+          continue
+        }
+        if (!verified) {
+          const unpushed = remote ? await countUnpushed(mainAbs, currentOid) : null
+          const inDef =
+            defRef !== null && unpushed === 0 && (await isAncestor(mainAbs, currentOid, defRef))
+          let mergedPrOk = false
+          if (!inDef && remote) {
+            const pr = await fetchBranchPr(mainAbs, branch, gh)
+            mergedPrOk = pr?.state === 'merged' && (await headInPr(mainAbs, currentOid, pr))
+          }
+          if (!inDef && !mergedPrOk) {
+            fail(`Branch ${branch} has unmerged or unpushed commits`)
+            continue
+          }
+        }
+        const del = await git(mainAbs, ['branch', '-D', branch])
+        if (del.code !== 0) {
+          fail(firstLine(del.stderr) || `git branch -D ${branch} failed`)
+          continue
+        }
+        this.verifiedCleanup.delete(item.id)
+        touchedRepos.add(mainAbs)
+        results.push({ id: item.id, ok: true })
+      }
+
+      for (const mainAbs of touchedRepos) {
+        if (!prunedRepos.has(mainAbs)) await gitWorktreePrune(mainAbs)
+      }
+      await this.scan()
+      const removed = results.filter((r) => r.ok).length
+      return { removed, failed: results.length - removed, results }
     })
   }
 

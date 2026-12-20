@@ -4,7 +4,12 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
-import { mergedAndClean, type RepoTaskSettings, type TaskInfo } from '@shared/tasks'
+import {
+  mergedAndClean,
+  NON_COCKPIT_IDLE_MS,
+  type RepoTaskSettings,
+  type TaskInfo
+} from '@shared/tasks'
 import {
   defaultBranch,
   detectRepoSetup,
@@ -35,12 +40,17 @@ let repo: string
 let settings: Record<string, RepoTaskSettings>
 let changes: TaskInfo[][]
 
-const store = (gh?: ConstructorParameters<typeof TaskStore>[0]['gh']): TaskStore =>
+const store = (
+  gh?: ConstructorParameters<typeof TaskStore>[0]['gh'],
+  extra: Partial<ConstructorParameters<typeof TaskStore>[0]> = {}
+): TaskStore =>
   new TaskStore({
     dir: path.join(tmp, 'worktrees'),
     settings: (r) => settings[r],
     onChange: (t) => changes.push(t),
-    gh: gh ?? (() => Promise.resolve({ out: '[]' }))
+    gh: gh ?? (() => Promise.resolve({ out: '[]' })),
+    activeProcessCwds: () => Promise.resolve(new Set()),
+    ...extra
   })
 
 beforeEach(() => {
@@ -496,4 +506,352 @@ describe('detectRepoSetup', () => {
       setup: 'bun install'
     })
   })
+})
+
+describe('TaskStore guided cleanup (#50)', () => {
+  it('discovers clean merged worktrees (Cockpit, .claude/worktrees, external), prunable metadata, and merged local branches while enforcing every safety guard', async () => {
+    const mergedPrs = new Map<string, { number: number; head: string }>()
+    const externalActive = new Set<string>()
+    const tasks = store(
+      (_cwd, args) => {
+        const idx = args.indexOf('--head')
+        const branch = idx >= 0 ? args[idx + 1] : ''
+        const found = branch ? mergedPrs.get(branch) : undefined
+        if (!found) return Promise.resolve({ out: '[]' })
+        return Promise.resolve({
+          out: JSON.stringify([
+            {
+              number: found.number,
+              title: `PR ${String(found.number)}`,
+              url: `https://github.com/o/r/pull/${String(found.number)}`,
+              state: 'MERGED',
+              isDraft: false,
+              headRefOid: found.head,
+              baseRefName: 'main'
+            }
+          ])
+        })
+      },
+      { activeProcessCwds: () => Promise.resolve(externalActive) }
+    )
+
+    // 1. Clean squash-merged Cockpit worktree -> ELIGIBLE.
+    const ckMerged = await tasks.create({ repo, branch: 'feat/ck-merged' })
+    if (!ckMerged.ok) throw new Error(ckMerged.error)
+    commit(ckMerged.path, 'ck.txt', 'ck\n')
+    const ckHead = git(ckMerged.path, 'rev-parse', 'HEAD')
+    mergedPrs.set('feat/ck-merged', { number: 101, head: ckHead })
+
+    // 2. Dirty Cockpit worktree (even with merged PR!) -> MUST BE SKIPPED.
+    const ckDirty = await tasks.create({ repo, branch: 'feat/ck-dirty' })
+    if (!ckDirty.ok) throw new Error(ckDirty.error)
+    commit(ckDirty.path, 'dirty.txt', 'd\n')
+    mergedPrs.set('feat/ck-dirty', { number: 102, head: git(ckDirty.path, 'rev-parse', 'HEAD') })
+    fs.writeFileSync(path.join(ckDirty.path, 'uncommitted.txt'), 'wip\n')
+
+    // 3. Cockpit worktree with active Cockpit pane -> MUST BE SKIPPED.
+    const ckActive = await tasks.create({ repo, branch: 'feat/ck-active' })
+    if (!ckActive.ok) throw new Error(ckActive.error)
+    commit(ckActive.path, 'act.txt', 'act\n')
+    mergedPrs.set('feat/ck-active', { number: 103, head: git(ckActive.path, 'rev-parse', 'HEAD') })
+
+    // 4. Cockpit worktree with extra unpushed commit newer than merged PR -> MUST BE SKIPPED.
+    const ckAhead = await tasks.create({ repo, branch: 'feat/ck-ahead' })
+    if (!ckAhead.ok) throw new Error(ckAhead.error)
+    commit(ckAhead.path, 'ahead1.txt', '1\n')
+    mergedPrs.set('feat/ck-ahead', { number: 104, head: git(ckAhead.path, 'rev-parse', 'HEAD') })
+    commit(ckAhead.path, 'ahead2.txt', '2\n')
+
+    // 5. Brand-new Cockpit worktree at origin/main with no PR -> MUST BE SKIPPED.
+    const ckFresh = await tasks.create({ repo, branch: 'feat/ck-fresh' })
+    if (!ckFresh.ok) throw new Error(ckFresh.error)
+
+    // 6. Non-Cockpit .claude/worktrees worktree merged into origin/main -> ELIGIBLE only when idle & no external process!
+    const claudeWt = path.join(repo, '.claude', 'worktrees', 'agent-done')
+    fs.mkdirSync(path.dirname(claudeWt), { recursive: true })
+    git(repo, 'worktree', 'add', '-q', '-b', 'feat/claude-done', claudeWt, 'origin/main')
+    commit(claudeWt, 'claude.txt', 'done\n')
+    git(claudeWt, 'push', '-q', 'origin', 'feat/claude-done')
+    // Merge feat/claude-done into origin/main with a merge commit.
+    const merger = path.join(tmp, 'merger')
+    git(tmp, 'clone', '-q', origin, merger)
+    git(merger, 'merge', '--no-ff', '-qm', 'merge claude', 'origin/feat/claude-done')
+    git(merger, 'push', '-q', 'origin', 'main')
+
+    // 7. Non-Cockpit temp worktree with an active external OS process -> MUST BE SKIPPED.
+    const extBusyWt = path.join(tmp, 'scratch-busy')
+    git(repo, 'worktree', 'add', '-q', '-b', 'feat/ext-busy', extBusyWt, 'origin/main')
+    git(repo, 'fetch', '-q', 'origin')
+    externalActive.add(path.join(extBusyWt, 'nested'))
+
+    // 8. Non-Cockpit temp worktree merged & clean & idle -> ELIGIBLE.
+    const extDoneWt = path.join(tmp, 'scratch-done')
+    git(repo, 'worktree', 'add', '-q', '-b', 'feat/ext-done', extDoneWt, 'feat/claude-done')
+
+    // 9. Prunable worktree whose folder was deleted -> ELIGIBLE.
+    const goneWt = path.join(tmp, 'wt-vanished')
+    git(repo, 'worktree', 'add', '-q', '-b', 'feat/vanished', goneWt, 'origin/main')
+    fs.rmSync(goneWt, { recursive: true, force: true })
+
+    // 10. Local branches (not checked out):
+    //   a) merged via merge commit into origin/main -> ELIGIBLE (in-default)
+    git(repo, 'branch', 'feat/branch-in-main', 'origin/feat/claude-done')
+    //   b) squash-merged PR -> ELIGIBLE (pr-merged)
+    git(repo, 'checkout', '-qb', 'feat/branch-squashed', 'origin/main')
+    commit(repo, 'sq.txt', 'sq\n')
+    const sqHead = git(repo, 'rev-parse', 'HEAD')
+    mergedPrs.set('feat/branch-squashed', { number: 105, head: sqHead })
+    //   c) local branch with unpushed commit beyond merged PR -> MUST BE SKIPPED
+    git(repo, 'checkout', '-qb', 'feat/branch-unpushed', 'origin/main')
+    commit(repo, 'up1.txt', '1\n')
+    mergedPrs.set('feat/branch-unpushed', { number: 106, head: git(repo, 'rev-parse', 'HEAD') })
+    commit(repo, 'up2.txt', '2\n')
+    //   d) local branch with unpushed commit & no PR -> MUST BE SKIPPED
+    git(repo, 'checkout', '-qb', 'feat/branch-wip', 'origin/main')
+    commit(repo, 'wip.txt', 'wip\n')
+    git(repo, 'checkout', '-q', 'main')
+
+    // First scan at "now": non-Cockpit worktrees were just created, so they are skipped!
+    const activeCockpit = [path.join(ckActive.path, 'sub')]
+    const freshScan = await tasks.listCleanupCandidates([repo], activeCockpit, { now: Date.now() })
+    expect(freshScan.map((c) => [c.kind, c.branch])).toEqual([
+      ['prunable-worktree', 'feat/vanished'],
+      ['worktree', 'feat/ck-merged'],
+      ['branch', 'feat/branch-in-main'],
+      ['branch', 'feat/branch-squashed']
+    ])
+
+    // Scan after NON_COCKPIT_IDLE_MS has elapsed: idle Claude, external, and abandoned empty Cockpit worktrees now appear!
+    const later = Date.now() + NON_COCKPIT_IDLE_MS + 60_000
+    const idleScan = await tasks.listCleanupCandidates([repo], activeCockpit, { now: later })
+    const summary = idleScan.map((c) => [c.kind, c.branch, c.origin ?? null, c.reason])
+    expect(summary).toEqual([
+      ['prunable-worktree', 'feat/vanished', 'external', 'missing-dir'],
+      ['worktree', 'feat/ck-fresh', 'cockpit', 'in-default'],
+      ['worktree', 'feat/ck-merged', 'cockpit', 'pr-merged'],
+      ['worktree', 'feat/claude-done', 'claude', 'in-default'],
+      ['worktree', 'feat/ext-done', 'external', 'in-default'],
+      ['branch', 'feat/branch-in-main', null, 'in-default'],
+      ['branch', 'feat/branch-squashed', null, 'pr-merged']
+    ])
+    // Never includes dirty, active, unpushed, main, or external-process-busy items.
+    const names = idleScan.map((c) => c.branch)
+    for (const kept of [
+      'main',
+      'feat/ck-dirty',
+      'feat/ck-active',
+      'feat/ck-ahead',
+      'feat/ext-busy',
+      'feat/branch-unpushed',
+      'feat/branch-wip'
+    ]) {
+      expect(names).not.toContain(kept)
+    }
+
+    // Apply cleanup on all discovered candidates!
+    const applied = await tasks.cleanUpCandidates(
+      idleScan.map((c) => ({
+        id: c.id,
+        kind: c.kind,
+        repo: c.repo,
+        path: c.path,
+        branch: c.branch,
+        deleteBranch: c.deleteBranch
+      })),
+      activeCockpit
+    )
+    expect(applied.removed).toBe(7)
+    expect(applied.failed).toBe(0)
+    // Removed worktrees & local branches are gone.
+    expect(fs.existsSync(ckMerged.path)).toBe(false)
+    expect(fs.existsSync(claudeWt)).toBe(false)
+    expect(fs.existsSync(extDoneWt)).toBe(false)
+    expect(git(repo, 'worktree', 'list', '--porcelain')).not.toContain(goneWt)
+    expect(git(repo, 'branch', '--list', 'feat/ck-merged')).toBe('')
+    expect(git(repo, 'branch', '--list', 'feat/claude-done')).toBe('')
+    expect(git(repo, 'branch', '--list', 'feat/branch-in-main')).toBe('')
+    expect(git(repo, 'branch', '--list', 'feat/branch-squashed')).toBe('')
+    // Remote branches on origin are NEVER deleted!
+    expect(git(origin, 'branch', '--list', 'feat/claude-done')).toContain('feat/claude-done')
+    // Protected & skipped items remain completely intact.
+    expect(git(repo, 'branch', '--list', 'main')).toContain('main')
+    expect(git(repo, 'branch', '--list', 'feat/branch-unpushed')).toContain('feat/branch-unpushed')
+    expect(git(repo, 'branch', '--list', 'feat/branch-wip')).toContain('feat/branch-wip')
+    expect(fs.existsSync(ckDirty.path)).toBe(true)
+    expect(fs.existsSync(ckActive.path)).toBe(true)
+    expect(fs.existsSync(extBusyWt)).toBe(true)
+  }, 30_000)
+
+  it('discovers repos under configured projectsDir and refuses TOCTOU/forged unsafe cleanup requests', async () => {
+    // Second repo under projectsDir that has no Cockpit tasks.
+    const projectsDir = path.join(tmp, 'dev')
+    const secondOrigin = path.join(tmp, 'second-origin.git')
+    const secondRepo = path.join(projectsDir, 'second')
+    const seed2 = path.join(tmp, 'seed2')
+    fs.mkdirSync(seed2)
+    git(seed2, 'init', '-q', '-b', 'main')
+    commit(seed2, 's.txt', 's\n')
+    git(tmp, 'init', '-q', '--bare', '-b', 'main', secondOrigin)
+    git(seed2, 'push', '-q', secondOrigin, 'main')
+    git(tmp, 'clone', '-q', secondOrigin, secondRepo)
+    git(secondRepo, 'branch', 'feat/merged-in-second', 'origin/main')
+
+    const tasks = store()
+    // Create a clean merged Cockpit task, then make it dirty AFTER scan (TOCTOU test).
+    const wt = await tasks.create({ repo, branch: 'feat/toctou' })
+    if (!wt.ok) throw new Error(wt.error)
+    commit(wt.path, 't.txt', 't\n')
+    git(wt.path, 'push', '-q', 'origin', 'feat/toctou')
+    const merger = path.join(tmp, 'merger2')
+    git(tmp, 'clone', '-q', origin, merger)
+    git(merger, 'merge', '--no-ff', '-qm', 'merge toctou', 'origin/feat/toctou')
+    git(merger, 'push', '-q', 'origin', 'main')
+    git(repo, 'fetch', '-q', 'origin')
+
+    const found = await tasks.listCleanupCandidates([], [], { projectsDir })
+    expect(found.map((c) => [c.repo, c.kind, c.branch])).toEqual([
+      [repo, 'worktree', 'feat/toctou'],
+      [secondRepo, 'branch', 'feat/merged-in-second']
+    ])
+
+    // Mutate worktree to be dirty AFTER scan!
+    fs.writeFileSync(path.join(wt.path, 'new-edit.txt'), 'dont lose me\n')
+    const wtCandidate = found.find((c) => c.branch === 'feat/toctou')
+    if (!wtCandidate) throw new Error('missing wtCandidate')
+    const forgedMainBranch = {
+      id: 'forged-main',
+      kind: 'branch' as const,
+      repo,
+      path: null,
+      branch: 'main',
+      deleteBranch: true
+    }
+    const forgedMainCheckout = {
+      id: 'forged-checkout',
+      kind: 'worktree' as const,
+      repo,
+      path: repo,
+      branch: 'main',
+      deleteBranch: false
+    }
+    // Create an unpushed branch and attempt direct deletion without listing it.
+    git(repo, 'checkout', '-qb', 'feat/unmerged-direct', 'origin/main')
+    commit(repo, 'u.txt', 'u\n')
+    git(repo, 'checkout', '-q', 'main')
+    const forgedUnmerged = {
+      id: 'forged-unmerged',
+      kind: 'branch' as const,
+      repo,
+      path: null,
+      branch: 'feat/unmerged-direct',
+      deleteBranch: true
+    }
+
+    const res = await tasks.cleanUpCandidates([
+      {
+        id: wtCandidate.id,
+        kind: wtCandidate.kind,
+        repo: wtCandidate.repo,
+        path: wtCandidate.path,
+        branch: wtCandidate.branch,
+        deleteBranch: wtCandidate.deleteBranch
+      },
+      forgedMainBranch,
+      forgedMainCheckout,
+      forgedUnmerged
+    ])
+    expect(res.removed).toBe(0)
+    expect(res.failed).toBe(4)
+    expect(res.results.map((r) => r.error)).toEqual([
+      'Worktree has uncommitted changes',
+      'Cannot remove the main checkout',
+      'Cannot delete the default branch',
+      'Branch feat/unmerged-direct has unmerged or unpushed commits'
+    ])
+    expect(fs.readFileSync(path.join(wt.path, 'new-edit.txt'), 'utf8')).toBe('dont lose me\n')
+    expect(git(repo, 'branch', '--list', 'main')).toContain('main')
+    expect(git(repo, 'branch', '--list', 'feat/unmerged-direct')).toContain('feat/unmerged-direct')
+  }, 30_000)
+
+  it('re-checks external process occupancy and rejects worktree branch mismatches during cleanUpCandidates', async () => {
+    const externalActive = new Set<string>()
+    const tasks = store(undefined, {
+      activeProcessCwds: () => Promise.resolve(externalActive)
+    })
+
+    // 1. Clean merged external worktree, then an external process enters it AFTER scan.
+    const extWt = path.join(tmp, 'ext-toctou')
+    git(repo, 'worktree', 'add', '-q', '-b', 'feat/ext-toctou', extWt, 'origin/main')
+    commit(extWt, 'ext.txt', 'e\n')
+    git(extWt, 'push', '-q', 'origin', 'feat/ext-toctou')
+    const merger = path.join(tmp, 'merger3')
+    git(tmp, 'clone', '-q', origin, merger)
+    git(merger, 'merge', '--no-ff', '-qm', 'merge ext', 'origin/feat/ext-toctou')
+    git(merger, 'push', '-q', 'origin', 'main')
+    git(repo, 'fetch', '-q', 'origin')
+
+    // 2. Clean merged Cockpit worktree whose checked-out branch switches AFTER scan.
+    const swWt = await tasks.create({ repo, branch: 'feat/switched' })
+    if (!swWt.ok) throw new Error(swWt.error)
+    commit(swWt.path, 'sw.txt', 'sw\n')
+    git(swWt.path, 'push', '-q', 'origin', 'feat/switched')
+    git(merger, 'fetch', '-q', 'origin')
+    git(merger, 'merge', '--no-ff', '-qm', 'merge sw', 'origin/feat/switched')
+    git(merger, 'push', '-q', 'origin', 'main')
+    git(repo, 'fetch', '-q', 'origin')
+
+    // Create an unmerged branch to ensure a mismatched/switched branch is never deleted.
+    git(repo, 'branch', 'feat/keep-me', 'origin/main')
+
+    const later = Date.now() + NON_COCKPIT_IDLE_MS + 60_000
+    const found = await tasks.listCleanupCandidates([repo], [], { now: later })
+    const extCandidate = found.find((c) => c.branch === 'feat/ext-toctou')
+    const swCandidate = found.find((c) => c.branch === 'feat/switched')
+    if (!extCandidate || !swCandidate) throw new Error('expected cleanup candidates')
+
+    // External process enters extWt AFTER scan!
+    externalActive.add(path.join(extWt, 'sub'))
+    // swWt switches to feat/keep-me AFTER scan!
+    git(swWt.path, 'checkout', '-q', 'feat/keep-me')
+
+    const res = await tasks.cleanUpCandidates([
+      {
+        id: extCandidate.id,
+        kind: extCandidate.kind,
+        repo: extCandidate.repo,
+        path: extCandidate.path,
+        branch: extCandidate.branch,
+        deleteBranch: true
+      },
+      {
+        id: swCandidate.id,
+        kind: swCandidate.kind,
+        repo: swCandidate.repo,
+        path: swCandidate.path,
+        branch: swCandidate.branch,
+        deleteBranch: true
+      },
+      // Also verify caller-supplied branch mismatch on a direct call is rejected.
+      {
+        id: 'direct-mismatch',
+        kind: 'worktree',
+        repo,
+        path: swWt.path,
+        branch: 'feat/switched',
+        deleteBranch: true
+      }
+    ])
+
+    expect(res.removed).toBe(0)
+    expect(res.failed).toBe(3)
+    expect(res.results.map((r) => r.error)).toEqual([
+      'Worktree has an active process',
+      'Worktree branch changed since scan',
+      'Worktree branch changed since scan'
+    ])
+    expect(fs.existsSync(extWt)).toBe(true)
+    expect(fs.existsSync(swWt.path)).toBe(true)
+    expect(git(repo, 'branch', '--list', 'feat/keep-me')).toContain('feat/keep-me')
+    expect(git(repo, 'branch', '--list', 'feat/switched')).toContain('feat/switched')
+  }, 30_000)
 })

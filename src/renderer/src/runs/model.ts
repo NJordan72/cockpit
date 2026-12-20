@@ -12,6 +12,9 @@ import { prChip } from '../tasks/model'
 
 /** The status dot's class: the agent's status while the item works, else its phase. */
 export function itemDot(s: ItemState): string {
+  if (s.rebase?.status === 'conflict' && (s.phase === 'working' || s.phase === 'review')) {
+    return 'stuck'
+  }
   switch (s.phase) {
     case 'working':
       return s.agent ?? 'exited'
@@ -23,6 +26,59 @@ export function itemDot(s: ItemState): string {
       return 'stuck'
     default:
       return 'idle'
+  }
+}
+
+export interface RebaseBadge {
+  status: 'rebasing' | 'rebased' | 'conflict'
+  label: string
+  tone: 'pending' | 'passing' | 'failing'
+  title: string
+}
+
+/** Compact badge describing stacked-branch rebase state, when applicable. */
+export function rebaseBadge(s: ItemState): RebaseBadge | null {
+  const r = s.rebase
+  if (!r || s.phase === 'done' || s.phase === 'waiting' || s.phase === 'ready') return null
+  const target = r.onto ?? 'default branch'
+  switch (r.status) {
+    case 'rebasing':
+      return {
+        status: 'rebasing',
+        label: 'Rebasing…',
+        tone: 'pending',
+        title: `Rebasing stacked branch onto ${target}`
+      }
+    case 'rebased':
+      return {
+        status: 'rebased',
+        label: 'Rebased',
+        tone: 'passing',
+        title: `Rebased onto ${target}`
+      }
+    case 'conflict':
+      return {
+        status: 'conflict',
+        label: 'Rebase conflict',
+        tone: 'failing',
+        title: r.error
+          ? `Rebase onto ${target} conflicted and was aborted: ${r.error}`
+          : `Rebase onto ${target} conflicted and was aborted (worktree left clean)`
+      }
+  }
+}
+
+function rebaseNote(s: ItemState): string | null {
+  const r = s.rebase
+  if (!r) return null
+  const target = r.onto ?? 'default branch'
+  switch (r.status) {
+    case 'rebasing':
+      return `rebasing onto ${target}`
+    case 'rebased':
+      return `rebased onto ${target}`
+    case 'conflict':
+      return `rebase conflict onto ${target} (aborted; rebase manually)`
   }
 }
 
@@ -79,14 +135,23 @@ function itemPhaseMeta(item: RunItemView, run: Pick<RunView, 'mode' | 'paused'>)
         ? `Starts${where} when the run resumes`
         : `Starts${where} when a slot frees up`
     }
-    case 'working':
-      return s.agent ? (AGENT_NOTE[s.agent] ?? 'Agent idle') : 'No agent running. Click to resume'
+    case 'working': {
+      const parts = [
+        s.agent ? (AGENT_NOTE[s.agent] ?? 'Agent idle') : 'No agent running. Click to resume'
+      ]
+      const reb = rebaseNote(s)
+      if (reb) parts.push(reb)
+      else if (s.baseMerged) parts.push('the branch under it merged, so rebase it')
+      return parts.join(' · ')
+    }
     case 'review': {
-      if (!s.pr) return 'In review'
+      const reb = rebaseNote(s)
+      if (!s.pr) return reb ? `In review · ${reb}` : 'In review'
       const parts = [prChip(s.pr)]
       if (s.mergedInto) parts.push(`merged into ${s.mergedInto}, which isn't done`)
       else if (run.mode === 'stack' && s.pr.base) parts.push(`into ${s.pr.base}`)
-      if (s.baseMerged) parts.push('the branch under it merged, so rebase it')
+      if (reb) parts.push(reb)
+      else if (s.baseMerged) parts.push('the branch under it merged, so rebase it')
       if (s.ciFix && s.pr.checks === 'failing') {
         parts.push(`CI auto-fix ${String(s.ciFix.attempts)}/${String(MAX_CI_FIX_ATTEMPTS)}`)
       }

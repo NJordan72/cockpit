@@ -8,8 +8,15 @@
 // `ssh -R`, and the hooks are passed inline to --settings, each one calling
 // curl itself. A server that refuses the forward still runs the agent, and
 // Claude's OSC 7501 reports (see programStatus.ts) keep its status.
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { validHost, type SshHostEntry } from '@shared/config'
+import { expandHome } from '../paths'
 import { CLAUDE_HOOK_EVENTS } from './events'
 import { shQuote } from './launch'
+
+export type { SshHostEntry }
 
 /**
  * Where the forwarded socket goes on the remote machine. sshd won't bind
@@ -192,4 +199,241 @@ export function remoteCommand(o: RemoteCommandOptions): string {
     args.push('-o', 'ExitOnForwardFailure=no', '-R', `${o.forward.remote}:${o.forward.local}`)
   args.push('--', o.host, remote)
   return args.map(shQuote).join(' ')
+}
+
+const MAX_INCLUDE_DEPTH = 10
+const MAX_INCLUDE_FILES = 100
+const MAX_SSH_CONFIG_BYTES = 1024 * 1024
+
+/** Splits an ssh_config directive line into `[keyword, ...args]`, handling `=` and quotes. */
+function tokenizeSshLine(line: string): string[] {
+  const trimmed = line.trim()
+  if (!trimmed || trimmed.startsWith('#')) return []
+  const tokens: string[] = []
+  let i = 0
+  const n = trimmed.length
+  while (i < n) {
+    while (i < n && (trimmed[i] === ' ' || trimmed[i] === '\t')) i++
+    if (i >= n) break
+    // OpenSSH allows a single `=` separator after the keyword (`HostName=10.0.0.1` or `User = nick`).
+    if (tokens.length === 1 && trimmed[i] === '=') {
+      i++
+      continue
+    }
+    let tok = ''
+    if (trimmed[i] === '"') {
+      i++
+      while (i < n && trimmed[i] !== '"') {
+        tok += trimmed.charAt(i)
+        i++
+      }
+      if (i < n && trimmed[i] === '"') i++
+    } else {
+      while (
+        i < n &&
+        trimmed[i] !== ' ' &&
+        trimmed[i] !== '\t' &&
+        !(tokens.length === 0 && trimmed[i] === '=')
+      ) {
+        tok += trimmed.charAt(i)
+        i++
+      }
+      if (tokens.length === 0 && trimmed[i] === '=') i++
+    }
+    if (tok) tokens.push(tok)
+  }
+  return tokens
+}
+
+function isConcreteSshAlias(pattern: string): boolean {
+  if (!pattern || pattern.startsWith('!')) return false
+  if (pattern.includes('*') || pattern.includes('?')) return false
+  return validHost(pattern)
+}
+
+interface ParsedSshAction {
+  kind: 'host' | 'match' | 'option' | 'include'
+  values: string[]
+  key?: 'hostname' | 'user' | 'port'
+  value?: string
+}
+
+function parseSshActions(text: string): ParsedSshAction[] {
+  const actions: ParsedSshAction[] = []
+  for (const rawLine of text.split(/\r?\n/)) {
+    const tokens = tokenizeSshLine(rawLine)
+    if (tokens.length < 2) continue
+    const keyword = (tokens[0] ?? '').toLowerCase()
+    const rest = tokens.slice(1)
+    if (keyword === 'host') {
+      actions.push({ kind: 'host', values: rest })
+    } else if (keyword === 'match') {
+      actions.push({ kind: 'match', values: rest })
+    } else if (keyword === 'include') {
+      actions.push({ kind: 'include', values: rest })
+    } else if (keyword === 'hostname' || keyword === 'user' || keyword === 'port') {
+      const value = rest[0]
+      if (value) actions.push({ kind: 'option', values: rest, key: keyword, value })
+    }
+  }
+  return actions
+}
+
+interface SshAccumulator {
+  entries: Map<string, SshHostEntry>
+  active: string[]
+}
+
+function applySshAction(acc: SshAccumulator, action: ParsedSshAction): void {
+  if (action.kind === 'host') {
+    const concrete = action.values.filter(isConcreteSshAlias)
+    acc.active = concrete
+    for (const alias of concrete) {
+      if (!acc.entries.has(alias)) acc.entries.set(alias, { alias })
+    }
+    return
+  }
+  if (action.kind === 'match') {
+    acc.active = []
+    return
+  }
+  if (action.kind === 'option' && action.key && action.value) {
+    for (const alias of acc.active) {
+      const entry = acc.entries.get(alias)
+      if (!entry) continue
+      if (action.key === 'hostname' && entry.hostName === undefined) {
+        entry.hostName = action.value
+      } else if (action.key === 'user' && entry.user === undefined) {
+        entry.user = action.value
+      } else if (action.key === 'port' && entry.port === undefined) {
+        const port = Number(action.value)
+        if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+          entry.port = port
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Parses an OpenSSH client config (`~/.ssh/config`) string into concrete Host
+ * entries, filtering out wildcard and negated patterns (`*`, `?`, `!`),
+ * ignoring `Match` blocks, extracting `HostName`, `User`, and `Port`, and
+ * deduplicating aliases with first-value-wins semantics.
+ */
+export function parseSshConfig(text: string): SshHostEntry[] {
+  const acc: SshAccumulator = { entries: new Map(), active: [] }
+  for (const action of parseSshActions(text)) {
+    if (action.kind !== 'include') applySshAction(acc, action)
+  }
+  return [...acc.entries.values()]
+}
+
+function globSegmentToRegex(segment: string): RegExp {
+  let pattern = '^'
+  for (const ch of segment) {
+    if (ch === '*') pattern += '.*'
+    else if (ch === '?') pattern += '.'
+    else pattern += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+  }
+  return new RegExp(`${pattern}$`)
+}
+
+/** Expands simple `*` / `?` glob segments into sorted matching file paths. */
+async function expandIncludePattern(pattern: string, sshDir: string): Promise<string[]> {
+  const expanded = pattern.startsWith('~/') || pattern === '~' ? expandHome(pattern) : pattern
+  const resolved = path.isAbsolute(expanded)
+    ? path.normalize(expanded)
+    : path.resolve(sshDir, expanded)
+
+  if (!resolved.includes('*') && !resolved.includes('?')) {
+    const st = await fs.stat(resolved).catch(() => null)
+    return st?.isFile() ? [resolved] : []
+  }
+
+  const parsed = path.parse(resolved)
+  const rel = resolved.slice(parsed.root.length)
+  const segments = rel.split(path.sep).filter(Boolean)
+  let current = [parsed.root]
+
+  for (const seg of segments) {
+    const next: string[] = []
+    if (!seg.includes('*') && !seg.includes('?')) {
+      for (const base of current) {
+        const candidate = path.join(base, seg)
+        const st = await fs.stat(candidate).catch(() => null)
+        if (st) next.push(candidate)
+      }
+    } else {
+      const re = globSegmentToRegex(seg)
+      for (const base of current) {
+        const entries = await fs.readdir(base).catch(() => [])
+        const matched = entries.filter((name) => re.test(name)).sort()
+        for (const name of matched) next.push(path.join(base, name))
+      }
+    }
+    current = next
+    if (current.length === 0) break
+  }
+
+  const files: string[] = []
+  for (const p of current) {
+    const st = await fs.stat(p).catch(() => null)
+    if (st?.isFile()) files.push(p)
+  }
+  return files
+}
+
+/**
+ * Reads `~/.ssh/config` (or `<sshDir>/config`) and resolves `Include`
+ * directives with cycle, depth, and file-count protection. Returns concrete,
+ * deduplicated SSH host entries in encounter order (empty list if missing).
+ */
+export async function listSshHosts(
+  sshDir = path.join(os.homedir(), '.ssh')
+): Promise<SshHostEntry[]> {
+  const rootDir = path.resolve(expandHome(sshDir))
+  const mainConfig = path.join(rootDir, 'config')
+  const acc: SshAccumulator = { entries: new Map(), active: [] }
+  const stack = new Set<string>()
+  const visited = new Set<string>()
+  let filesRead = 0
+
+  const readFileRecursive = async (filePath: string, depth: number): Promise<void> => {
+    if (depth > MAX_INCLUDE_DEPTH || filesRead >= MAX_INCLUDE_FILES) return
+    const st = await fs.stat(filePath).catch(() => null)
+    if (!st?.isFile() || st.size > MAX_SSH_CONFIG_BYTES) return
+    const canonical = await fs.realpath(filePath).catch(() => path.resolve(filePath))
+    if (stack.has(canonical) || visited.has(canonical)) return
+
+    stack.add(canonical)
+    visited.add(canonical)
+    filesRead++
+    try {
+      const text = await fs.readFile(canonical, 'utf8')
+      for (const action of parseSshActions(text)) {
+        if (action.kind === 'include') {
+          // Include directives in OpenSSH apply at top-level (resetting active block after included files).
+          const savedActive = acc.active
+          acc.active = []
+          for (const pat of action.values) {
+            const matched = await expandIncludePattern(pat, rootDir)
+            for (const inc of matched) {
+              await readFileRecursive(inc, depth + 1)
+            }
+          }
+          acc.active = savedActive
+        } else {
+          applySshAction(acc, action)
+        }
+      }
+    } catch {
+      // Ignore unreadable files cleanly.
+    } finally {
+      stack.delete(canonical)
+    }
+  }
+
+  await readFileRecursive(mainConfig, 0)
+  return [...acc.entries.values()]
 }

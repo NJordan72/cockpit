@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -6,7 +7,9 @@ import type { PrDetail } from '@shared/prs'
 import type { RunDraft, RunView } from '@shared/runs'
 import type { NewTask, NewTaskResult, TaskInfo, TaskPr } from '@shared/tasks'
 import type { SessionStatus } from '@shared/widgets'
+import { gitIsClean, gitRebaseInProgress } from './git'
 import { formatRuns, runRequests, RunStore, type RunStoreOptions } from './runs'
+import { defaultBranch, mainCheckout, TaskStore } from './tasks'
 
 let tmp: string
 let tasks: TaskInfo[]
@@ -954,4 +957,370 @@ describe('runRequests', () => {
     )
     expect((await answer({ method: 'GET', path: '/v1/runs/x', body: '' })).status).toBe(404)
   })
+})
+
+describe('RunStore stacked branch rebasing', () => {
+  it('records baseSha, defers while dirty or busy, then rebases and retargets PR once clean and idle', async () => {
+    const rebaseCalls: { branch: string; oldBaseSha: string; defaultBranch: string }[] = []
+    const retargetCalls: { number: number; base: string }[] = []
+    let releaseRebase = (): void => undefined
+    let rebaseStarted = (): void => undefined
+    const rebaseRunning = new Promise<void>((r) => (rebaseStarted = r))
+    const rebaseGate = new Promise<void>((r) => (releaseRebase = r))
+
+    const seenRebasing: string[] = []
+    const s = store({
+      resolveBaseSha: () => Promise.resolve('1111111111111111'),
+      rebaseWorktree: async (req) => {
+        rebaseCalls.push({
+          branch: req.branch,
+          oldBaseSha: req.oldBaseSha,
+          defaultBranch: req.defaultBranch
+        })
+        rebaseStarted()
+        await rebaseGate
+        return { ok: true, newBaseSha: '2222222222222222', headSha: '3333333333333333' }
+      },
+      retargetPr: (req) => {
+        retargetCalls.push({ number: req.pr.number, base: req.base })
+        return Promise.resolve(true)
+      },
+      onChange: (views) => {
+        const b = views[0]?.items.find((i) => i.id === 'b')
+        if (b?.state.rebase?.status) seenRebasing.push(b.state.rebase.status)
+      }
+    })
+
+    const id = await started(s, graph([item('a'), item('b', ['a'])]), { mode: 'stack' })
+    setPr('me/a', pr('open', { number: 10 }))
+    s.poke()
+    await s.idle()
+
+    // b started stacked on a with baseSha persisted.
+    const savedBefore = JSON.parse(
+      fs.readFileSync(path.join(tmp, 'runs', `${id}.json`), 'utf8')
+    ) as { records: Record<string, { baseSha?: string; stackedOn?: string }> }
+    expect(savedBefore.records.b).toMatchObject({
+      stackedOn: 'a',
+      baseSha: '1111111111111111'
+    })
+
+    // b opens a PR targeting me/a, while dirty and agent working.
+    tasks = tasks.map((t) =>
+      t.branch === 'me/b'
+        ? { ...t, changed: 2, head: 'bbbbbbb', pr: pr('open', { number: 11, base: 'me/a' }) }
+        : t
+    )
+    agents['~/w/me/b'] = 'working'
+
+    // Lower PR merges -> rebase is deferred while dirty & agent working.
+    setPr('me/a', pr('merged', { number: 10 }))
+    s.poke()
+    await s.idle()
+    expect(rebaseCalls).toEqual([])
+    expect(s.list()[0]?.items.find((i) => i.id === 'b')?.state.baseMerged).toBe(true)
+
+    // Still deferred while clean if agent is still working.
+    tasks = tasks.map((t) => (t.branch === 'me/b' ? { ...t, changed: 0 } : t))
+    s.poke()
+    await s.idle()
+    expect(rebaseCalls).toEqual([])
+
+    // Agent goes idle -> rebase kicks off immediately!
+    agents['~/w/me/b'] = 'idle'
+    s.poke()
+    await rebaseRunning
+    expect(s.list()[0]?.items.find((i) => i.id === 'b')?.state.rebase?.status).toBe('rebasing')
+
+    releaseRebase()
+    await s.idle()
+
+    expect(rebaseCalls).toEqual([
+      { branch: 'me/b', oldBaseSha: '1111111111111111', defaultBranch: 'main' }
+    ])
+    expect(retargetCalls).toEqual([{ number: 11, base: 'main' }])
+    expect(seenRebasing).toContain('rebasing')
+    expect(seenRebasing).toContain('rebased')
+
+    const viewB = s.list()[0]?.items.find((i) => i.id === 'b')
+    expect(viewB?.state.baseMerged).toBe(false)
+    expect(viewB?.state.rebase).toEqual({
+      status: 'rebased',
+      onto: 'main',
+      error: null,
+      at: 1000
+    })
+
+    // Persisted baseSha updated to the new default branch SHA.
+    const savedAfter = JSON.parse(
+      fs.readFileSync(path.join(tmp, 'runs', `${id}.json`), 'utf8')
+    ) as { records: Record<string, { baseSha?: string; rebase?: { status: string } }> }
+    expect(savedAfter.records.b?.baseSha).toBe('2222222222222222')
+    expect(savedAfter.records.b?.rebase?.status).toBe('rebased')
+    expect(notes).toContain('Rebased Story b: Updated me/b onto main.')
+
+    // Subsequent pokes do not rebase again.
+    s.poke()
+    await s.idle()
+    expect(rebaseCalls).toHaveLength(1)
+  })
+
+  it('defers silently on TOCTOU dirty error and records conflict without retrying the same HEAD', async () => {
+    let mode: 'dirty' | 'conflict' = 'dirty'
+    let attempts = 0
+    const s = store({
+      resolveBaseSha: () => Promise.resolve('aaaaaaa'),
+      rebaseWorktree: () => {
+        attempts++
+        if (mode === 'dirty') {
+          return Promise.resolve({
+            ok: false,
+            reason: 'dirty',
+            error: 'Worktree has uncommitted changes'
+          })
+        }
+        return Promise.resolve({
+          ok: false,
+          reason: 'conflict',
+          error: 'CONFLICT (content): Merge conflict in app.ts',
+          aborted: true
+        })
+      },
+      retargetPr: () => Promise.resolve(true)
+    })
+
+    await started(s, graph([item('a'), item('b', ['a'])]), { mode: 'stack' })
+    setPr('me/a', pr('open', { number: 1 }))
+    s.poke()
+    await s.idle()
+    tasks = tasks.map((t) =>
+      t.branch === 'me/b'
+        ? { ...t, changed: 0, head: 'ccccccc', pr: pr('open', { number: 2, base: 'me/a' }) }
+        : t
+    )
+    setPr('me/a', pr('merged', { number: 1 }))
+    s.poke()
+    await s.idle()
+    // TOCTOU dirty defers without setting conflict.
+    expect(attempts).toBe(1)
+    expect(s.list()[0]?.items.find((i) => i.id === 'b')?.state.rebase).toBeNull()
+
+    // Next attempt hits conflict -> recorded and notified, not retried on same HEAD.
+    mode = 'conflict'
+    s.poke()
+    await s.idle()
+    expect(attempts).toBe(2)
+    expect(s.list()[0]?.items.find((i) => i.id === 'b')?.state.rebase).toEqual({
+      status: 'conflict',
+      onto: 'main',
+      error: 'CONFLICT (content): Merge conflict in app.ts',
+      at: 1000
+    })
+    expect(notes).toContain(
+      'Rebase conflict on Story b: Aborted rebase onto main: CONFLICT (content): Merge conflict in app.ts'
+    )
+
+    s.poke()
+    await s.idle()
+    expect(attempts).toBe(2)
+  })
+
+  it('performs real git rebase --onto after a squash merge and aborts cleanly on conflict', async () => {
+    const gitSync = (cwd: string, ...args: string[]): string =>
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.email=t@t',
+          '-c',
+          'user.name=t',
+          '-c',
+          'commit.gpgsign=false',
+          '-C',
+          cwd,
+          ...args
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+      ).trim()
+    const commitFile = (cwd: string, file: string, content: string, msg: string): string => {
+      fs.writeFileSync(path.join(cwd, file), content)
+      gitSync(cwd, 'add', file)
+      gitSync(cwd, 'commit', '-qm', msg)
+      return gitSync(cwd, 'rev-parse', 'HEAD')
+    }
+
+    const realTmp = fs.realpathSync(tmp)
+    const origin = path.join(realTmp, 'origin.git')
+    const seed = path.join(realTmp, 'seed')
+    const repo = path.join(realTmp, 'repo')
+    fs.mkdirSync(seed)
+    gitSync(seed, 'init', '-q', '-b', 'main')
+    commitFile(seed, 'shared.txt', 'base\n', 'init')
+    gitSync(realTmp, 'init', '-q', '--bare', '-b', 'main', origin)
+    gitSync(seed, 'push', '-q', origin, 'main')
+    gitSync(realTmp, 'clone', '-q', origin, repo)
+    gitSync(repo, 'config', 'user.email', 't@t')
+    gitSync(repo, 'config', 'user.name', 't')
+    gitSync(repo, 'config', 'commit.gpgsign', 'false')
+
+    const prByBranch = new Map<string, TaskPr>()
+    const retargeted: { number: number; base: string }[] = []
+    const taskStore = new TaskStore({
+      dir: path.join(realTmp, 'worktrees'),
+      settings: () => undefined,
+      onChange: () => undefined,
+      gh: (_cwd, args) => {
+        const idx = args.indexOf('--head')
+        const branch = idx >= 0 ? args[idx + 1] : ''
+        const found = branch ? prByBranch.get(branch) : undefined
+        if (!found) return Promise.resolve({ out: '[]' })
+        return Promise.resolve({
+          out: JSON.stringify([
+            {
+              number: found.number,
+              title: found.title,
+              url: found.url,
+              state: found.state.toUpperCase(),
+              isDraft: false,
+              headRefOid: found.head,
+              baseRefName: found.base
+            }
+          ])
+        })
+      }
+    })
+    await taskStore.refresh()
+
+    const realRunStore = new RunStore({
+      dir: path.join(realTmp, 'real-runs'),
+      tasks: () => taskStore.list(),
+      scanned: () => taskStore.lastScan > 0,
+      create: (req) => taskStore.create(req),
+      mainCheckout,
+      defaultBranch,
+      agentIn: () => null,
+      open: () => true,
+      canStart: () => true,
+      confirm: () => true,
+      readPr: () => Promise.resolve(null),
+      retargetPr: (req) => {
+        retargeted.push({ number: req.pr.number, base: req.base })
+        return Promise.resolve(true)
+      },
+      notify: (title, body) => notes.push(`${title}: ${body}`),
+      onChange: () => undefined,
+      now: () => 2000
+    })
+
+    // Run 1: squash merge -> clean --onto rebase + PR retarget.
+    const sub1 = realRunStore.submit(
+      graph([item('a'), item('b', ['a'])], { repo }),
+      { kind: 'script' },
+      'test'
+    )
+    if (!sub1.ok) throw new Error(sub1.error)
+    await realRunStore.confirm({
+      id: sub1.id,
+      mode: 'stack',
+      maxParallel: 2,
+      presetId: 'claude',
+      repo
+    })
+    await realRunStore.idle()
+
+    const wtA = taskStore.list().find((t) => t.branch === 'me/a')?.path ?? ''
+    expect(wtA).not.toBe('')
+    commitFile(wtA, 'a.txt', 'a1\n', 'a part 1')
+    const aHead = commitFile(wtA, 'a.txt', 'a1\na2\n', 'a part 2')
+    gitSync(wtA, 'push', '-q', 'origin', 'me/a')
+    prByBranch.set('me/a', pr('open', { number: 21, head: aHead, base: 'main' }))
+    await taskStore.refresh(true)
+    realRunStore.poke()
+    await realRunStore.idle()
+
+    // b started stacked on me/a; add commits to b and open PR targeting me/a.
+    const wtB = taskStore.list().find((t) => t.branch === 'me/b')?.path ?? ''
+    expect(wtB).not.toBe('')
+    const bHead = commitFile(wtB, 'b.txt', 'b1\n', 'b part 1')
+    prByBranch.set('me/b', pr('open', { number: 22, head: bHead, base: 'me/a' }))
+    await taskStore.refresh(true)
+
+    // Squash-merge me/a into origin/main.
+    const merger = path.join(realTmp, 'merger')
+    gitSync(realTmp, 'clone', '-q', origin, merger)
+    gitSync(merger, 'merge', '--squash', 'origin/me/a')
+    gitSync(merger, 'commit', '-qm', 'Story a (#21)')
+    const squashedMain = gitSync(merger, 'rev-parse', 'HEAD')
+    gitSync(merger, 'push', '-q', 'origin', 'main')
+
+    prByBranch.set('me/a', pr('merged', { number: 21, head: aHead, base: 'main' }))
+    await taskStore.refresh(true)
+    realRunStore.poke()
+    await realRunStore.idle()
+
+    expect(retargeted).toEqual([{ number: 22, base: 'main' }])
+    expect(await gitIsClean(wtB)).toBe(true)
+    expect(gitSync(wtB, 'log', '--format=%s', `${squashedMain}..HEAD`)).toBe('b part 1')
+    expect(fs.readFileSync(path.join(wtB, 'a.txt'), 'utf8')).toBe('a1\na2\n')
+    expect(fs.readFileSync(path.join(wtB, 'b.txt'), 'utf8')).toBe('b1\n')
+    const view1 = realRunStore.list().find((v) => v.id === sub1.id)
+    expect(view1?.items.find((i) => i.id === 'b')?.state.rebase).toEqual({
+      status: 'rebased',
+      onto: 'main',
+      error: null,
+      at: 2000
+    })
+
+    // Run 2: conflicting change on main -> git rebase --abort leaves worktree spotless.
+    const sub2 = realRunStore.submit(
+      graph([item('c'), item('d', ['c'])], { repo }),
+      { kind: 'script' },
+      'test'
+    )
+    if (!sub2.ok) throw new Error(sub2.error)
+    await realRunStore.confirm({
+      id: sub2.id,
+      mode: 'stack',
+      maxParallel: 2,
+      presetId: 'claude',
+      repo
+    })
+    await realRunStore.idle()
+
+    const wtC = taskStore.list().find((t) => t.branch === 'me/c')?.path ?? ''
+    const cHead = commitFile(wtC, 'c.txt', 'c1\n', 'c work')
+    gitSync(wtC, 'push', '-q', 'origin', 'me/c')
+    prByBranch.set('me/c', pr('open', { number: 31, head: cHead, base: 'main' }))
+    await taskStore.refresh(true)
+    realRunStore.poke()
+    await realRunStore.idle()
+
+    const wtD = taskStore.list().find((t) => t.branch === 'me/d')?.path ?? ''
+    const dHeadBefore = commitFile(wtD, 'shared.txt', 'd-edit\n', 'd edits shared')
+    prByBranch.set('me/d', pr('open', { number: 32, head: dHeadBefore, base: 'me/c' }))
+    await taskStore.refresh(true)
+
+    // Squash-merge me/c into main AND add conflicting edit to shared.txt on main.
+    gitSync(merger, 'fetch', '-q', 'origin')
+    gitSync(merger, 'merge', '--squash', 'origin/me/c')
+    gitSync(merger, 'commit', '-qm', 'Story c (#31)')
+    commitFile(merger, 'shared.txt', 'main-conflict-edit\n', 'main edits shared')
+    gitSync(merger, 'push', '-q', 'origin', 'main')
+
+    prByBranch.set('me/c', pr('merged', { number: 31, head: cHead, base: 'main' }))
+    await taskStore.refresh(true)
+    realRunStore.poke()
+    await realRunStore.idle()
+
+    // Rebase aborted cleanly: no rebase in progress, worktree clean, HEAD untouched, conflict recorded.
+    expect(await gitRebaseInProgress(wtD)).toBe(false)
+    expect(await gitIsClean(wtD)).toBe(true)
+    expect(gitSync(wtD, 'rev-parse', 'HEAD')).toBe(dHeadBefore)
+    expect(fs.readFileSync(path.join(wtD, 'shared.txt'), 'utf8')).toBe('d-edit\n')
+    const view2 = realRunStore.list().find((v) => v.id === sub2.id)
+    expect(view2?.items.find((i) => i.id === 'd')?.state.rebase).toMatchObject({
+      status: 'conflict',
+      onto: 'main'
+    })
+  }, 30_000)
 })

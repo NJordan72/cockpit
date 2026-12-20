@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'bun:test'
 import {
+  buildCleanupBadges,
+  classifyWorktreeOrigin,
+  cleanupCandidateId,
   deletesBranch,
+  isProtectedBranch,
   mergedAndClean,
+  pathContains,
   readTaskSettings,
   removalWarnings,
   taskAt,
@@ -136,5 +141,71 @@ describe('removal', () => {
       "HEAD is detached, and 1 commit on it isn't on any branch or remote."
     ])
     expect(mergedAndClean(task({ pr: merged, inPr: true, changed: 1 }))).toBe(false)
+  })
+})
+
+describe('cleanup helpers', () => {
+  it('checks path containment on segment boundaries', () => {
+    expect(pathContains('/tmp/wt', '/tmp/wt')).toBe(true)
+    expect(pathContains('/tmp/wt/', '/tmp/wt/src/app.ts')).toBe(true)
+    expect(pathContains('/tmp/wt', '/tmp/wt-2')).toBe(false)
+    expect(pathContains('/', '/anything')).toBe(true)
+    expect(pathContains('', '/a')).toBe(false)
+  })
+
+  it('classifies cockpit, claude, and external worktree origins', () => {
+    expect(
+      classifyWorktreeOrigin(
+        '/Users/me/.cockpit/worktrees/app/x',
+        '/Users/me/.cockpit/worktrees',
+        '/Users/me/dev/app'
+      )
+    ).toBe('cockpit')
+    expect(
+      classifyWorktreeOrigin(
+        '/Users/me/dev/app/.claude/worktrees/agent-1',
+        '/Users/me/.cockpit/worktrees',
+        '/Users/me/dev/app'
+      )
+    ).toBe('claude')
+    expect(
+      classifyWorktreeOrigin('/tmp/scratch-wt', '/Users/me/.cockpit/worktrees', '/Users/me/dev/app')
+    ).toBe('external')
+  })
+
+  it('protects default and main-checkout branches from deletion', () => {
+    expect(isProtectedBranch('main', 'main', 'main')).toBe(true)
+    expect(isProtectedBranch('develop', 'develop', 'feat/local')).toBe(true)
+    expect(isProtectedBranch('feat/local', 'develop', 'feat/local')).toBe(true)
+    expect(isProtectedBranch('feat/done', 'main', 'main')).toBe(false)
+    expect(isProtectedBranch('main', null, null)).toBe(true)
+    expect(isProtectedBranch('master', null, null)).toBe(true)
+    expect(isProtectedBranch('', 'main', 'main')).toBe(true)
+  })
+
+  it('builds stable candidate ids and readable safety badges', () => {
+    expect(cleanupCandidateId('branch', '~/dev/app/', 'feat/x')).toBe('branch:~/dev/app:feat/x')
+    expect(
+      buildCleanupBadges({
+        kind: 'worktree',
+        origin: 'claude',
+        reason: 'pr-merged',
+        pr: { number: 42 },
+        deleteBranch: true
+      })
+    ).toEqual(['clean', 'Claude worktree', 'PR #42 merged', 'deletes branch'])
+    expect(
+      buildCleanupBadges({
+        kind: 'branch',
+        reason: 'in-default',
+        defaultBranch: 'main'
+      })
+    ).toEqual(['local branch', 'in main'])
+    expect(
+      buildCleanupBadges({
+        kind: 'prunable-worktree',
+        reason: 'missing-dir'
+      })
+    ).toEqual(['missing folder', 'prune metadata'])
   })
 })

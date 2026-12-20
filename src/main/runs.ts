@@ -18,6 +18,7 @@ import {
   MAX_CI_FIX_ATTEMPTS,
   MAX_PARALLEL,
   nextToFixCi,
+  nextToRebase,
   nextToStart,
   progress,
   promptFor,
@@ -28,6 +29,7 @@ import {
   type ItemFacts,
   type ItemRecord,
   type ItemState,
+  type RebaseCandidate,
   type Run,
   type RunAction,
   type RunDraft,
@@ -42,6 +44,9 @@ import {
 import type { NewTask, NewTaskResult, TaskInfo, TaskPr } from '@shared/tasks'
 import type { SessionStatus } from '@shared/widgets'
 import type { RunRequestHandler } from './agents/server'
+import { gitMergeBase, gitRebaseOnto, gitRevParse, runGit, type RebaseOntoResult } from './git'
+import { expandHome } from './paths'
+import { gh as runGh } from './prs'
 
 export type Result = { ok: true } | { ok: false; error: string }
 
@@ -68,11 +73,108 @@ export interface RunStoreOptions {
   readPr: (url: string) => Promise<TaskPr['state'] | null>
   readPrDetail?: (url: string) => Promise<PrDetail | null>
   readCheckLog?: (url: string, jobId: number) => Promise<string | null>
+  /**
+   * Resolves the starting base commit SHA for a stacked item's branch.
+   * Defaults to reading HEAD (for new branches) or merge-base from git.
+   */
+  resolveBaseSha?: (req: {
+    path: string
+    repo: string
+    branch: string
+    base: string
+    existing: boolean
+  }) => Promise<string | null>
+  /**
+   * Rebases a stacked item's worktree onto the default branch after the item below merges.
+   * Defaults to fetching the remote and running `gitRebaseOnto`.
+   */
+  rebaseWorktree?: (req: {
+    path: string
+    repo: string
+    branch: string
+    oldBaseSha: string
+    defaultBranch: string
+  }) => Promise<RebaseOntoResult>
+  /**
+   * Retargets an open PR's base branch after a successful stacked rebase.
+   * Defaults to `gh pr edit <number> --base <base>` when the worktree exists on disk.
+   */
+  retargetPr?: (req: { path: string; pr: TaskPr; base: string }) => Promise<boolean>
   notify: (title: string, body: string, worktree: string | null) => void
   onChange: (runs: RunView[]) => void
   now?: () => number
   ciFixCooldownMs?: number
+  rebaseRetryCooldownMs?: number
 }
+
+const dirExists = (p: string): Promise<boolean> =>
+  fs.access(p).then(
+    () => true,
+    () => false
+  )
+
+async function pickRemote(cwd: string): Promise<string | null> {
+  const r = await runGit(cwd, ['remote'], { timeoutMs: 15_000 })
+  const remotes = r.code === 0 ? r.stdout.split('\n').filter(Boolean) : []
+  return remotes.includes('origin') ? 'origin' : (remotes[0] ?? null)
+}
+
+async function defaultResolveBaseSha(req: {
+  path: string
+  base: string
+  existing: boolean
+}): Promise<string | null> {
+  const abs = expandHome(req.path)
+  if (!(await dirExists(abs))) return null
+  if (!req.existing) return gitRevParse(abs, 'HEAD')
+  const remote = await pickRemote(abs)
+  if (remote) {
+    const remoteRef = `${remote}/${req.base}`
+    const mb = await gitMergeBase(abs, 'HEAD', remoteRef)
+    if (mb) return mb
+  }
+  const localMb = await gitMergeBase(abs, 'HEAD', req.base)
+  if (localMb) return localMb
+  if (remote) {
+    const remoteSha = await gitRevParse(abs, `${remote}/${req.base}`)
+    if (remoteSha) return remoteSha
+  }
+  return gitRevParse(abs, req.base)
+}
+
+async function defaultRebaseWorktree(req: {
+  path: string
+  branch: string
+  oldBaseSha: string
+  defaultBranch: string
+}): Promise<RebaseOntoResult> {
+  const abs = expandHome(req.path)
+  if (!(await dirExists(abs))) {
+    return { ok: false, reason: 'error', error: 'Worktree directory does not exist' }
+  }
+  const remote = await pickRemote(abs)
+  const onto = remote ? `${remote}/${req.defaultBranch}` : req.defaultBranch
+  return gitRebaseOnto(abs, {
+    onto,
+    oldBase: req.oldBaseSha,
+    branch: req.branch,
+    ...(remote ? { fetchRemote: remote } : {})
+  })
+}
+
+async function defaultRetargetPr(req: {
+  path: string
+  pr: TaskPr
+  base: string
+}): Promise<boolean> {
+  const abs = expandHome(req.path)
+  if (!(await dirExists(abs))) return false
+  const r = await runGh(abs, ['pr', 'edit', String(req.pr.number), '--base', req.base])
+  return 'out' in r
+}
+
+/** Backoff after a transient fetch/rebase error before retrying automatically. */
+const REBASE_RETRY_COOLDOWN_MS = 60_000
 
 interface Pending {
   id: string
@@ -95,6 +197,10 @@ export class RunStore {
   private readonly starting = new Set<string>()
   /** `<run>/<item>` for each item whose failing CI log is being fetched and sent. */
   private readonly fixing = new Set<string>()
+  /** `<run>/<item>` for each stacked item currently running `git rebase --onto`. */
+  private readonly rebasing = new Set<string>()
+  /** Earliest timestamp (ms) to retry a transient rebase/fetch failure for `<run>/<item>`. */
+  private readonly rebaseRetryAfter = new Map<string, number>()
   /**
    * `<run>/<item>` whose worktree was made just before the run paused, cancelled,
    * or lost `canStart()`, so its tab was never opened and it should stay ready
@@ -315,6 +421,9 @@ export class RunStore {
           for (const key of this.deferred) {
             if (key.startsWith(`${run.id}/`)) this.deferred.delete(key)
           }
+          for (const key of this.rebaseRetryAfter.keys()) {
+            if (key.startsWith(`${run.id}/`)) this.rebaseRetryAfter.delete(key)
+          }
           await fs.rm(this.file(run.id), { force: true })
           this.emit()
           return { ok: true }
@@ -409,9 +518,13 @@ export class RunStore {
         agent === null &&
         task?.pr === null
       out[item.id] = {
-        task: task && !hideDeferred ? { path: task.path, pr: task.pr } : null,
+        task:
+          task && !hideDeferred
+            ? { path: task.path, pr: task.pr, changed: task.changed, head: task.head }
+            : null,
         agent: hideDeferred ? null : agent,
         starting: this.starting.has(key),
+        rebasing: this.rebasing.has(key),
         prState: null
       }
     }
@@ -458,6 +571,14 @@ export class RunStore {
         facts = this.facts(run)
         states = itemStates(run, facts)
       }
+      if (!run.paused) {
+        const now = this.now()
+        for (const candidate of nextToRebase(run, states, facts)) {
+          const key = `${run.id}/${candidate.item.id}`
+          if ((this.rebaseRetryAfter.get(key) ?? 0) > now) continue
+          this.launchRebase(run, candidate)
+        }
+      }
       if (run.paused || !this.opts.canStart()) continue
       for (const pick of nextToStart(run, states)) {
         const item = run.items.find((i) => i.id === pick.id)
@@ -472,6 +593,118 @@ export class RunStore {
       }
     }
     this.emit()
+  }
+
+  /** Launches a detached `git rebase --onto` for a stacked item whose lower PR merged. */
+  private launchRebase(run: Run, candidate: RebaseCandidate): void {
+    const key = `${run.id}/${candidate.item.id}`
+    if (this.rebasing.has(key)) return
+    this.rebasing.add(key)
+    this.emit()
+    this.track(this.runRebase(run, candidate, key))
+  }
+
+  /**
+   * Runs `git rebase --onto` outside `this.serial` so slow git fetches never
+   * block the run store, retargets any open PR base, and commits the updated
+   * `baseSha` or aborted conflict notice under lock.
+   */
+  private async runRebase(run: Run, candidate: RebaseCandidate, key: string): Promise<void> {
+    let targetBranch = 'main'
+    let res: RebaseOntoResult
+    try {
+      const liveAgent = this.opts.agentIn(candidate.path)
+      if (liveAgent === 'working' || liveAgent === 'needs-input') {
+        res = { ok: false, reason: 'dirty', error: 'Agent is actively working' }
+      } else {
+        targetBranch =
+          (await this.opts.defaultBranch(candidate.item.repo ?? '').catch(() => null)) ?? 'main'
+        const rebase = this.opts.rebaseWorktree ?? defaultRebaseWorktree
+        res = await rebase({
+          path: candidate.path,
+          repo: candidate.item.repo ?? '',
+          branch: candidate.item.branch,
+          oldBaseSha: candidate.oldBaseSha,
+          defaultBranch: targetBranch
+        })
+      }
+    } catch (err) {
+      res = {
+        ok: false,
+        reason: 'error',
+        error: err instanceof Error ? err.message : String(err)
+      }
+    }
+
+    if (res.ok && candidate.pr && candidate.pr.base !== targetBranch) {
+      const retarget = this.opts.retargetPr ?? defaultRetargetPr
+      await retarget({
+        path: candidate.path,
+        pr: candidate.pr,
+        base: targetBranch
+      }).catch(() => false)
+    }
+
+    await this.serial(async () => {
+      try {
+        if (this.runs.get(run.id) !== run || run.cancelled) return
+        const cur = run.records[candidate.item.id]
+        if (cur?.doneAt !== undefined) return
+        if (res.ok) {
+          this.rebaseRetryAfter.delete(key)
+          run.records[candidate.item.id] = {
+            ...cur,
+            baseSha: res.newBaseSha,
+            rebase: {
+              status: 'rebased',
+              onto: targetBranch,
+              ontoSha: res.newBaseSha,
+              fromItem: candidate.fromItem,
+              at: this.now()
+            }
+          }
+          await this.save(run)
+          this.opts.notify(
+            `Rebased ${candidate.item.title}`,
+            `Updated ${candidate.item.branch} onto ${targetBranch}.`,
+            candidate.path
+          )
+        } else if (res.reason === 'dirty' || res.reason === 'in-progress') {
+          // Worktree became dirty or busy right before rebase: defer silently until clean/idle.
+          return
+        } else if (res.reason === 'conflict') {
+          const headSha =
+            this.opts
+              .tasks()
+              .find((t) => t.repo === candidate.item.repo && t.branch === candidate.item.branch)
+              ?.head ?? undefined
+          run.records[candidate.item.id] = {
+            ...cur,
+            rebase: {
+              status: 'conflict',
+              onto: targetBranch,
+              ...(headSha ? { headSha } : {}),
+              fromItem: candidate.fromItem,
+              error: res.error,
+              at: this.now()
+            }
+          }
+          await this.save(run)
+          this.opts.notify(
+            `Rebase conflict on ${candidate.item.title}`,
+            `Aborted rebase onto ${targetBranch}: ${res.error}`,
+            candidate.path
+          )
+        } else {
+          const cooldown = this.opts.rebaseRetryCooldownMs ?? REBASE_RETRY_COOLDOWN_MS
+          this.rebaseRetryAfter.set(key, this.now() + cooldown)
+          console.warn(`runs: rebase ${candidate.item.branch} deferred: ${res.error}`)
+        }
+      } finally {
+        this.rebasing.delete(key)
+        this.emit()
+      }
+    })
   }
 
   private track(p: Promise<void>): void {
@@ -619,6 +852,18 @@ export class RunStore {
       }
     }
 
+    let baseSha: string | null = null
+    if (made.ok && pick.stackedOn && base) {
+      const resolveBase = this.opts.resolveBaseSha ?? defaultResolveBaseSha
+      baseSha = await resolveBase({
+        path: made.path,
+        repo: item.repo ?? '',
+        branch: item.branch,
+        base,
+        existing: made.existing
+      }).catch(() => null)
+    }
+
     const stillPresent = await this.serial(async (): Promise<boolean> => {
       try {
         if (this.runs.get(run.id) !== run) return false
@@ -659,6 +904,7 @@ export class RunStore {
             const err = "Couldn't open a tab for this item"
             const rec: ItemRecord = { ...run.records[item.id], error: err }
             if (pick.stackedOn) rec.stackedOn = pick.stackedOn
+            if (baseSha && !rec.baseSha) rec.baseSha = baseSha
             run.records[item.id] = rec
             await this.save(run)
             this.opts.notify(`Couldn't start ${item.title}`, err, made.path)
@@ -668,6 +914,7 @@ export class RunStore {
 
         const rec: ItemRecord = { ...run.records[item.id], startedAt: this.now() }
         if (pick.stackedOn) rec.stackedOn = pick.stackedOn
+        if (baseSha && (!rec.baseSha || !made.existing)) rec.baseSha = baseSha
         delete rec.error
         run.records[item.id] = rec
         await this.save(run)
@@ -703,6 +950,7 @@ export class RunStore {
         pr: null,
         mergedInto: null,
         baseMerged: false,
+        rebase: null,
         reason: null,
         ciFix: null
       }
