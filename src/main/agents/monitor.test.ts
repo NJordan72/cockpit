@@ -424,4 +424,53 @@ describe('AgentMonitor', () => {
       { path: path.join(repo, 'README.md'), display: 'README.md', change: 'read', reads: 1 }
     ])
   })
+
+  it('discovers hand-started Codex rollout after cd without OSC 7 via paneCwd callback', async () => {
+    const repo = path.join(home, 'cd-target')
+    fs.mkdirSync(repo, { recursive: true })
+    const day = path.join(codexDir, 'sessions', '2026', '10', '17')
+    fs.mkdirSync(day, { recursive: true })
+    fs.writeFileSync(
+      path.join(day, 'rollout-2026-10-17T14-00-00-cd.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', payload: { id: 'cd1', cwd: repo } }),
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'exec_command',
+            call_id: 'c_cd',
+            arguments: JSON.stringify({ cmd: 'git diff --stat' })
+          }
+        })
+      ].join('\n') + '\n'
+    )
+
+    const mon = new AgentMonitor({
+      home,
+      codexHome: codexDir,
+      codexPollMs: 0,
+      paneCwd: (id) => (id === 'sh-cd' ? repo : null),
+      onChange: () => undefined,
+      onActivity: () => undefined,
+      inView: () => true,
+      describe: () => ({ name: 'Shell', place: 'x' }),
+      onClick: () => undefined,
+      onFailed: () => undefined
+    })
+    try {
+      // Spawned in home, user ran `cd cd-target && codex` without OSC 7.
+      mon.spawn('sh-cd', null, false, false, home)
+      mon.output('sh-cd', '\x1b]7501;state=idle:app=codex\x1b\\')
+      await mon.pollCodex('sh-cd')
+      expect(mon.activity.cwd('sh-cd')).toBe(repo)
+      expect(
+        mon.activity
+          .snapshot('sh-cd')
+          .entries.some((e) => e.kind === 'tool' && e.text === 'git diff --stat')
+      ).toBe(true)
+    } finally {
+      mon.close()
+    }
+  })
 })
