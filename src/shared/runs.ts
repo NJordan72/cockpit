@@ -298,12 +298,47 @@ export interface CiFixRecord {
   lastAt?: number
 }
 
+/** Stacked branch rebase status surfaced in Runs UI. */
+export type RebaseStatus = 'rebasing' | 'rebased' | 'conflict'
+
+/** Persisted result of rebasing a stacked item after a lower item merged. */
+export interface RebaseRecord {
+  status: 'rebased' | 'conflict'
+  /** The branch it rebased (or tried to rebase) onto, e.g. "main". */
+  onto: string
+  /** Commit SHA of `onto` after the rebase succeeded. */
+  ontoSha?: string
+  /** Item branch HEAD SHA at the time of a conflict, so new commits can retry. */
+  headSha?: string
+  /** The merged lower item id whose merge triggered this rebase. */
+  fromItem?: string
+  /** Human-readable conflict summary when status === 'conflict'. */
+  error?: string
+  /** When this rebase finished or conflicted, in ms since the epoch. */
+  at: number
+}
+
+/** Live stacked-rebase state surfaced on ItemState for RunsPanel and RunDag. */
+export interface ItemRebaseState {
+  status: RebaseStatus
+  /** Target branch name (e.g. "main"), or null while starting. */
+  onto: string | null
+  /** Conflict notice when status === 'conflict'. */
+  error: string | null
+  /** Completion/conflict timestamp in ms, or null while rebasing. */
+  at: number | null
+}
+
 /** What Cockpit can't read back from git, gh, or the panes about one item. */
 export interface ItemRecord {
   /** When Cockpit started the item (made its task), in ms since the epoch. */
   startedAt?: number
   /** The item whose branch this one's branch started from, in stack mode. */
   stackedOn?: string
+  /** Starting base commit SHA for a stacked branch (updated after rebase). */
+  baseSha?: string
+  /** Result of automatic stacked-branch rebasing when the item below merged. */
+  rebase?: RebaseRecord
   /**
    * When Cockpit first saw the item done, or someone marked it done. It
    * stays done after Clean up merged removes its worktree.
@@ -341,6 +376,8 @@ export interface ItemState {
   mergedInto: string | null
   /** The item under this one in a stack is done, so this branch needs a rebase. */
   baseMerged: boolean
+  /** Stacked rebase state (rebasing, rebased, or conflict), when any. */
+  rebase?: ItemRebaseState | null
   /** stuck: why. */
   reason: string | null
   /** Auto-fix CI attempts for the current PR head commit, when any. */
@@ -350,10 +387,12 @@ export interface ItemState {
 /** What Cockpit reads back about one item, from git, gh, and the panes. */
 export interface ItemFacts {
   /** The task on the item's branch in its repository, or null when there's none. */
-  task: { path: string; pr: TaskPr | null } | null
+  task: { path: string; pr: TaskPr | null; changed?: number; head?: string | null } | null
   agent: SessionStatus | null
   /** Its task is being made. */
   starting: boolean
+  /** Its stacked branch is currently being rebased onto the default branch. */
+  rebasing?: boolean
   /** External items with a `pr`: that pull request's state, or null until it's read. */
   prState: TaskPr['state'] | null
 }
@@ -370,6 +409,7 @@ function state(phase: ItemPhase, extra: Partial<ItemState> = {}): ItemState {
     pr: null,
     mergedInto: null,
     baseMerged: false,
+    rebase: null,
     reason: null,
     ciFix: null,
     ...extra
@@ -420,17 +460,31 @@ export function itemStates(
     const below = rec.stackedOn ? byId.get(rec.stackedOn) : undefined
     const onBelow = below && !below.external && pr?.base === below.branch
     const ciFix = rec.ciFix && pr?.head && rec.ciFix.sha === pr.head ? rec.ciFix : null
+    const alreadyRebased =
+      rec.rebase?.status === 'rebased' &&
+      (!rec.rebase.fromItem || !below || rec.rebase.fromItem === below.id)
+    const rebase: ItemRebaseState | null = f.rebasing
+      ? { status: 'rebasing', onto: rec.rebase?.onto ?? null, error: null, at: null }
+      : rec.rebase
+        ? {
+            status: rec.rebase.status,
+            onto: rec.rebase.onto,
+            error: rec.rebase.error ?? null,
+            at: rec.rebase.at
+          }
+        : null
     const common = {
       path: f.task?.path ?? null,
       pr,
-      baseMerged: !!below && isDone(below.id) && pr?.state !== 'merged',
+      baseMerged: !!below && isDone(below.id) && pr?.state !== 'merged' && !alreadyRebased,
+      rebase,
       ciFix
     }
     if (pr?.state === 'merged') {
       out[item.id] =
         onBelow && !isDone(below.id)
           ? state('review', { ...common, mergedInto: below.branch })
-          : state('done', { ...common, baseMerged: false })
+          : state('done', { ...common, baseMerged: false, rebase: null })
       continue
     }
 
@@ -533,6 +587,61 @@ export function nextToFixCi(
   })
 }
 
+export interface RebaseCandidate {
+  item: TaskItem
+  /** The merged lower item id this branch was stacked on. */
+  fromItem: string
+  /** Starting base commit SHA recorded when the stacked item started. */
+  oldBaseSha: string
+  /** The task worktree path, with ~ for home. */
+  path: string
+  /** Open PR to retarget onto the default branch after rebasing, if any. */
+  pr: TaskPr | null
+}
+
+/**
+ * Stacked items whose lower item has merged and whose worktree is clean and
+ * idle enough to run `git rebase --onto` safely right now, in start order.
+ * Defers items with uncommitted changes or an actively writing agent, and
+ * skips items whose previous rebase conflicted on the same branch HEAD.
+ */
+export function nextToRebase(
+  run: Run,
+  states: Readonly<Record<string, ItemState>>,
+  facts: Readonly<Record<string, ItemFacts>>
+): RebaseCandidate[] {
+  if (run.mode !== 'stack' || run.paused || run.cancelled) return []
+  const out: RebaseCandidate[] = []
+  for (const item of startOrder(run.items)) {
+    if (item.external) continue
+    const rec = run.records[item.id]
+    const s = states[item.id]
+    const f = facts[item.id]
+    if (!rec?.stackedOn || !rec.baseSha) continue
+    if (!s?.baseMerged) continue
+    if (s.phase !== 'working' && s.phase !== 'review') continue
+    if (s.mergedInto) continue
+    if (!f?.task || f.rebasing || f.starting) continue
+    if ((f.task.changed ?? 0) > 0) continue
+    if (f.agent === 'working' || f.agent === 'needs-input') continue
+    if (
+      rec.rebase?.status === 'conflict' &&
+      (!rec.rebase.fromItem || rec.rebase.fromItem === rec.stackedOn) &&
+      (!rec.rebase.headSha || !f.task.head || rec.rebase.headSha === f.task.head)
+    ) {
+      continue
+    }
+    out.push({
+      item,
+      fromItem: rec.stackedOn,
+      oldBaseSha: rec.baseSha,
+      path: f.task.path,
+      pr: s.pr?.state === 'open' ? s.pr : null
+    })
+  }
+  return out
+}
+
 /** How many of the run's items are done, out of how many. */
 export function progress(states: Readonly<Record<string, ItemState>>): {
   done: number
@@ -557,17 +666,49 @@ const RUN_ID = /^[A-Za-z0-9_-]{1,64}$/
 
 export const isRunId = (id: string): boolean => RUN_ID.test(id)
 
+const COMMIT_SHA = /^[0-9a-f]{7,64}$/i
+
 function readRecord(raw: unknown): ItemRecord {
   const rec: ItemRecord = {}
   if (!isObj(raw)) return rec
   const time = (v: unknown): number | undefined =>
     typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
+  const shaStr = (v: unknown): string | undefined =>
+    typeof v === 'string' && COMMIT_SHA.test(v.trim()) ? v.trim() : undefined
   const startedAt = time(raw.startedAt)
   if (startedAt !== undefined) rec.startedAt = startedAt
   const doneAt = time(raw.doneAt)
   if (doneAt !== undefined) rec.doneAt = doneAt
   if (typeof raw.stackedOn === 'string' && ITEM_ID.test(raw.stackedOn))
     rec.stackedOn = raw.stackedOn
+  const baseSha = shaStr(raw.baseSha)
+  if (baseSha !== undefined) rec.baseSha = baseSha
+  if (isObj(raw.rebase)) {
+    const status = raw.rebase.status
+    const onto = text(raw.rebase.onto, MAX_BRANCH)
+    const at = time(raw.rebase.at)
+    if ((status === 'rebased' || status === 'conflict') && onto && at !== undefined) {
+      const ontoSha = shaStr(raw.rebase.ontoSha)
+      const headSha = shaStr(raw.rebase.headSha)
+      const fromItem =
+        typeof raw.rebase.fromItem === 'string' && ITEM_ID.test(raw.rebase.fromItem)
+          ? raw.rebase.fromItem
+          : undefined
+      const err =
+        typeof raw.rebase.error === 'string' && raw.rebase.error
+          ? raw.rebase.error.slice(0, 500)
+          : undefined
+      rec.rebase = {
+        status,
+        onto,
+        at,
+        ...(ontoSha ? { ontoSha } : {}),
+        ...(headSha ? { headSha } : {}),
+        ...(fromItem ? { fromItem } : {}),
+        ...(err ? { error: err } : {})
+      }
+    }
+  }
   if (typeof raw.ignoredPr === 'number' && Number.isSafeInteger(raw.ignoredPr)) {
     rec.ignoredPr = raw.ignoredPr
   }

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import type { PaneSession } from '@shared/ipc'
 import type { ItemState, RunItemView, RunView } from '@shared/runs'
 import type { TaskPr } from '@shared/tasks'
-import { itemDot, itemMeta, phaseLabel, runMeta } from './model'
+import { itemDot, itemMeta, phaseLabel, rebaseBadge, runMeta } from './model'
 
 const session = (id: string, cwd: string, extra: Partial<PaneSession> = {}): PaneSession => ({
   id,
@@ -181,5 +181,65 @@ describe('the Runs panel model', () => {
     expect(runMeta(v, sessions, 20_000)).toBe(
       '1/2 done · waits for merges · 2 at a time · 3m · 10 tools · 125k tok'
     )
+  })
+
+  it('surfaces stacked-rebase state (rebasing, rebased, conflict) in badges, dots, and meta', () => {
+    const rebasing = state({
+      phase: 'review',
+      pr: pr({ base: 'me/sc-101' }),
+      baseMerged: true,
+      rebase: { status: 'rebasing', onto: 'main', error: null, at: null }
+    })
+    expect(rebaseBadge(rebasing)).toEqual({
+      status: 'rebasing',
+      label: 'Rebasing…',
+      tone: 'pending',
+      title: 'Rebasing stacked branch onto main'
+    })
+    expect(itemMeta(item(rebasing), stack)).toBe('#12 open · into me/sc-101 · rebasing onto main')
+
+    const rebased = state({
+      phase: 'review',
+      pr: pr({ base: 'main' }),
+      baseMerged: false,
+      rebase: { status: 'rebased', onto: 'main', error: null, at: 100 }
+    })
+    expect(rebaseBadge(rebased)).toEqual({
+      status: 'rebased',
+      label: 'Rebased',
+      tone: 'passing',
+      title: 'Rebased onto main'
+    })
+    expect(itemMeta(item(rebased), stack)).toBe('#12 open · into main · rebased onto main')
+
+    const conflict = state({
+      phase: 'review',
+      pr: pr({ base: 'me/sc-101' }),
+      baseMerged: true,
+      rebase: { status: 'conflict', onto: 'main', error: 'CONFLICT in a.ts', at: 200 }
+    })
+    expect(itemDot(conflict)).toBe('stuck')
+    expect(rebaseBadge(conflict)).toEqual({
+      status: 'conflict',
+      label: 'Rebase conflict',
+      tone: 'failing',
+      title: 'Rebase onto main conflicted and was aborted: CONFLICT in a.ts'
+    })
+    expect(itemMeta(item(conflict), stack)).toBe(
+      '#12 open · into me/sc-101 · rebase conflict onto main (aborted; rebase manually)'
+    )
+    // Working phase also surfaces conflict badge and meta.
+    const workingConflict = state({
+      phase: 'working',
+      agent: 'idle',
+      baseMerged: true,
+      rebase: { status: 'conflict', onto: 'main', error: 'CONFLICT', at: 200 }
+    })
+    expect(itemDot(workingConflict)).toBe('stuck')
+    expect(itemMeta(item(workingConflict), stack)).toBe(
+      'Agent idle · rebase conflict onto main (aborted; rebase manually)'
+    )
+    // Done items hide rebase badges.
+    expect(rebaseBadge(state({ phase: 'done', rebase: rebased.rebase }))).toBeNull()
   })
 })

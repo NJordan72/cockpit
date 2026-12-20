@@ -4,6 +4,8 @@
 // with core.fsmonitor off, so a repository's config can't name a program for
 // Cockpit to run every few seconds just because a pane is in it.
 import { execFile } from 'node:child_process'
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import { GIT_MAX_FILES, type GitCommit, type GitFile, type GitStatus } from '@shared/activity'
 import { abbreviateHome } from './paths'
 
@@ -192,5 +194,176 @@ export async function gitStatus(cwd: string): Promise<GitStatus | null> {
     ...parseStatus(status),
     // Fails before the first commit.
     commits: log === null ? [] : parseLog(log)
+  }
+}
+
+const firstLine = (s: string): string => s.trim().split('\n')[0]?.trim() ?? ''
+
+/** Prunes stale worktree administrative metadata whose checkout folders are gone. */
+export function gitWorktreePrune(cwd: string, opts: GitOptions = {}): Promise<GitRun> {
+  return runGit(cwd, ['worktree', 'prune'], { timeoutMs: 15_000, ...opts })
+}
+
+/** Resolves a git revision to its full object SHA, or null if it doesn't exist. */
+export async function gitRevParse(
+  cwd: string,
+  rev: string,
+  opts: GitOptions = {}
+): Promise<string | null> {
+  const r = await runGit(cwd, ['rev-parse', '--verify', '--quiet', rev], {
+    timeoutMs: 15_000,
+    ...opts
+  })
+  const sha = r.code === 0 ? r.stdout.trim() : ''
+  return sha || null
+}
+
+/** Finds the best common ancestor commit SHA of two refs, or null. */
+export async function gitMergeBase(
+  cwd: string,
+  a: string,
+  b: string,
+  opts: GitOptions = {}
+): Promise<string | null> {
+  const r = await runGit(cwd, ['merge-base', a, b], { timeoutMs: 15_000, ...opts })
+  const sha = r.code === 0 ? r.stdout.trim() : ''
+  return sha || null
+}
+
+/** True when `cwd` is a git worktree with no staged, unstaged, or untracked changes. */
+export async function gitIsClean(cwd: string, opts: GitOptions = {}): Promise<boolean> {
+  const r = await runGit(
+    cwd,
+    ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal'],
+    { timeoutMs: 15_000, ...opts }
+  )
+  return r.code === 0 && parseStatus(r.stdout).changed === 0
+}
+
+/** True when a git rebase (merge or apply backend) is currently in progress in `cwd`. */
+export async function gitRebaseInProgress(cwd: string, opts: GitOptions = {}): Promise<boolean> {
+  for (const name of ['rebase-merge', 'rebase-apply']) {
+    const r = await runGit(cwd, ['rev-parse', '--git-path', name], { timeoutMs: 15_000, ...opts })
+    if (r.code !== 0 || !r.stdout.trim()) continue
+    const full = path.resolve(cwd, r.stdout.trim())
+    const present = await fs.access(full).then(
+      () => true,
+      () => false
+    )
+    if (present) return true
+  }
+  return false
+}
+
+export interface RebaseOntoOptions {
+  /** Target ref to rebase onto (e.g. "origin/main" or "main"). */
+  onto: string
+  /** Starting base commit SHA whose commits should not be replayed. */
+  oldBase: string
+  /** Branch expected to be checked out in `cwd` and rebased. */
+  branch: string
+  /** Optional remote to fetch before rebasing (e.g. "origin"). */
+  fetchRemote?: string
+  /** Timeout for `git rebase --onto`, in ms (defaults to 60s). */
+  timeoutMs?: number
+}
+
+export type RebaseOntoResult =
+  | { ok: true; newBaseSha: string; headSha: string }
+  | {
+      ok: false
+      reason: 'dirty' | 'in-progress' | 'wrong-branch' | 'conflict' | 'fetch-failed' | 'error'
+      error: string
+      aborted?: boolean
+    }
+
+/**
+ * Safely rebases a clean worktree's `branch` onto `onto`, replaying only commits
+ * strictly after `oldBase` (`git rebase --onto <onto> <oldBase> <branch>`).
+ * Handles squash merges cleanly. If a conflict occurs, immediately runs
+ * `git rebase --abort` so the worktree is always left clean.
+ */
+export async function gitRebaseOnto(
+  cwd: string,
+  opts: RebaseOntoOptions
+): Promise<RebaseOntoResult> {
+  if (await gitRebaseInProgress(cwd)) {
+    return { ok: false, reason: 'in-progress', error: 'A rebase is already in progress' }
+  }
+
+  const headRef = await runGit(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+    timeoutMs: 15_000
+  })
+  if (headRef.code !== 0 || headRef.stdout.trim() !== opts.branch) {
+    return {
+      ok: false,
+      reason: 'wrong-branch',
+      error: `Worktree is not on branch ${opts.branch}`
+    }
+  }
+
+  const status = await runGit(
+    cwd,
+    ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal'],
+    { timeoutMs: 15_000 }
+  )
+  if (status.code !== 0) {
+    return { ok: false, reason: 'error', error: firstLine(status.stderr) || 'git status failed' }
+  }
+  if (parseStatus(status.stdout).changed > 0) {
+    return { ok: false, reason: 'dirty', error: 'Worktree has uncommitted changes' }
+  }
+
+  if (opts.fetchRemote) {
+    const fetched = await runGit(cwd, ['fetch', '--quiet', opts.fetchRemote], { timeoutMs: 30_000 })
+    if (fetched.code !== 0) {
+      return {
+        ok: false,
+        reason: 'fetch-failed',
+        error: firstLine(fetched.stderr) || `git fetch ${opts.fetchRemote} failed`
+      }
+    }
+  }
+
+  const [newBaseSha, oldBaseSha] = await Promise.all([
+    gitRevParse(cwd, `${opts.onto}^{commit}`),
+    gitRevParse(cwd, `${opts.oldBase}^{commit}`)
+  ])
+  if (!newBaseSha) {
+    return { ok: false, reason: 'error', error: `Target ref ${opts.onto} not found` }
+  }
+  if (!oldBaseSha) {
+    return { ok: false, reason: 'error', error: `Base commit ${opts.oldBase} not found` }
+  }
+
+  const res = await runGit(cwd, ['rebase', '--onto', opts.onto, oldBaseSha, opts.branch], {
+    timeoutMs: opts.timeoutMs ?? 60_000,
+    env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' }
+  })
+  if (res.code === 0) {
+    const headSha = (await gitRevParse(cwd, 'HEAD')) ?? newBaseSha
+    return { ok: true, newBaseSha, headSha }
+  }
+
+  const inProgress = await gitRebaseInProgress(cwd)
+  let aborted = false
+  if (inProgress) {
+    const abortRes = await runGit(cwd, ['rebase', '--abort'], { timeoutMs: 15_000 })
+    aborted = abortRes.code === 0
+  }
+  const combined = `${res.stdout}\n${res.stderr}`
+  const isConflict =
+    inProgress || /CONFLICT|could not apply|Resolve all conflicts|merge conflict/i.test(combined)
+  const conflictLine = combined
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => /^CONFLICT\b|could not apply|error:|fatal:/i.test(l))
+  const fallbackErr = firstLine(res.stderr) || firstLine(res.stdout) || 'git rebase failed'
+  const detail = conflictLine ?? fallbackErr
+  return {
+    ok: false,
+    reason: isConflict ? 'conflict' : 'error',
+    error: detail,
+    aborted
   }
 }

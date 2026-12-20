@@ -6,6 +6,7 @@ import {
   MAX_CI_FIX_ATTEMPTS,
   MAX_ITEMS,
   nextToFixCi,
+  nextToRebase,
   nextToStart,
   progress,
   promptFor,
@@ -526,5 +527,178 @@ describe('nextToFixCi', () => {
     // New commit SHA resets the cap and cooldown.
     const f2 = { a: failing('sha2', 'done') }
     expect(nextToFixCi(capped, itemStates(capped, f2), 1005).map((i) => i.id)).toEqual(['a'])
+  })
+})
+
+describe('stacked rebase records and nextToRebase', () => {
+  it('round-trips baseSha and rebase records, dropping malformed values', () => {
+    const r = run(
+      { title: 't', items: [item('a'), item('b', ['a'])] },
+      {
+        mode: 'stack',
+        records: {
+          b: {
+            startedAt: 1,
+            stackedOn: 'a',
+            baseSha: '0123456789abcdef',
+            rebase: {
+              status: 'conflict',
+              onto: 'main',
+              headSha: 'fedcba9876543210',
+              fromItem: 'a',
+              error: 'CONFLICT (content): Merge conflict in foo.ts',
+              at: 500
+            }
+          }
+        }
+      }
+    )
+    expect(readRun(JSON.parse(JSON.stringify({ version: RUN_VERSION, ...r })))).toEqual(r)
+
+    const bad = readRun({
+      id: 'r',
+      title: 't',
+      mode: 'stack',
+      items: [item('a'), item('b', ['a'])],
+      records: {
+        a: { baseSha: 'not-a-sha!', rebase: { status: 'bogus', onto: 'main', at: 1 } },
+        b: { baseSha: 'abc1234', rebase: { status: 'rebased', onto: '', at: 1 } }
+      }
+    })
+    expect(bad?.records).toEqual({ a: {}, b: { baseSha: 'abc1234' } })
+  })
+
+  it('clears baseMerged once rebased and surfaces rebasing/rebased/conflict states', () => {
+    const base = run(
+      { title: 't', items: [item('a'), item('b', ['a'])] },
+      {
+        mode: 'stack',
+        records: {
+          b: { startedAt: 1, stackedOn: 'a', baseSha: 'aaaaaaa' }
+        }
+      }
+    )
+    const f = { a: merged('a'), b: inReview('b', 'me/a') }
+    expect(itemStates(base, f).b).toMatchObject({ baseMerged: true, rebase: null })
+
+    const rebasingStates = itemStates(base, { ...f, b: { ...f.b, rebasing: true } })
+    expect(rebasingStates.b?.rebase).toEqual({
+      status: 'rebasing',
+      onto: null,
+      error: null,
+      at: null
+    })
+
+    const rebasedRun = {
+      ...base,
+      records: {
+        b: {
+          ...base.records.b,
+          baseSha: 'bbbbbbb',
+          rebase: { status: 'rebased' as const, onto: 'main', fromItem: 'a', at: 900 }
+        }
+      }
+    }
+    expect(itemStates(rebasedRun, f).b).toMatchObject({
+      baseMerged: false,
+      rebase: { status: 'rebased', onto: 'main', error: null, at: 900 }
+    })
+
+    const conflictRun = {
+      ...base,
+      records: {
+        b: {
+          ...base.records.b,
+          rebase: {
+            status: 'conflict' as const,
+            onto: 'main',
+            headSha: 'ccccccc',
+            fromItem: 'a',
+            error: 'CONFLICT in a.txt',
+            at: 950
+          }
+        }
+      }
+    }
+    expect(itemStates(conflictRun, f).b).toMatchObject({
+      baseMerged: true,
+      rebase: { status: 'conflict', onto: 'main', error: 'CONFLICT in a.txt', at: 950 }
+    })
+  })
+
+  it('selects clean, idle stacked items whose lower PR merged and skips dirty/busy/conflicted ones', () => {
+    const r = run(
+      { title: 't', items: [item('a'), item('b', ['a'])] },
+      {
+        mode: 'stack',
+        records: { b: { startedAt: 1, stackedOn: 'a', baseSha: 'aaaaaaa' } }
+      }
+    )
+    const cleanTask = {
+      path: '~/w/b',
+      pr: pr('open', { base: 'me/a', number: 2 }),
+      changed: 0,
+      head: 'h1'
+    }
+    const cleanReview = {
+      a: merged('a'),
+      b: facts({
+        task: cleanTask,
+        agent: 'idle'
+      })
+    }
+    expect(nextToRebase(r, itemStates(r, cleanReview), cleanReview)).toMatchObject([
+      { item: { id: 'b' }, fromItem: 'a', oldBaseSha: 'aaaaaaa', path: '~/w/b', pr: { number: 2 } }
+    ])
+
+    // Dirty worktree is deferred.
+    const dirty = {
+      ...cleanReview,
+      b: { ...cleanReview.b, task: { ...cleanTask, changed: 2 } }
+    }
+    expect(nextToRebase(r, itemStates(r, dirty), dirty)).toEqual([])
+
+    // Active agent is deferred.
+    for (const busy of ['working', 'needs-input'] as const) {
+      const f = { ...cleanReview, b: { ...cleanReview.b, agent: busy } }
+      expect(nextToRebase(r, itemStates(r, f), f)).toEqual([])
+    }
+
+    // Paused, cancelled, merge-mode, rebasing, or missing baseSha are skipped.
+    expect(nextToRebase({ ...r, paused: true }, itemStates(r, cleanReview), cleanReview)).toEqual(
+      []
+    )
+    expect(
+      nextToRebase({ ...r, cancelled: true }, itemStates(r, cleanReview), cleanReview)
+    ).toEqual([])
+    expect(nextToRebase({ ...r, mode: 'merge' }, itemStates(r, cleanReview), cleanReview)).toEqual(
+      []
+    )
+    const rebasing = { ...cleanReview, b: { ...cleanReview.b, rebasing: true } }
+    expect(nextToRebase(r, itemStates(r, rebasing), rebasing)).toEqual([])
+
+    // Recorded conflict on the same HEAD skips retrying, but a new commit HEAD allows retry.
+    const conflicted = {
+      ...r,
+      records: {
+        b: {
+          ...r.records.b,
+          rebase: {
+            status: 'conflict' as const,
+            onto: 'main',
+            headSha: 'h1',
+            fromItem: 'a',
+            error: 'CONFLICT',
+            at: 100
+          }
+        }
+      }
+    }
+    expect(nextToRebase(conflicted, itemStates(conflicted, cleanReview), cleanReview)).toEqual([])
+    const newCommit = {
+      ...cleanReview,
+      b: { ...cleanReview.b, task: { ...cleanTask, head: 'h2' } }
+    }
+    expect(nextToRebase(conflicted, itemStates(conflicted, newCommit), newCommit)).toHaveLength(1)
   })
 })

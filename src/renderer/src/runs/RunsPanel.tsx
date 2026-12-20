@@ -5,7 +5,7 @@ import { runItemFields, type ItemAction } from '@shared/itemActions'
 import type { RunAction, RunItemView, RunView } from '@shared/runs'
 import { actionMenu, type PromptRequest } from '../itemActions'
 import { sessionToShow } from '../tasks/model'
-import { itemDot, itemMeta, phaseLabel, runMeta, sessionsIn } from './model'
+import { itemDot, itemMeta, phaseLabel, rebaseBadge, runMeta, sessionsIn } from './model'
 import { RunDag } from './RunDag'
 
 interface Props {
@@ -86,6 +86,9 @@ export function RunsPanel({
             { type: 'separator' as const }
           ]
         : []),
+      ...(s.rebase?.status === 'conflict' && s.path && !item.external
+        ? [{ id: 'askRebase', label: 'Ask agent to resolve rebase' }]
+        : []),
       {
         id: 'startNow',
         label: 'Start now',
@@ -102,7 +105,13 @@ export function RunsPanel({
     const chosen = await api.menu(items)
     const req = prompts.pick(chosen)
     if (req) onPrompt(req)
-    else if (chosen === 'resumeAgent' && s.path && !item.external) {
+    else if (chosen === 'askRebase' && s.path && !item.external) {
+      const target = s.rebase?.onto ?? 'main'
+      onPrompt({
+        prompt: `The stacked branch under ${item.branch} merged into ${target}, and automatic rebase hit a conflict and was aborted. Please fetch origin, rebase ${item.branch} onto origin/${target}, resolve conflicts, and update the pull request if one is open.`,
+        target: { kind: 'worktree', path: s.path, presetId }
+      })
+    } else if (chosen === 'resumeAgent' && s.path && !item.external) {
       onOpen(s.path, presetId, 'last')
     } else if (chosen === 'openAgent' && s.path && !item.external) {
       onOpen(s.path, presetId)
@@ -212,40 +221,57 @@ export function RunsPanel({
               />
             ) : (
               <ol className="run-items">
-                {run.items.map((item) => (
-                  <li key={item.id}>
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      className={`prs-row task-row run-row phase-${item.state.phase}`}
-                      title={
-                        item.state.phase === 'working' &&
-                        !item.state.agent &&
-                        item.state.path &&
-                        !item.external
-                          ? `${item.id}: ${item.title}\nClick to resume its last session; right-click for more`
-                          : `${item.id}: ${item.title}\nClick to show it; right-click for more`
-                      }
-                      onClick={() => show(run, item)}
-                      onContextMenu={(e) => {
-                        e.preventDefault()
-                        void itemMenu(run, item)
-                      }}
-                    >
-                      <span className={`status-dot ${itemDot(item.state)}`} />
-                      <span className="prs-title">{item.title}</span>
-                      <span className={`task-pr run-phase ${item.state.phase}`}>
-                        {phaseLabel(item.state)}
-                      </span>
-                      <span className="prs-meta">
-                        {item.id} · {itemMeta(item, run, sessionsIn(item, sessions))}
-                        {!item.external && item.presetId && item.presetId !== run.presetId
-                          ? ` · ${presets.find((p) => p.id === item.presetId)?.name ?? item.presetId}`
-                          : ''}
-                      </span>
-                    </button>
-                  </li>
-                ))}
+                {run.items.map((item) => {
+                  const badge = rebaseBadge(item.state)
+                  const baseTip =
+                    item.state.phase === 'working' &&
+                    !item.state.agent &&
+                    item.state.path &&
+                    !item.external
+                      ? `${item.id}: ${item.title}\nClick to resume its last session; right-click for more`
+                      : `${item.id}: ${item.title}\nClick to show it; right-click for more`
+                  return (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        className={`prs-row task-row run-row phase-${item.state.phase}`}
+                        title={badge ? `${baseTip}\n${badge.title}` : baseTip}
+                        onClick={() => show(run, item)}
+                        onContextMenu={(e) => {
+                          e.preventDefault()
+                          void itemMenu(run, item)
+                        }}
+                      >
+                        <span className={`status-dot ${itemDot(item.state)}`} />
+                        <span className="prs-title">{item.title}</span>
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            whiteSpace: 'nowrap'
+                          }}
+                        >
+                          {badge && (
+                            <span className={`task-pr ${badge.tone}`} title={badge.title}>
+                              {badge.label}
+                            </span>
+                          )}
+                          <span className={`task-pr run-phase ${item.state.phase}`}>
+                            {phaseLabel(item.state)}
+                          </span>
+                        </span>
+                        <span className="prs-meta">
+                          {item.id} · {itemMeta(item, run, sessionsIn(item, sessions))}
+                          {!item.external && item.presetId && item.presetId !== run.presetId
+                            ? ` · ${presets.find((p) => p.id === item.presetId)?.name ?? item.presetId}`
+                            : ''}
+                        </span>
+                      </button>
+                    </li>
+                  )
+                })}
               </ol>
             )}
           </li>
