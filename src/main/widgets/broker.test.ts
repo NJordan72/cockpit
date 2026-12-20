@@ -2,7 +2,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test'
-import type { PaneLabel, SessionInfo, WidgetCallResult } from '@shared/widgets'
+import type { WidgetRun } from '@shared/runs'
+import type { PaneLabel, SessionInfo, WidgetCallResult, WidgetEventTopic } from '@shared/widgets'
 import { openableUrl, WidgetBroker, type BrokerDeps } from './broker'
 import { WidgetCallError } from './errors'
 import { parseManifest, type ParsedManifest } from './manifest'
@@ -50,6 +51,7 @@ const widgets = {
   }),
   bare: widget('bare', {}),
   prompter: widget('prompter', { sessions: 'prompt' }),
+  prompter2: widget('prompter2', { sessions: 'prompt' }),
   labeler: widget('labeler', { sessions: 'label', openExternal: ['https://app.example.com/*'] })
 }
 let started: string[]
@@ -58,6 +60,8 @@ let sent: [string, string][]
 let sessions: SessionInfo[]
 let labels: [string, string, PaneLabel | null][]
 let submitted: [string, string, unknown][]
+let runsByWidget: Record<string, WidgetRun[]>
+let emitted: [string, WidgetEventTopic, unknown][]
 
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-broker-'))
@@ -70,8 +74,12 @@ beforeEach(() => {
   sessions = []
   labels = []
   submitted = []
+  runsByWidget = {}
+  emitted = []
   broker = new WidgetBroker({
     widget: (id) => widgets[id as keyof typeof widgets],
+    widgets: () => Object.values(widgets),
+    emitEvent: (widgetId, topic, data) => emitted.push([widgetId, topic, data]),
     storage: new WidgetStorage(dir, () => undefined),
     secrets: secrets as unknown as SecretStore,
     promptSecret: (w, name) => prompt(w, name),
@@ -95,7 +103,7 @@ beforeEach(() => {
             ? { ok: true }
             : { ok: false, error: 'No such run' }
         ),
-      list: () => []
+      list: (widgetId) => runsByWidget[widgetId] ?? []
     }
   })
 })
@@ -332,5 +340,58 @@ describe('WidgetBroker', () => {
   it('refuses fetches to unlisted hosts before any request', async () => {
     const r = await broker.call('full', 'fetch', { url: 'https://evil.example.net/' })
     expect(r).toMatchObject({ ok: false, error: { code: 'permission_denied' } })
+  })
+
+  it('pushes runs updates only to permitted widgets, isolated per widget and deduplicated', () => {
+    const runA: WidgetRun = {
+      id: 'run-a',
+      title: 'Epic A',
+      pending: false,
+      mode: 'merge',
+      paused: false,
+      cancelled: false,
+      finished: false,
+      items: [{ id: 'i1', title: 'Item 1', external: false, phase: 'working', pr: null }]
+    }
+    const runB: WidgetRun = {
+      id: 'run-b',
+      title: 'Epic B',
+      pending: true,
+      mode: 'stack',
+      paused: false,
+      cancelled: false,
+      finished: false,
+      items: []
+    }
+
+    runsByWidget = { prompter: [runA], prompter2: [runB], full: [runA], labeler: [runA] }
+    broker.notifyRuns()
+    // Only widgets with sessions: "prompt" receive runs events, and each sees only its own.
+    expect(emitted).toEqual([
+      ['prompter', 'runs', [runA]],
+      ['prompter2', 'runs', [runB]]
+    ])
+
+    // Unchanged state does not re-emit.
+    emitted = []
+    broker.notifyRuns()
+    expect(emitted).toEqual([])
+
+    // Changing only prompter's run pushes only to prompter.
+    const runADone: WidgetRun = { ...runA, finished: true }
+    runsByWidget.prompter = [runADone]
+    broker.notifyRuns()
+    expect(emitted).toEqual([['prompter', 'runs', [runADone]]])
+
+    // Explicit map push and resetRunsCache work cleanly too.
+    emitted = []
+    broker.resetRunsCache('prompter2')
+    broker.notifyRuns(
+      new Map([
+        ['prompter', [runADone]],
+        ['prompter2', [runB]]
+      ])
+    )
+    expect(emitted).toEqual([['prompter2', 'runs', [runB]]])
   })
 })
