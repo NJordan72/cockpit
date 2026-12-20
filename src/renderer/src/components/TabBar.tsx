@@ -9,17 +9,19 @@ import {
   type TabColor
 } from '@shared/config'
 import type { MenuItem } from '@shared/ipc'
-import { pageLabel } from '@shared/web'
 import type { SessionStatus } from '@shared/widgets'
 import { dragPointer, edgeScrollVelocity } from '../drag'
 import type { KidsStatus } from '../kids/KidsMode'
 import { findPane } from '../layout/model'
 import type { LayoutAction } from '../layout/reducer'
 import {
+  activeTerminalTitle,
   dropIndex,
   folderHidden,
   foregroundTabs,
   normalizePath,
+  tabAutoTitle,
+  tabDisplayTitle,
   type RepoOf,
   type TabFolder
 } from '../layout/tabs'
@@ -46,6 +48,8 @@ interface Props {
   repoOf: RepoOf
   presets: Preset[]
   statuses: ReadonlyMap<string, SessionStatus>
+  /** Live terminal OSC 0/2 titles keyed by pane id. */
+  terminalTitles?: ReadonlyMap<string, string>
   kids: KidsTab | null
   dispatch: (a: LayoutAction) => void
   onNewTab: () => void
@@ -63,9 +67,6 @@ const COLOR_NAMES: Record<TabColor, string> = {
   blue: 'Blue',
   magenta: 'Purple'
 }
-
-const basename = (p: string): string =>
-  p === '~' ? '~' : (p.split('/').filter(Boolean).pop() ?? p)
 
 /** A tab being dragged along its group, and the position it would drop into. */
 interface TabDrag {
@@ -94,18 +95,19 @@ function NameInput({
   onDone
 }: {
   initial: string
-  onDone: (name: string | null) => void
+  onDone: (name: string | null, startedWith: string) => void
 }): React.JSX.Element {
+  const [startedWith] = useState(() => initial)
   const done = useRef(false)
   const finish = (name: string | null): void => {
     if (done.current) return
     done.current = true
-    onDone(name)
+    onDone(name, startedWith)
   }
   return (
     <input
       className="tab-name-input"
-      defaultValue={initial}
+      defaultValue={startedWith}
       maxLength={MAX_TAB_NAME}
       aria-label="Tab name"
       autoFocus
@@ -132,6 +134,7 @@ export function TabBar({
   repoOf,
   presets,
   statuses,
+  terminalTitles,
   kids,
   dispatch,
   onNewTab,
@@ -359,15 +362,9 @@ export function TabBar({
   const renderTab = (tab: Tab, i: number): React.JSX.Element => {
     const pane = findPane(tab.root, tab.activePaneId)
     const preset = presets.find((p) => p.id === pane?.presetId)
-    const auto = !pane
-      ? 'Tab'
-      : pane.url
-        ? (pane.title ?? pageLabel(pane.url))
-        : pane.pr
-          ? `#${String(pane.pr.number)}${pane.title ? ` ${pane.title}` : ''}`
-          : pane.review
-            ? `Diff · ${pane.title ?? pane.review.branch ?? basename(pane.review.dir)}`
-            : `${preset?.name ?? pane.presetId} · ${basename(pane.cwd)}`
+    const auto = tabAutoTitle(tab, { presets, terminalTitles })
+    const display = tabDisplayTitle(tab, { presets, terminalTitles })
+    const hasOscTitle = activeTerminalTitle(tab, terminalTitles) !== null
     const active = !kids && tab.id === layout.activeTabId
     const index = shown.indexOf(tab)
     const dx = offset(tab.pinned === true, i)
@@ -382,7 +379,7 @@ export function TabBar({
     // The active tab shows even when the filter hides its folder.
     const filtered = folderHidden(tab, hiddenDirs, projectsDir, repoOf, homeDir)
     const title = [
-      tab.name ? auto : null,
+      tab.name ? auto : hasOscTitle && pane ? (preset?.name ?? pane.presetId) : null,
       status
         ? (pane?.cwd ?? '')
         : (pane?.url ??
@@ -416,18 +413,18 @@ export function TabBar({
         )}
         {editing === tab.id ? (
           <NameInput
-            initial={tab.name ?? auto}
-            onDone={(name) => {
+            initial={display}
+            onDone={(name, startedWith) => {
               setEditing(null)
               // Saving the automatic label unchanged doesn't set a name.
-              if (name !== null && name.trim() !== (tab.name ?? auto)) {
+              if (name !== null && name.trim() !== startedWith) {
                 dispatch({ type: 'renameTab', tabId: tab.id, name })
               }
               onDone()
             }}
           />
         ) : (
-          <span className="tab-label">{tab.name ?? auto}</span>
+          <span className="tab-label">{display}</span>
         )}
         {!tab.pinned && (
           <button
