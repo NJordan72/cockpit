@@ -37,6 +37,151 @@ export function validHost(host: string): boolean {
   return /^[A-Za-z0-9_.@%[\]:-]{1,255}$/.test(host) && !host.startsWith('-')
 }
 
+/** A concrete Host entry discovered from ~/.ssh/config. */
+export interface SshHostEntry {
+  /** The Host alias from ~/.ssh/config (passed to ssh). */
+  alias: string
+  /** Optional HostName override from the Host block. */
+  hostName?: string
+  /** Optional User override from the Host block. */
+  user?: string
+  /** Optional Port override from the Host block. */
+  port?: number
+}
+
+/** True when `dir` is a valid non-empty remote directory path (no control characters). */
+export function validRemoteDir(dir: string): boolean {
+  const s = dir.trim()
+  if (!s || s.length > 1024) return false
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return false
+  }
+  return true
+}
+
+/** Formats `<host>:<dir>` for a remote pane target, or null when either part is invalid. */
+export function formatRemoteCwd(host: string, dir: string): string | null {
+  const h = host.trim()
+  const d = dir.trim()
+  if (!validHost(h) || !validRemoteDir(d)) return null
+  return `${h}:${d}`
+}
+
+/**
+ * Parses a remote pane cwd of the form `<host>:<dir>` (such as `devbox:~/dev/repo`
+ * or `ubuntu@10.0.0.5:/srv/app`), rejecting URLs (`https://...`) and local paths.
+ */
+export function parseRemoteCwd(cwd: string): { host: string; dir: string } | null {
+  const s = cwd.trim()
+  if (!s) return null
+  const colon = s.startsWith('[') ? s.indexOf(']:') + 1 : s.indexOf(':')
+  if (colon <= 0) return null
+  const host = s.slice(0, colon)
+  const dir = s.slice(colon + 1)
+  if (!validHost(host) || !validRemoteDir(dir)) return null
+  if (dir.startsWith('//')) return null
+  if (dir !== '~' && !dir.startsWith('~/') && !dir.startsWith('/')) return null
+  return { host, dir }
+}
+
+/** Concise display subtitle for an SSH host entry (e.g. `nick@10.0.1.5:2222`). */
+export function formatSshHostDetail(entry: SshHostEntry): string {
+  const target = entry.hostName ?? ''
+  const userHost = entry.user && target ? `${entry.user}@${target}` : target || (entry.user ?? '')
+  if (entry.port !== undefined && entry.port !== 22) {
+    return userHost ? `${userHost}:${String(entry.port)}` : `port ${String(entry.port)}`
+  }
+  return userHost
+}
+
+/**
+ * Moves a listbox selection index by `delta`, clamping safely within `[0, length - 1]`
+ * and returning `0` (never `-1`) when the list is empty.
+ */
+export function moveSelection(current: number, delta: -1 | 1, length: number): number {
+  if (length <= 0) return 0
+  return Math.min(Math.max(0, current + delta), length - 1)
+}
+
+export interface SshHostOption {
+  host: string
+  label: string
+  detail: string
+  tag?: 'preset' | 'ssh' | 'custom'
+}
+
+function hostMatchScore(query: string, text: string): number | null {
+  const q = query.toLowerCase()
+  const t = text.toLowerCase()
+  if (!q) return 0
+  const idx = t.indexOf(q)
+  if (idx !== -1) return idx
+  let ti = 0
+  let gaps = 0
+  for (const ch of q) {
+    const found = t.indexOf(ch, ti)
+    if (found === -1) return null
+    gaps += found - ti
+    ti = found + 1
+  }
+  return 100 + gaps
+}
+
+/**
+ * Ranks discovered SSH hosts (plus an optional preset host and freeform typed host)
+ * for Launcher and Picker remote host selection.
+ */
+export function rankSshHosts(
+  query: string,
+  hosts: readonly SshHostEntry[],
+  presetHost?: string
+): SshHostOption[] {
+  const seen = new Set<string>()
+  const base: SshHostOption[] = []
+  const byAlias = new Map(hosts.map((h) => [h.alias, h]))
+
+  if (presetHost && validHost(presetHost)) {
+    const matched = byAlias.get(presetHost)
+    seen.add(presetHost)
+    base.push({
+      host: presetHost,
+      label: presetHost,
+      detail: matched ? formatSshHostDetail(matched) : 'Preset host',
+      tag: 'preset'
+    })
+  }
+  for (const h of hosts) {
+    if (seen.has(h.alias) || !validHost(h.alias)) continue
+    seen.add(h.alias)
+    base.push({
+      host: h.alias,
+      label: h.alias,
+      detail: formatSshHostDetail(h),
+      tag: 'ssh'
+    })
+  }
+
+  const q = query.trim()
+  if (!q) return base
+
+  const scored = base
+    .map((item, order) => {
+      const byAliasScore = hostMatchScore(q, item.label)
+      const byDetailScore = item.detail ? hostMatchScore(q, item.detail) : null
+      const score = byAliasScore ?? (byDetailScore === null ? null : byDetailScore + 1000)
+      return { item, order, score }
+    })
+    .filter((s): s is { item: SshHostOption; order: number; score: number } => s.score !== null)
+    .sort((a, b) => a.score - b.score || a.order - b.order)
+    .map((s) => s.item)
+
+  if (validHost(q) && !seen.has(q)) {
+    return [{ host: q, label: q, detail: 'Custom SSH host', tag: 'custom' }, ...scored]
+  }
+  return scored
+}
+
 /**
  * An agent session id is passed as a CLI argument and matched against a
  * transcript filename, so it can't start with "-", hold path separators, or

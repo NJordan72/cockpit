@@ -9,19 +9,27 @@ import {
   defaultConfig,
   defaultSidebar,
   defaultWindow,
+  formatRemoteCwd,
+  formatSshHostDetail,
   isTerminalPane,
   migrateConfig,
+  moveSelection,
   normalizeSizes,
+  parseRemoteCwd,
   pushRecentDir,
   pushRecentPage,
+  rankSshHosts,
   readSidebar,
   SIDEBAR_MAX_WIDTH,
   terminalFontStack,
+  validHost,
+  validRemoteDir,
   validSessionId,
   type ActivitySettings,
   type CockpitConfig,
   type PaneNode,
   type RecentDir,
+  type SshHostEntry,
   type WindowState
 } from './config'
 import { findNode } from './frame'
@@ -894,5 +902,79 @@ describe('applySettingsPatch', () => {
     expect(next.tasks).toEqual({ '~/dev/app': { copy: ['.env'] } })
     expect(next.windows).toEqual(base.windows)
     expect(next.appearance).toEqual(base.appearance)
+  })
+})
+
+describe('SSH host and remote target helpers (#64)', () => {
+  it('validates, formats, and parses remote host:dir targets without confusing URLs or local paths', () => {
+    expect(validHost('devbox')).toBe(true)
+    expect(validHost('user@10.0.0.5')).toBe(true)
+    expect(validHost('-bad')).toBe(false)
+    expect(validRemoteDir('~/dev/repo')).toBe(true)
+    expect(validRemoteDir('/srv/app')).toBe(true)
+    expect(validRemoteDir('   ')).toBe(false)
+    expect(validRemoteDir('~/bad\npath')).toBe(false)
+
+    expect(formatRemoteCwd('devbox', '~/dev/repo')).toBe('devbox:~/dev/repo')
+    expect(formatRemoteCwd(' user@box ', ' /srv/app ')).toBe('user@box:/srv/app')
+    expect(formatRemoteCwd('-bad', '~/dev')).toBeNull()
+    expect(formatRemoteCwd('devbox', '')).toBeNull()
+
+    expect(parseRemoteCwd('devbox:~/dev/repo')).toEqual({ host: 'devbox', dir: '~/dev/repo' })
+    expect(parseRemoteCwd('devbox:~')).toEqual({ host: 'devbox', dir: '~' })
+    expect(parseRemoteCwd('ubuntu@10.0.0.5:/srv/app')).toEqual({
+      host: 'ubuntu@10.0.0.5',
+      dir: '/srv/app'
+    })
+    expect(parseRemoteCwd('[::1]:/srv/app')).toEqual({ host: '[::1]', dir: '/srv/app' })
+    for (const nonRemote of [
+      '',
+      '~/dev/app',
+      '/Users/me/dev/app',
+      'https://example.com',
+      'http://localhost:3000',
+      'file:///tmp/a.html',
+      '-bad:~/dev',
+      'devbox:',
+      'devbox:relative/path'
+    ]) {
+      expect(parseRemoteCwd(nonRemote), nonRemote).toBeNull()
+    }
+  })
+
+  it('ranks discovered SSH hosts, includes preset and freeform custom hosts, and clamps empty list navigation to 0', () => {
+    const devbox: SshHostEntry = { alias: 'devbox', hostName: '10.0.1.5', user: 'nick', port: 2222 }
+    const gpu: SshHostEntry = { alias: 'gpu', hostName: 'gpu.internal', user: 'ml', port: 22 }
+    const hosts: SshHostEntry[] = [devbox, gpu]
+    expect(formatSshHostDetail(devbox)).toBe('nick@10.0.1.5:2222')
+    expect(formatSshHostDetail(gpu)).toBe('ml@gpu.internal')
+
+    expect(rankSshHosts('', hosts, 'devbox')).toEqual([
+      { host: 'devbox', label: 'devbox', detail: 'nick@10.0.1.5:2222', tag: 'preset' },
+      { host: 'gpu', label: 'gpu', detail: 'ml@gpu.internal', tag: 'ssh' }
+    ])
+    expect(rankSshHosts('ml@', hosts)).toEqual([
+      { host: 'ml@', label: 'ml@', detail: 'Custom SSH host', tag: 'custom' },
+      { host: 'gpu', label: 'gpu', detail: 'ml@gpu.internal', tag: 'ssh' }
+    ])
+    expect(rankSshHosts('ubuntu@10.1.2.3', hosts)).toEqual([
+      {
+        host: 'ubuntu@10.1.2.3',
+        label: 'ubuntu@10.1.2.3',
+        detail: 'Custom SSH host',
+        tag: 'custom'
+      }
+    ])
+    // Invalid host strings are not offered as custom hosts.
+    expect(rankSshHosts('bad host name', hosts)).toEqual([])
+
+    // Keyboard navigation never clamps to -1 on an empty list.
+    expect(moveSelection(0, 1, 0)).toBe(0)
+    expect(moveSelection(0, -1, 0)).toBe(0)
+    expect(moveSelection(0, 1, 1)).toBe(0)
+    expect(moveSelection(0, 1, 3)).toBe(1)
+    expect(moveSelection(2, 1, 3)).toBe(2)
+    expect(moveSelection(0, -1, 3)).toBe(0)
+    expect(moveSelection(2, -1, 3)).toBe(1)
   })
 })
