@@ -144,6 +144,69 @@ describe('Updates', () => {
     h.updates.failed(new Error('boom'))
     expect(h.updates.current).toEqual({ kind: 'ready', version: '0.3.1' })
   })
+
+  it('prevents double restart dialogs while one is already in flight', async () => {
+    let resolveAsk = (_restart: boolean): void => undefined
+    const asked: string[] = []
+    let installs = 0
+    const u = new Updates({
+      currentVersion: '0.3.0',
+      check: () => Promise.resolve(),
+      install: () => installs++,
+      askToRestart: (version) => {
+        asked.push(version)
+        return new Promise<boolean>((r) => {
+          resolveAsk = r
+        })
+      },
+      tell: () => undefined,
+      canAsk: () => true,
+      onChange: () => undefined
+    })
+
+    u.downloaded('0.3.1')
+    expect(asked).toEqual(['0.3.1'])
+
+    // Multi-window menu clicks while dialog is still open must not open a second dialog.
+    u.checkNow()
+    u.checkNow()
+    u.nudge()
+    expect(asked).toEqual(['0.3.1'])
+
+    // Dismissing with Later frees the guard so a later menu click asks again.
+    resolveAsk(false)
+    await settle()
+    expect(installs).toBe(0)
+
+    u.checkNow()
+    expect(asked).toEqual(['0.3.1', '0.3.1'])
+    resolveAsk(true)
+    await settle()
+    expect(installs).toBe(1)
+    u.close()
+  })
+
+  it('nudge() immediately offers a deferred update without waiting for the next check timer', async () => {
+    h.canAsk = false
+    // No-op before any update is ready.
+    h.updates.nudge()
+    expect(h.asked).toEqual([])
+
+    h.updates.downloaded('0.3.1')
+    await settle()
+    expect(h.asked).toEqual([])
+
+    // Leaving Kids Mode: canAsk flips true and nudge() asks immediately (no timer advance).
+    h.canAsk = true
+    h.updates.nudge()
+    await settle()
+    expect(h.asked).toEqual(['0.3.1'])
+
+    // User chose Later: a subsequent nudge() does not pester again.
+    h.updates.nudge()
+    await settle()
+    expect(h.asked).toEqual(['0.3.1'])
+  })
 })
 
 function session(status: SessionStatus, agent: AgentKind | null = null): SessionInfo {
