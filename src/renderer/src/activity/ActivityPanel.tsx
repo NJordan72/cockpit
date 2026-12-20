@@ -12,14 +12,19 @@ import { ACTIVITY_TABS, type ActivityTab } from '@shared/config'
 import type { PaneSession } from '@shared/ipc'
 import { fileFields, type ItemAction } from '@shared/itemActions'
 import { actionMenu, type ActionMenu, type PromptRequest } from '../itemActions'
+import { notifyReviewFocus } from '../review/model'
 import { formatAgo } from '../sessions'
+import { terminals } from '../terminal/registry'
+import { webPanes } from '../web/registry'
 import {
   filterLog,
   formatClock,
   formatDuration,
   gitCode,
+  gitFileFullPath,
   KIND_LABEL,
   loggedCount,
+  shouldReviewFileTouch,
   splitPath,
   toggleFilter,
   type LogFilter
@@ -91,6 +96,14 @@ export function ActivityPanel({
   const open = !settings.collapsed
   const running = activity?.agents.some((a) => a.status === 'running') ?? false
 
+  const openReview = useCallback(
+    (dir: string, focusFile?: string) => {
+      if (focusFile) notifyReviewFocus(dir, focusFile)
+      onReview(dir, focusFile)
+    },
+    [onReview]
+  )
+
   const counts: Record<ActivityTab, string> = {
     log: String(loggedCount(activity)),
     files: String(activity?.files.length ?? 0),
@@ -155,13 +168,20 @@ export function ActivityPanel({
             filter={fileFilter}
             onFilter={setFileFilter}
             actions={fileActions}
-            onReview={(focusFile) => onReview(git?.root ?? session.cwd, focusFile)}
+            inGitRepo={git !== null}
+            onReview={(focusFile) => openReview(git?.root ?? session.cwd, focusFile)}
             onPrompt={onPrompt}
           />
         ) : settings.tab === 'agents' ? (
           <AgentsView agents={activity?.agents ?? []} running={running} />
         ) : (
-          <GitView git={git} onReview={(dir, focusFile) => onReview(dir, focusFile)} />
+          <GitView
+            session={session}
+            git={git}
+            actions={fileActions}
+            onReview={openReview}
+            onPrompt={onPrompt}
+          />
         ))}
     </section>
   )
@@ -373,8 +393,12 @@ function LogView({
             onKeyDown={(e) => {
               if (e.key === 'Escape') {
                 e.preventDefault()
+                e.stopPropagation()
                 if (query) onQuery('')
                 e.currentTarget.blur()
+                const term = terminals.get(session.id)
+                if (term) term.focus()
+                else webPanes.get(session.id)?.focus()
               }
             }}
           />
@@ -489,6 +513,7 @@ function FilesView({
   filter,
   onFilter,
   actions,
+  inGitRepo,
   onReview,
   onPrompt
 }: {
@@ -497,11 +522,19 @@ function FilesView({
   filter: FileFilter
   onFilter: (f: FileFilter) => void
   actions: readonly ItemAction[]
+  inGitRepo: boolean
   onReview: (focusFile?: string) => void
   onPrompt: (req: PromptRequest) => void
 }): React.JSX.Element {
   const shown = files.filter((f) => (f.change === 'read' ? filter.read : filter.edited))
   const now = useNow(AGO_EVERY_MS)
+  const canReviewFile = (f: FileTouch): boolean => shouldReviewFileTouch(f, inGitRepo)
+
+  const activateFile = (f: FileTouch): void => {
+    if (canReviewFile(f)) onReview(f.display)
+    else window.cockpit.editor.openFile(f.path)
+  }
+
   return (
     <>
       <div className="activity-toolbar">
@@ -533,11 +566,23 @@ function FilesView({
                 f.edits ? `${String(f.edits)} edit${f.edits === 1 ? '' : 's'}` : '',
                 f.reads ? `${String(f.reads)} read${f.reads === 1 ? '' : 's'}` : ''
               ]
+              const clickHint = canReviewFile(f)
+                ? 'Click to review diff · Right-click for more'
+                : 'Click to open in editor · Right-click for more'
               return (
                 <li
                   key={f.path}
-                  className="file-row"
-                  title={`${f.path}\n${times.filter(Boolean).join(', ')}\nRight-click for more`}
+                  className="file-row clickable"
+                  role="button"
+                  tabIndex={0}
+                  title={`${f.path}\n${times.filter(Boolean).join(', ')}\n${clickHint}`}
+                  onClick={() => activateFile(f)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      activateFile(f)
+                    }
+                  }}
                   onContextMenu={(e) => {
                     e.preventDefault()
                     void fileMenu(
@@ -631,11 +676,17 @@ function AgentsView({
 }
 
 function GitView({
+  session,
   git,
-  onReview
+  actions,
+  onReview,
+  onPrompt
 }: {
+  session: PaneSession
   git: GitStatus | null | undefined
+  actions: readonly ItemAction[]
   onReview: (dir: string, focusFile?: string) => void
+  onPrompt: (req: PromptRequest) => void
 }): React.JSX.Element {
   const now = useNow(AGO_EVERY_MS)
   if (git === undefined) return <Empty>Reading git…</Empty>
@@ -669,12 +720,32 @@ function GitView({
         <ul className="activity-list">
           {git.files.map((f) => {
             const [dir, base] = splitPath(f.path)
+            const fullPath = gitFileFullPath(git.root, f.path)
             return (
               <li
                 key={f.path}
                 className="file-row clickable"
-                title={`${f.from ? `${f.from} → ${f.path}` : f.path}\nClick to review diff`}
+                role="button"
+                tabIndex={0}
+                title={`${f.from ? `${f.from} → ${f.path}` : f.path}\nClick to review diff · Right-click for more`}
                 onClick={() => onReview(git.root, f.path)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    onReview(git.root, f.path)
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  void fileMenu(
+                    fullPath,
+                    {
+                      menu: actionMenu('file', actions, fileFields(fullPath), { here: session }),
+                      run: onPrompt
+                    },
+                    () => onReview(git.root, f.path)
+                  )
+                }}
               >
                 <span className={`git-xy${f.index === '?' ? ' untracked' : ''}`}>
                   <span className="staged">{gitCode(f)[0]}</span>

@@ -5,6 +5,7 @@ import {
   type ActivityEntry,
   type ActivityKind,
   type ActivityUpdate,
+  type FileTouch,
   type GitFile,
   type PaneActivity
 } from '@shared/activity'
@@ -124,4 +125,23 @@ export function splitPath(p: string): [dir: string, base: string] {
 export function gitCode(f: GitFile): string {
   const letter = (c: string): string => (c === '.' ? ' ' : c)
   return letter(f.index) + letter(f.worktree)
+}
+
+/** Full path for a repo-relative GitFile under `root`. */
+export function gitFileFullPath(root: string, filePath: string): string {
+  const prefix = root.length > 1 ? root.replace(/\/+$/, '') : root
+  return prefix === '/' ? `/${filePath}` : `${prefix}/${filePath}`
+}
+
+/** True when left-clicking a touched file should open diff review instead of the editor. */
+export function shouldReviewFileTouch(
+  file: Pick<FileTouch, 'change' | 'display'>,
+  inGitRepo: boolean
+): boolean {
+  return (
+    inGitRepo &&
+    file.change !== 'read' &&
+    !file.display.startsWith('~') &&
+    !file.display.startsWith('/')
+  )
 }

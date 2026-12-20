@@ -1,11 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { AgentPlan, GitStatus, PaneActivity } from '@shared/activity'
+import { createGitStore, type GitStore } from './gitStore'
 import { applyUpdate } from './model'
 
-/** How often git is read while the Activity panel is on screen. */
-const GIT_POLL_MS = 10_000
-/** How long after the agent did something git is read again (it may have edited or committed). */
-const GIT_SETTLE_MS = 1200
+export { createGitStore, type GitStore, type GitStoreDeps } from './gitStore'
 
 /** A pane's activity, kept current. null until main has answered for this pane. */
 export function usePaneActivity(paneId: string): PaneActivity | null {
@@ -67,57 +65,49 @@ export function usePanePlans(paneId: string | null): AgentPlan[] | null {
   return plans?.paneId === paneId ? plans.plans : null
 }
 
+let sharedGitStore: GitStore | null = null
+
+function getSharedGitStore(): GitStore {
+  sharedGitStore ??= createGitStore({
+    fetchGit: (paneId) => window.cockpit.activity.git(paneId)
+  })
+  return sharedGitStore
+}
+
 /**
  * The pane's repository: undefined until it's been read, null when its
  * directory isn't in one. Read while `active`, and again shortly after
- * `changeKey` changes.
+ * `changeKey` changes. Shared per `paneId` across callers so Toolbar and
+ * ActivityPanel use a single poller without duplicate IPC calls.
  */
 export function useGit(
   paneId: string,
   active: boolean,
   changeKey: string
 ): GitStatus | null | undefined {
-  const api = window.cockpit
-  const [git, setGit] = useState<{ paneId: string; status: GitStatus | null } | null>(null)
-  const load = useRef<(() => void) | null>(null)
+  const store = getSharedGitStore()
+  const subscribe = useCallback(
+    (listener: () => void) => store.subscribe(paneId, listener),
+    [store, paneId]
+  )
+  const getSnapshot = useCallback(() => store.getSnapshot(paneId), [store, paneId])
+  const status = useSyncExternalStore(subscribe, getSnapshot)
 
   useEffect(() => {
     if (!active) return
-    let cancelled = false
-    let busy = false
-    const read = (): void => {
-      if (busy) return
-      busy = true
-      void api.activity.git(paneId).then(
-        (status) => {
-          busy = false
-          if (!cancelled) setGit({ paneId, status })
-        },
-        () => {
-          busy = false
-        }
-      )
-    }
-    load.current = read
-    read()
-    const timer = setInterval(read, GIT_POLL_MS)
-    window.addEventListener('focus', read)
-    return () => {
-      cancelled = true
-      load.current = null
-      clearInterval(timer)
-      window.removeEventListener('focus', read)
-    }
-  }, [api, paneId, active])
+    return store.activate(paneId)
+  }, [store, paneId, active])
 
+  const prevRef = useRef({ paneId, changeKey })
   useEffect(() => {
-    const t = setTimeout(() => load.current?.(), GIT_SETTLE_MS)
-    return () => {
-      clearTimeout(t)
+    const prev = prevRef.current
+    prevRef.current = { paneId, changeKey }
+    if (active && prev.paneId === paneId && prev.changeKey !== changeKey) {
+      store.nudge(paneId)
     }
-  }, [changeKey])
+  }, [store, paneId, active, changeKey])
 
-  return git?.paneId === paneId ? git.status : undefined
+  return status
 }
 
 /** The time now, updated every `everyMs` (or held, when null). */
