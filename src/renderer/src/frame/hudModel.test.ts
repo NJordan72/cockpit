@@ -171,6 +171,29 @@ describe('traffic', () => {
     ).toBe('app — idle · 10k · Click to focus')
   })
 
+  it('sizes blip context percentage to the session model (1M vs 200k)', () => {
+    const [opus1m, sonnet200k, over200k] = blips([
+      session('opus', { tokens: 545_000, model: 'claude-opus-5-5', status: 'working' }),
+      session('old', { tokens: 100_000, model: 'claude-sonnet-4-5-20250929', status: 'idle' }),
+      session('wide', { tokens: 350_000, model: null, status: 'working' })
+    ])
+    expect(opus1m).toMatchObject({
+      tag: '545k',
+      contextPercent: 55,
+      tooltip: 'opus — working · 545k (55%) · Click to focus'
+    })
+    expect(sonnet200k).toMatchObject({
+      tag: '100k',
+      contextPercent: 50,
+      tooltip: 'old — idle · 100k (50%) · Click to focus'
+    })
+    expect(over200k).toMatchObject({
+      tag: '350k',
+      contextPercent: 35,
+      tooltip: 'wide — working · 350k (35%) · Click to focus'
+    })
+  })
+
   it('formats annunciator tooltips and computes non-overlapping interactive hit rects', () => {
     const [work, input, done] = annunciators([
       session('a', { status: 'working' }),

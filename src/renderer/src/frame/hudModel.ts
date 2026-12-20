@@ -1,7 +1,7 @@
 // The built-in banner: a head-up display whose traffic is your agent
 // sessions. Pure geometry and data here; Hud.tsx draws it.
 import type { SessionStatus } from '@shared/widgets'
-import { contextPressure, DEFAULT_CONTEXT_LIMIT, STATUS_LABEL } from '../sessions'
+import { contextLimit, contextPressure, STATUS_LABEL } from '../sessions'
 
 /** Sizes scale with the banner's height; 180 px is the Cockpit layout's. */
 export interface HudMetrics {
@@ -108,6 +108,7 @@ export interface BlipSource {
   name?: string
   tabName?: string | null
   title?: string | null
+  model?: string | null
   contextLimit?: number | null
   message?: string | null
   background?: { label: string } | null
@@ -174,7 +175,10 @@ export function blips(sessions: readonly BlipSource[]): Blip[] {
     .map((s) => {
       const displayName = blipDisplayName(s)
       const tag = s.tokens === null ? null : formatTokens(s.tokens)
-      const pressure = contextPressure(s.tokens, s.contextLimit ?? DEFAULT_CONTEXT_LIMIT)
+      const pressure = contextPressure(
+        s.tokens,
+        s.contextLimit ?? contextLimit(s.model ?? null, s.tokens)
+      )
       const contextPercent = pressure?.percent ?? null
       const base = {
         id: s.id,
