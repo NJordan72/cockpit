@@ -1,15 +1,18 @@
 import fs from 'node:fs'
+import fsPromises from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from 'bun:test'
 import {
   agyLastUsed,
   claudeLastUsed,
   claudeProjectDir,
+  CODEX_SCAN_TTL_MS,
   codexLastUsed,
   hasAgentSession,
   parseAgyLatest,
-  parseCodexCwd
+  parseCodexCwd,
+  setBounded
 } from './history'
 
 const T = Date.UTC(2026, 9, 17) / 1000
@@ -35,6 +38,16 @@ describe('claudeProjectDir', () => {
       '-Users-me-dev-web--claude-worktrees-sc-1'
     )
   })
+
+  it('resolves symlinks with realpathSync and falls back for missing paths', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cockpit-sym-'))
+    const real = path.join(tmp, 'real-proj')
+    const link = path.join(tmp, 'link-proj')
+    fs.mkdirSync(real)
+    fs.symlinkSync(real, link)
+    expect(claudeProjectDir(link)).toBe(claudeProjectDir(real))
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
 })
 
 describe('parseCodexCwd', () => {
@@ -42,10 +55,31 @@ describe('parseCodexCwd', () => {
     expect(parseCodexCwd(meta('/Users/me/dev/a "b"').slice(0, 300))).toBe('/Users/me/dev/a "b"')
   })
 
+  it('allows whitespace around the colon in type and cwd fields', () => {
+    expect(
+      parseCodexCwd('{ "type" : "session_meta", "payload": { "cwd" : "/Users/me/dev/app" } }')
+    ).toBe('/Users/me/dev/app')
+  })
+
   it('ignores other first lines and relative paths', () => {
     expect(parseCodexCwd('{"type":"event_msg","payload":{"cwd":"/x"}}')).toBeNull()
     expect(parseCodexCwd(meta('relative'))).toBeNull()
     expect(parseCodexCwd('')).toBeNull()
+  })
+})
+
+describe('setBounded', () => {
+  it('bounds map size with LRU eviction', () => {
+    const map = new Map<string, number>()
+    setBounded(map, 'a', 1, 2)
+    setBounded(map, 'b', 2, 2)
+    // Touch 'a' so 'b' becomes the oldest entry.
+    setBounded(map, 'a', 1, 2)
+    setBounded(map, 'c', 3, 2)
+    expect([...map.entries()]).toEqual([
+      ['a', 1],
+      ['c', 3]
+    ])
   })
 })
 
@@ -158,5 +192,59 @@ describe('usage history', () => {
     expect(await hasAgentSession('codex', '/dev/b', homes)).toBe(false)
     expect(await hasAgentSession('agy', '/dev/a', homes)).toBe(true)
     expect(await hasAgentSession('agy', '/dev/b', homes)).toBe(false)
+  })
+
+  it('finds Claude sessions through a symlinked working directory', async () => {
+    const homes = {
+      claude: path.join(root, 'claude'),
+      codex: path.join(root, 'codex'),
+      agy: path.join(root, 'agy')
+    }
+    const real = path.join(root, 'real-repo')
+    const link = path.join(root, 'link-repo')
+    fs.mkdirSync(real)
+    fs.symlinkSync(real, link)
+    put(path.join(homes.claude, 'projects', claudeProjectDir(real), 'sess-1.jsonl'), '{}', T)
+
+    expect(await hasAgentSession('claude', link, homes)).toBe(true)
+    expect(await hasAgentSession('claude', link, homes, 'sess-1')).toBe(true)
+    expect((await claudeLastUsed([link], homes.claude)).get(link)).toBe(T * 1000)
+  })
+
+  it('batches and caches codexLastUsed across concurrent and rapid hasAgentSession checks', async () => {
+    const homes = {
+      claude: path.join(root, 'claude'),
+      codex: path.join(root, 'codex'),
+      agy: path.join(root, 'agy')
+    }
+    const day = path.join(homes.codex, 'sessions', '2026', '10', '17')
+    put(path.join(day, 'rollout-2026-10-17T09-00-00-a.jsonl'), meta('/dev/a'), T)
+
+    const readdirSpy = vi.spyOn(fsPromises, 'readdir')
+    try {
+      const now = 10_000_000
+      setSystemTime(now)
+      const [a, b, c] = await Promise.all([
+        hasAgentSession('codex', '/dev/a', homes),
+        hasAgentSession('codex', '/dev/b', homes),
+        hasAgentSession('codex', '/dev/c', homes)
+      ])
+      expect([a, b, c]).toEqual([true, false, false])
+      const callsAfterFirst = readdirSpy.mock.calls.length
+      expect(callsAfterFirst).toBeGreaterThan(0)
+
+      // Sequential call within TTL reuses the cached scan without touching disk again.
+      expect(await hasAgentSession('codex', '/dev/a', homes)).toBe(true)
+      expect(readdirSpy.mock.calls.length).toBe(callsAfterFirst)
+
+      // After TTL expires, a new session written to disk is discovered.
+      put(path.join(day, 'rollout-2026-10-17T10-00-00-b.jsonl'), meta('/dev/b'), T + 10)
+      setSystemTime(now + CODEX_SCAN_TTL_MS + 10)
+      expect(await hasAgentSession('codex', '/dev/b', homes)).toBe(true)
+      expect(readdirSpy.mock.calls.length).toBeGreaterThan(callsAfterFirst)
+    } finally {
+      readdirSpy.mockRestore()
+      setSystemTime()
+    }
   })
 })
