@@ -64,4 +64,52 @@ describe('readReviewDiff', () => {
       fs.rmSync(root, { recursive: true, force: true })
     }
   }, 30_000)
+
+  it('preserves accented, CJK, and emoji filenames across tracked diffs and untracked files', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ck-review-utf8-')))
+    const repoDir = path.join(root, 'repo')
+    try {
+      const git = (cwd: string, ...args: string[]): void => {
+        execFileSync('git', ['-C', cwd, ...args], { stdio: 'ignore' })
+      }
+      fs.mkdirSync(repoDir)
+      git(repoDir, 'init', '-q', '-b', 'main')
+      // Explicitly enable core.quotePath=true in repo config to verify our override & decoder.
+      git(repoDir, 'config', 'core.quotePath', 'true')
+      fs.writeFileSync(path.join(repoDir, 'café.ts'), 'export const a = 1\n')
+      fs.writeFileSync(path.join(repoDir, '日本語.ts'), 'export const b = 1\n')
+      git(repoDir, 'add', '.')
+      git(
+        repoDir,
+        '-c',
+        'user.email=t@t',
+        '-c',
+        'user.name=t',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-qm',
+        'init'
+      )
+
+      // Modify accented & CJK files, add a staged emoji file, and leave an untracked emoji file.
+      fs.writeFileSync(path.join(repoDir, 'café.ts'), 'export const a = 2\n')
+      fs.writeFileSync(path.join(repoDir, '日本語.ts'), 'export const b = 2\n')
+      fs.writeFileSync(path.join(repoDir, '🚀-launch.ts'), 'export const c = 3\n')
+      git(repoDir, 'add', '🚀-launch.ts')
+      fs.writeFileSync(path.join(repoDir, '🎉-new.txt'), 'yay\n')
+
+      const res = await readReviewDiff(repoDir)
+      expect(res.ok).toBe(true)
+      if (!res.ok) return
+
+      const byPath = new Map(res.diff.files.map((f) => [f.path.normalize('NFC'), f.status]))
+      expect(byPath.get('café.ts')).toBe('modified')
+      expect(byPath.get('日本語.ts')).toBe('modified')
+      expect(byPath.get('🚀-launch.ts')).toBe('added')
+      expect(byPath.get('🎉-new.txt')).toBe('untracked')
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
 })

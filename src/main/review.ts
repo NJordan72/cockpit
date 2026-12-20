@@ -181,9 +181,29 @@ export async function readReviewDiff(dir: string): Promise<ReviewDiffResult> {
 
   // `git diff <target>` compares <target> directly to the working tree,
   // combining commits since merge-base, staged changes, and unstaged changes.
+  // Disable core.quotePath so non-ASCII paths aren't octal-escaped unnecessarily
+  // (parseUnifiedDiff still decodes any C-escaped quoted paths cleanly).
   const diffArgs = diffTarget
-    ? ['diff', '--no-ext-diff', '--no-color', '-M', '--unified=3', diffTarget]
-    : ['diff', '--no-ext-diff', '--no-color', '-M', '--unified=3', '--cached']
+    ? [
+        '-c',
+        'core.quotePath=false',
+        'diff',
+        '--no-ext-diff',
+        '--no-color',
+        '-M',
+        '--unified=3',
+        diffTarget
+      ]
+    : [
+        '-c',
+        'core.quotePath=false',
+        'diff',
+        '--no-ext-diff',
+        '--no-color',
+        '-M',
+        '--unified=3',
+        '--cached'
+      ]
 
   const [diffRes, untrackedRes] = await Promise.all([
     git(root, diffArgs, MAX_DIFF_BUFFER),

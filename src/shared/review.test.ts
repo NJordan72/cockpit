@@ -4,6 +4,7 @@ import {
   isReviewRef,
   parseUnifiedDiff,
   startsCollapsed,
+  unquoteGitPath,
   type ReviewComment
 } from './review'
 
@@ -129,6 +130,47 @@ describe('parseUnifiedDiff', () => {
     const { files, truncated } = parseUnifiedDiff(raw, { maxFiles: 2 })
     expect(files.map((f) => f.path)).toEqual(['a.ts', 'b.ts'])
     expect(truncated).toBe(true)
+  })
+
+  it('decodes UTF-8 octal-escaped accented, CJK, and emoji filenames without mojibake', () => {
+    const raw = [
+      // café.ts: é = 0xC3 0xA9 = \303\251
+      'diff --git "a/src/caf\\303\\251.ts" "b/src/caf\\303\\251.ts"',
+      '--- "a/src/caf\\303\\251.ts"',
+      '+++ "b/src/caf\\303\\251.ts"',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new',
+      // 日本語.ts: 日=\346\227\245 本=\346\234\254 語=\350\252\236
+      'diff --git "a/docs/\\346\\227\\245\\346\\234\\254\\350\\252\\236.md" "b/docs/\\346\\227\\245\\346\\234\\254\\350\\252\\236.md"',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ "b/docs/\\346\\227\\245\\346\\234\\254\\350\\252\\236.md"',
+      '@@ -0,0 +1 @@',
+      '+こんにちは',
+      // Rename ASCII -> emoji: 🚀 = 0xF0 0x9F 0x9A 0x80 = \360\237\232\200
+      'diff --git a/launch.ts "b/\\360\\237\\232\\200 launch.ts"',
+      'similarity index 100%',
+      'rename from launch.ts',
+      'rename to "\\360\\237\\232\\200 launch.ts"'
+    ].join('\n')
+
+    const { files } = parseUnifiedDiff(raw)
+    expect(files.map((f) => [f.path, f.oldPath, f.status])).toEqual([
+      ['src/café.ts', null, 'modified'],
+      ['docs/日本語.md', null, 'added'],
+      ['🚀 launch.ts', 'launch.ts', 'renamed']
+    ])
+  })
+})
+
+describe('unquoteGitPath', () => {
+  it('decodes C escapes, multi-byte UTF-8 octal runs, and mixed literal UTF-8 with quotes', () => {
+    expect(unquoteGitPath('plain/file.ts')).toBe('plain/file.ts')
+    expect(unquoteGitPath('"a/caf\\303\\251.ts"')).toBe('a/café.ts')
+    expect(unquoteGitPath('"\\346\\227\\245\\346\\234\\254\\350\\252\\236.txt"')).toBe('日本語.txt')
+    expect(unquoteGitPath('"\\360\\237\\232\\200-rocket.ts"')).toBe('🚀-rocket.ts')
+    expect(unquoteGitPath('"café \\"quoted\\"\\t🚀.ts"')).toBe('café "quoted"\t🚀.ts')
   })
 })
 
