@@ -155,6 +155,16 @@ export function AppearanceTab({
   } | null>(null)
   const view = optimisticView?.base === configView ? optimisticView.value : configView
 
+  const configMacOptionIsMeta = config.terminal.macOptionIsMeta ?? true
+  const [optimisticMacOption, setOptimisticMacOption] = useState<{
+    base: boolean
+    value: boolean
+  } | null>(null)
+  const macOptionIsMeta =
+    optimisticMacOption?.base === configMacOptionIsMeta
+      ? optimisticMacOption.value
+      : configMacOptionIsMeta
+
   useEffect(() => {
     let cancelled = false
     let pushed = false
@@ -208,6 +218,17 @@ export function AppearanceTab({
     void window.cockpit.config.save({}).catch((err: unknown) => {
       setStatusNote(`Could not update layout: ${String(err)}`)
     })
+  }
+
+  const applyMacOptionIsMeta = (next: boolean): void => {
+    setOptimisticMacOption({ base: configMacOptionIsMeta, value: next })
+    setStatusNote(null)
+    void window.cockpit.config
+      .save({ terminal: { macOptionIsMeta: next } })
+      .catch((err: unknown) => {
+        setOptimisticMacOption(null)
+        setStatusNote(`Could not update Option as Meta: ${String(err)}`)
+      })
   }
 
   const themeCards = useMemo(
@@ -759,9 +780,18 @@ export function AppearanceTab({
           </label>
         </div>
 
+        <label className="settings-check">
+          <input
+            type="checkbox"
+            checked={macOptionIsMeta}
+            onChange={(e) => applyMacOptionIsMeta(e.target.checked)}
+          />
+          <span>Option as Meta (Alt) in terminals</span>
+        </label>
+
         <span className="settings-help">
-          macOS Option key acts as Meta (Alt) in terminals by default. Font family and scrollback
-          are editable in the General tab.
+          Applies live to open terminals. Disable to compose accented characters with macOS Option.
+          Font family and scrollback are editable in the General tab.
         </span>
       </div>
     </div>

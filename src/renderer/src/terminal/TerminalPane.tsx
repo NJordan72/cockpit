@@ -234,7 +234,7 @@ export function TerminalPane({
       fontSize: settings.fontSize,
       lineHeight: TERMINAL_LINE_HEIGHT,
       cursorBlink: true,
-      macOptionIsMeta: true,
+      macOptionIsMeta: settings.macOptionIsMeta ?? true,
       macOptionClickForcesSelection: true,
       allowProposedApi: true,
       scrollback: settings.scrollback,
@@ -538,6 +538,14 @@ export function TerminalPane({
       term.options.scrollback = settings.scrollback
     }
   }, [settings.scrollback])
+
+  useEffect(() => {
+    const term = termRef.current
+    const next = settings.macOptionIsMeta ?? true
+    if (term && term.options.macOptionIsMeta !== next) {
+      term.options.macOptionIsMeta = next
+    }
+  }, [settings.macOptionIsMeta])
 
   useEffect(() => {
     const term = termRef.current
