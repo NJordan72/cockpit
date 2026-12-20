@@ -68,5 +68,9 @@
     "typescript": "~5.9",
     "typescript-eslint": "^8.71.2",
     "vite": "8"
+  },
+  "overrides": {
+    "node-gyp": "^13.2.0",
+    "tar": "^8.1.10"
   }
 }

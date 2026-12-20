@@ -81,7 +81,7 @@ export default defineConfig({
     resolve: { alias: shared },
     plugins: [react(), cspPlugin()],
     build: {
-      rollupOptions: { input: resolve(__dirname, 'src/renderer/index.html') }
+      rolldownOptions: { input: resolve(__dirname, 'src/renderer/index.html') }
     }
   }
 })
