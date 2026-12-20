@@ -33,26 +33,40 @@ interface Session {
   output: PtyOutput
 }
 
+const MAX_DIM = 65535
+
+function clampDim(n: number, min: number, fallback: number): number {
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(MAX_DIM, Math.max(min, Math.floor(n)))
+}
+
 /** Owns every PTY. Each PTY is tied to the WebContents that created it. */
 export class PtyManager {
   private sessions = new Map<string, Session>()
+  /** Panes whose process exited on its own and haven't been closed or restarted yet. */
+  private exited = new Map<string, WebContents>()
 
-  constructor(private readonly observer: PtyObserver) {}
+  constructor(
+    private readonly observer: PtyObserver,
+    private readonly spawnPty: typeof pty.spawn = pty.spawn
+  ) {}
 
-  /** Starts a PTY under `id`, replacing any running one without reporting it as killed. */
+  /** Starts a PTY under `id`, replacing any running or exited one without reporting it as killed. */
   create(owner: WebContents, opts: SpawnOptions): { pid: number } {
     this.stop(opts.id)
+    this.exited.delete(opts.id)
 
-    const shell = process.env.SHELL ?? '/bin/zsh'
+    const envShell = process.env.SHELL?.trim()
+    const shell = envShell && envShell.length > 0 ? envShell : '/bin/zsh'
     // -l gives the user's full login environment (PATH from mise, etc.).
     // A preset command runs through the same login shell so it sees that PATH.
     const args = opts.command ? ['-l', '-c', opts.command] : ['-l']
     const env = spawnEnv(process.env, opts.env)
 
-    const proc = pty.spawn(shell, args, {
+    const proc = this.spawnPty(shell, args, {
       name: 'xterm-256color',
-      cols: Math.max(opts.cols, 2),
-      rows: Math.max(opts.rows, 1),
+      cols: clampDim(opts.cols, 2, 80),
+      rows: clampDim(opts.rows, 1, 24),
       cwd: opts.cwd,
       env
     })
@@ -61,8 +75,20 @@ export class PtyManager {
       send: (data) => {
         if (!owner.isDestroyed()) owner.send(IPC.ptyData, opts.id, data)
       },
-      pause: () => proc.pause(),
-      resume: () => proc.resume()
+      pause: () => {
+        try {
+          proc.pause()
+        } catch {
+          // The process may have exited before backpressure paused it.
+        }
+      },
+      resume: () => {
+        try {
+          proc.resume()
+        } catch {
+          // The process may have exited before backpressure resumed it.
+        }
+      }
     })
     const session: Session = { proc, owner, output }
     this.sessions.set(opts.id, session)
@@ -76,6 +102,7 @@ export class PtyManager {
       // Only report if this PTY is still the one registered under the id.
       if (this.sessions.get(opts.id) !== session) return
       this.sessions.delete(opts.id)
+      this.exited.set(opts.id, owner)
       // The last of the output goes before the exit notice.
       output.flush()
       output.dispose()
@@ -114,17 +141,22 @@ export class PtyManager {
 
   resize(id: string, cols: number, rows: number): void {
     const s = this.sessions.get(id)
-    if (!s || cols < 2 || rows < 1) return
+    if (!s || !Number.isFinite(cols) || !Number.isFinite(rows)) return
+    const c = Math.min(MAX_DIM, Math.floor(cols))
+    const r = Math.min(MAX_DIM, Math.floor(rows))
+    if (c < 2 || r < 1) return
     try {
-      if (cols !== s.proc.cols || rows !== s.proc.rows) this.observer.resized(id)
-      s.proc.resize(cols, rows)
+      if (c !== s.proc.cols || r !== s.proc.rows) this.observer.resized(id)
+      s.proc.resize(c, r)
     } catch {
       // The process may have exited between the check and the call.
     }
   }
 
   kill(id: string): void {
-    if (this.stop(id)) this.observer.killed(id)
+    const live = this.stop(id)
+    const exited = this.exited.delete(id)
+    if (live || exited) this.observer.killed(id)
   }
 
   private stop(id: string): boolean {
@@ -141,10 +173,11 @@ export class PtyManager {
   }
 
   killAllFor(owner: WebContents): void {
-    for (const [id, s] of this.sessions) if (s.owner === owner) this.kill(id)
+    for (const [id, s] of [...this.sessions]) if (s.owner === owner) this.kill(id)
+    for (const [id, o] of [...this.exited]) if (o === owner) this.kill(id)
   }
 
   killAll(): void {
-    for (const id of [...this.sessions.keys()]) this.kill(id)
+    for (const id of [...this.sessions.keys(), ...this.exited.keys()]) this.kill(id)
   }
 }
