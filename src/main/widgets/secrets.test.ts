@@ -132,10 +132,10 @@ describe('SecretStore', () => {
     await store.set('hello', 'token', 'saved')
 
     state.available = false
-    expect(store.set('hello', 'token', 'next')).rejects.toMatchObject({
+    await expect(store.set('hello', 'token', 'next')).rejects.toMatchObject({
       code: 'unavailable'
     })
-    expect(store.get('hello', 'token')).rejects.toMatchObject({ code: 'unavailable' })
+    await expect(store.get('hello', 'token')).rejects.toMatchObject({ code: 'unavailable' })
   })
 
   it('deletes existing secrets and ignores missing ones', async () => {

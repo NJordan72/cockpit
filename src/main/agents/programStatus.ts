@@ -71,8 +71,10 @@ export function programSignal(
   }
 }
 
-const same = (a: ProgramStatus, b: ProgramStatus | null): boolean =>
-  b !== null && a.state === b.state && a.kind === b.kind && a.msg === b.msg
+const same = (a: ProgramStatus, b: ProgramStatus | null): boolean => {
+  if (!b) return false
+  return a.state === b.state && a.kind === b.kind && a.msg === b.msg
+}
 
 /**
  * Reads the reports about a program's own state out of its pane's output,

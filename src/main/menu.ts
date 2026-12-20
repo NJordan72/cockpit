@@ -36,7 +36,7 @@ const WINDOW_COUNTS = ['One Window', 'Two Windows', 'Three Windows']
  * the chrome. Terminal shortcuts (Cmd+K, Cmd+T, ...) are deliberately absent
  * so the renderer receives them.
  */
-export function buildMenu(handlers: MenuHandlers): Menu {
+export function buildMenu(handlers: MenuHandlers): Electron.Menu {
   const themeItems: MenuItemConstructorOptions[] = handlers.themes.map((t) => ({
     id: `theme:${t.id}`,
     label: t.error ? `${t.name} (can't be read)` : t.name,
@@ -155,7 +155,7 @@ export function buildMenu(handlers: MenuHandlers): Menu {
  * shortcuts would still fire, so there is nothing here to quit, hide, close,
  * minimize, or reload with.
  */
-export function buildKidsMenu(handlers: { onAbout: () => void }): Menu {
+export function buildKidsMenu(handlers: { onAbout: () => void }): Electron.Menu {
   return Menu.buildFromTemplate([
     { label: app.name, submenu: [{ label: 'About Cockpit', click: handlers.onAbout }] }
   ])

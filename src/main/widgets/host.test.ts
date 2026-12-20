@@ -343,9 +343,9 @@ describe('WidgetHost.detach secret prompt ownership', () => {
 
     // Untrusted sender is rejected.
     trustedSender = () => false
-    expect(invokeWidgetCall(win1.wc, 'beta', 'secrets.get', { name: 'token' })).rejects.toThrow(
-      'untrusted sender'
-    )
+    await expect(
+      invokeWidgetCall(win1.wc, 'beta', 'secrets.get', { name: 'token' })
+    ).rejects.toThrow('untrusted sender')
   })
 
   it('cancels pending prompts cleanly on close()', async () => {
@@ -454,7 +454,7 @@ describe('WidgetHost reload and openDir IPCs', () => {
     expect(win.sent.some(([ch]) => ch === IPC.widgetsChanged)).toBe(true)
 
     trustedSender = () => false
-    expect(invokeChannel<WidgetInfo[]>(IPC.widgetsReload, win.wc)).rejects.toThrow(
+    await expect(invokeChannel<WidgetInfo[]>(IPC.widgetsReload, win.wc)).rejects.toThrow(
       'untrusted sender'
     )
   })
@@ -470,11 +470,13 @@ describe('WidgetHost reload and openDir IPCs', () => {
     expect(fakeShell.openPath).toHaveBeenCalledWith(widgetsDir)
 
     fakeShell.openPath.mockResolvedValueOnce('No such file or directory')
-    expect(invokeChannel<undefined>(IPC.widgetsOpenDir, win.wc)).rejects.toThrow(
+    await expect(invokeChannel<undefined>(IPC.widgetsOpenDir, win.wc)).rejects.toThrow(
       'No such file or directory'
     )
 
     trustedSender = () => false
-    expect(invokeChannel<undefined>(IPC.widgetsOpenDir, win.wc)).rejects.toThrow('untrusted sender')
+    await expect(invokeChannel<undefined>(IPC.widgetsOpenDir, win.wc)).rejects.toThrow(
+      'untrusted sender'
+    )
   })
 })
