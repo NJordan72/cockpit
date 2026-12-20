@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { DEFAULT_PRESETS } from '@shared/config'
 import { claudeProjectDir } from './agents/history'
 import {
+  activeProcessCwds,
   foldTaskDirs,
   listDirs,
   normalizeAbsolutePath,
@@ -229,5 +230,21 @@ describe('parseLsofCwds and processCwdsSync', () => {
     expect(parseLsofError({ status: 1, killed: true, stdout })).toEqual(new Map())
     expect(parseLsofError({ status: 2, signal: null, stdout })).toEqual(new Map())
     expect(parseLsofError(null)).toEqual(new Map())
+  })
+
+  it('lists active process cwds including the current process cwd', async () => {
+    const cwds = await activeProcessCwds()
+    for (const dir of cwds) expect(dir.startsWith('/')).toBe(true)
+    const expected = fs.realpathSync(process.cwd())
+    const normalized = new Set(
+      [...cwds].map((d) => {
+        try {
+          return fs.realpathSync(d)
+        } catch {
+          return d
+        }
+      })
+    )
+    expect(normalized.has(expected)).toBe(true)
   })
 })

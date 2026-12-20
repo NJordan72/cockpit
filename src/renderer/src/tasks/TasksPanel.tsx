@@ -1,11 +1,33 @@
-import { useEffect } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { Preset } from '@shared/config'
 import type { MenuItem, PaneSession } from '@shared/ipc'
 import { taskFields, type ItemAction } from '@shared/itemActions'
-import { mergedAndClean, type TaskInfo } from '@shared/tasks'
+import {
+  mergedAndClean,
+  type CleanupApplyResult,
+  type CleanupCandidate,
+  type CleanupSelection,
+  type TaskInfo
+} from '@shared/tasks'
 import { PortPills } from '../components/PortPills'
 import { actionMenu, type PromptRequest } from '../itemActions'
-import { prChip, prTone, sessionsByTask, sessionToShow, taskMeta } from './model'
+import {
+  cleanupSubtitle,
+  cleanupTitle,
+  fallbackCleanupCandidates,
+  groupCleanupByRepo,
+  prChip,
+  prTone,
+  sessionsByTask,
+  sessionToShow,
+  taskMeta,
+  toCleanupSelections
+} from './model'
+
+type TasksCleanupApi = typeof window.cockpit.tasks & {
+  listCleanup?: () => Promise<CleanupCandidate[]>
+  applyCleanup?: (selected: CleanupSelection[]) => Promise<CleanupApplyResult>
+}
 
 interface Props {
   tasks: readonly TaskInfo[]
@@ -24,6 +46,18 @@ interface Props {
   /** Open (or focus) a split web pane beside a task's pane at a detected local server URL. */
   onOpenPort: (paneId: string, url: string) => void
   onPrompt: (req: PromptRequest) => void
+  /** Optional scanner for guided worktree & merged-branch cleanup (#50). */
+  onListCleanup?: () => Promise<CleanupCandidate[]>
+  /** Optional applier for guided worktree & merged-branch cleanup (#50). */
+  onApplyCleanup?: (selected: CleanupSelection[]) => Promise<CleanupApplyResult>
+}
+
+function badgeColor(badge: string): string {
+  if (badge === 'clean') return 'var(--green)'
+  if (badge.includes('merged')) return 'var(--magenta)'
+  if (badge.startsWith('in ')) return 'var(--accent)'
+  if (badge === 'missing folder' || badge === 'prune metadata') return 'var(--yellow)'
+  return 'var(--muted)'
 }
 
 /** Every task's worktree, newest first, with its pull request and what's open in it. */
@@ -38,19 +72,110 @@ export function TasksPanel({
   onReveal,
   onReview,
   onOpenPort,
-  onPrompt
+  onPrompt,
+  onListCleanup,
+  onApplyCleanup
 }: Props): React.JSX.Element {
   const api = window.cockpit
+  const tasksApi = api.tasks as TasksCleanupApi
   const open = sessionsByTask(tasks, sessions)
   const merged = tasks.filter(mergedAndClean).length
   // gh's complaint, when it has the same one about every task (not installed, logged out).
   const errors = new Set(tasks.map((t) => t.prError))
   const ghError = tasks.length > 0 && errors.size === 1 ? [...errors][0] : null
 
+  const [cleanupOpen, setCleanupOpen] = useState(false)
+  const [cleanupLoading, setCleanupLoading] = useState(false)
+  const [cleanupApplying, setCleanupApplying] = useState(false)
+  const [candidates, setCandidates] = useState<CleanupCandidate[]>([])
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [cleanupNotice, setCleanupNotice] = useState<string | null>(null)
+  const [cleanupError, setCleanupError] = useState<string | null>(null)
+
+  const groups = useMemo(() => groupCleanupByRepo(candidates), [candidates])
+
   // Fresh pull request states when the panel comes into view.
   useEffect(() => {
     if (visible) api.tasks.refresh()
   }, [api, visible])
+
+  const scanCleanup = useCallback(async (): Promise<void> => {
+    setCleanupLoading(true)
+    setCleanupError(null)
+    try {
+      const listFn = onListCleanup ?? tasksApi.listCleanup
+      const found = listFn ? await listFn() : fallbackCleanupCandidates(tasks, sessions)
+      setCandidates(found)
+      setSelectedIds(new Set(found.filter((c) => c.recommended).map((c) => c.id)))
+    } catch (err) {
+      setCleanupError(err instanceof Error ? err.message : 'Could not scan repositories')
+    } finally {
+      setCleanupLoading(false)
+    }
+  }, [onListCleanup, tasksApi, tasks, sessions])
+
+  const openCleanup = (): void => {
+    if (cleanupOpen) {
+      setCleanupOpen(false)
+      return
+    }
+    setCleanupNotice(null)
+    setCleanupOpen(true)
+    void scanCleanup()
+  }
+
+  const toggleCandidate = (id: string): void => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const applyCleanup = async (): Promise<void> => {
+    const picks = toCleanupSelections(candidates, selectedIds)
+    if (picks.length === 0 || cleanupApplying) return
+    setCleanupApplying(true)
+    setCleanupError(null)
+    setCleanupNotice(null)
+    try {
+      const applyFn = onApplyCleanup ?? tasksApi.applyCleanup
+      let result: CleanupApplyResult
+      if (applyFn) {
+        result = await applyFn(picks)
+      } else {
+        const results = []
+        for (const p of picks) {
+          if (p.path) {
+            const ok = await api.tasks.remove(p.path)
+            results.push({ id: p.id, ok, ...(ok ? {} : { error: 'Cancelled or failed' }) })
+          }
+        }
+        const removed = results.filter((r) => r.ok).length
+        result = { removed, failed: results.length - removed, results }
+      }
+      const failedReasons = result.results
+        .filter((r) => !r.ok && r.error)
+        .map((r) => r.error)
+        .slice(0, 2)
+      if (result.removed > 0 && result.failed === 0) {
+        setCleanupNotice(
+          `Cleaned ${String(result.removed)} ${result.removed === 1 ? 'item' : 'items'}.`
+        )
+      } else if (result.failed > 0) {
+        setCleanupError(
+          `Cleaned ${String(result.removed)}, ${String(result.failed)} skipped${failedReasons.length > 0 ? `: ${failedReasons.join('; ')}` : ''}.`
+        )
+      }
+      api.tasks.refresh(true)
+      await scanCleanup()
+    } catch (err) {
+      setCleanupError(err instanceof Error ? err.message : 'Cleanup failed')
+    } finally {
+      setCleanupApplying(false)
+    }
+  }
 
   const show = (task: TaskInfo): void => {
     const s = sessionToShow(open.get(task.path) ?? [])
@@ -92,6 +217,8 @@ export function TasksPanel({
     else if (chosen === 'remove') void api.tasks.remove(task.path)
   }
 
+  const selectedCount = candidates.filter((c) => selectedIds.has(c.id)).length
+
   return (
     <div className="tasks">
       <div className="activity-toolbar">
@@ -101,23 +228,231 @@ export function TasksPanel({
         <button
           type="button"
           tabIndex={-1}
-          className="activity-chip"
-          disabled={merged === 0}
-          title="Remove the tasks whose pull request merged, with nothing newer in them"
-          onClick={() => void api.tasks.cleanUp()}
+          className={`activity-chip${cleanupOpen ? ' active' : ''}`}
+          title="Review finished worktrees (including non-Cockpit ones) and merged local branches"
+          onClick={openCleanup}
         >
-          Clean up merged{merged > 0 ? ` (${String(merged)})` : ''}
+          Clean up…{merged > 0 ? ` (${String(merged)})` : ''}
         </button>
         <button
           type="button"
           tabIndex={-1}
           className="prs-refresh"
           title="Refresh"
-          onClick={() => api.tasks.refresh(true)}
+          onClick={() => {
+            api.tasks.refresh(true)
+            if (cleanupOpen) void scanCleanup()
+          }}
         >
           ⟳
         </button>
       </div>
+      {cleanupOpen && (
+        <section
+          aria-label="Clean up worktrees and branches"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            margin: '4px 8px 8px',
+            padding: 8,
+            border: '1px solid var(--border)',
+            borderRadius: 'var(--radius)',
+            background: 'var(--bg-raised)',
+            maxHeight: '55%',
+            minHeight: 0
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <strong style={{ fontSize: 12, flex: 1 }}>Clean up worktrees &amp; branches</strong>
+            {candidates.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  className="activity-chip"
+                  disabled={cleanupApplying}
+                  onClick={() => setSelectedIds(new Set(candidates.map((c) => c.id)))}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  className="activity-chip"
+                  disabled={cleanupApplying}
+                  onClick={() => setSelectedIds(new Set())}
+                >
+                  None
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              tabIndex={-1}
+              className="activity-chip"
+              disabled={cleanupLoading || cleanupApplying}
+              onClick={() => setCleanupOpen(false)}
+            >
+              Close
+            </button>
+          </div>
+          {cleanupLoading ? (
+            <p className="activity-empty" style={{ margin: '4px 0' }}>
+              Scanning repositories for clean, merged worktrees and local branches…
+            </p>
+          ) : groups.length === 0 ? (
+            <p className="activity-empty" style={{ margin: '4px 0' }}>
+              Nothing safe to clean up. Dirty worktrees, unpushed commits, active panes, and default
+              branches are always kept.
+            </p>
+          ) : (
+            <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {groups.map((group) => (
+                <div key={group.repo}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'baseline',
+                      gap: 6,
+                      fontSize: 11,
+                      marginBottom: 4
+                    }}
+                  >
+                    <span style={{ fontWeight: 600, color: 'var(--fg)' }}>{group.label}</span>
+                    <span
+                      style={{
+                        color: 'var(--muted)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis'
+                      }}
+                    >
+                      {group.repo}
+                    </span>
+                  </div>
+                  <ul
+                    style={{
+                      listStyle: 'none',
+                      margin: 0,
+                      padding: 0,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4
+                    }}
+                  >
+                    {group.items.map((c) => {
+                      const checked = selectedIds.has(c.id)
+                      const subtitle = cleanupSubtitle(c)
+                      return (
+                        <li key={c.id}>
+                          <label
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'auto 1fr',
+                              columnGap: 8,
+                              rowGap: 2,
+                              alignItems: 'start',
+                              padding: '4px 6px',
+                              borderRadius: 'var(--radius)',
+                              background: checked ? 'var(--bg)' : 'transparent',
+                              cursor: 'pointer',
+                              fontSize: 12
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={cleanupApplying}
+                              style={{ margin: '2px 0 0', accentColor: 'var(--accent)' }}
+                              onChange={() => toggleCandidate(c.id)}
+                            />
+                            <span style={{ minWidth: 0 }}>
+                              <span
+                                style={{
+                                  display: 'block',
+                                  fontWeight: 500,
+                                  color: 'var(--fg)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap'
+                                }}
+                              >
+                                {cleanupTitle(c)}
+                              </span>
+                              {subtitle && (
+                                <span
+                                  style={{
+                                    display: 'block',
+                                    fontSize: 11,
+                                    color: 'var(--muted)',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap'
+                                  }}
+                                  title={subtitle}
+                                >
+                                  {subtitle}
+                                </span>
+                              )}
+                              <span
+                                style={{
+                                  display: 'flex',
+                                  flexWrap: 'wrap',
+                                  gap: 4,
+                                  marginTop: 2
+                                }}
+                              >
+                                {c.badges.map((b) => (
+                                  <span
+                                    key={b}
+                                    style={{
+                                      fontSize: 10,
+                                      padding: '1px 5px',
+                                      borderRadius: 'var(--radius)',
+                                      border: '1px solid var(--border)',
+                                      color: badgeColor(b)
+                                    }}
+                                  >
+                                    {b}
+                                  </span>
+                                ))}
+                              </span>
+                            </span>
+                          </label>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          )}
+          {cleanupNotice && (
+            <p style={{ margin: 0, fontSize: 11, color: 'var(--green)' }}>{cleanupNotice}</p>
+          )}
+          {cleanupError && (
+            <p style={{ margin: 0, fontSize: 11, color: 'var(--danger)' }}>{cleanupError}</p>
+          )}
+          {candidates.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 11, color: 'var(--muted)', flex: 1 }}>
+                Local only; remote branches are never deleted.
+              </span>
+              <button
+                type="button"
+                tabIndex={-1}
+                className="activity-chip"
+                disabled={selectedCount === 0 || cleanupApplying}
+                onClick={() => void applyCleanup()}
+              >
+                {cleanupApplying
+                  ? 'Cleaning…'
+                  : `Clean selected${selectedCount > 0 ? ` (${String(selectedCount)})` : ''}`}
+              </button>
+            </div>
+          )}
+        </section>
+      )}
       {tasks.length === 0 ? (
         <p className="activity-empty">
           No tasks. A task is a branch in a worktree of its own, so agents don&apos;t share files.

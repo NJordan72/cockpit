@@ -1,7 +1,18 @@
 import { describe, expect, it } from 'bun:test'
 import type { PaneSession } from '@shared/ipc'
 import type { TaskInfo, TaskPr } from '@shared/tasks'
-import { prChip, prTone, sessionsByTask, sessionToShow, taskMeta } from './model'
+import {
+  cleanupSubtitle,
+  cleanupTitle,
+  fallbackCleanupCandidates,
+  groupCleanupByRepo,
+  prChip,
+  prTone,
+  sessionsByTask,
+  sessionToShow,
+  taskMeta,
+  toCleanupSelections
+} from './model'
 
 const pr = (extra: Partial<TaskPr> = {}): TaskPr => ({
   number: 12,
@@ -112,5 +123,46 @@ describe('sessions in tasks', () => {
     expect(
       taskMeta(task('~/.cockpit/worktrees/app/a', { changed: 1 }), here.length, here, 20_000)
     ).toBe('app · 2 terminals · 1 changed · 2m · 7 tools · 50k tok')
+  })
+
+  it('groups cleanup candidates by repo and builds fallback selections excluding active panes', () => {
+    const t1 = task('~/.cockpit/worktrees/app/a', {
+      branch: 'feat/a',
+      pr: pr({ state: 'merged', number: 5, title: 'Ship A' }),
+      inPr: true
+    })
+    const t2 = task('~/.cockpit/worktrees/app/b', {
+      branch: 'feat/b',
+      pr: pr({ state: 'merged', number: 6, title: 'Ship B' }),
+      inPr: true
+    })
+    const t3 = task('~/.cockpit/worktrees/web/c', {
+      repo: '~/dev/web',
+      branch: 'feat/c',
+      pr: pr({ state: 'merged', number: 7, title: 'Ship C' }),
+      inPr: true
+    })
+    // Active session in t2 excludes t2 from fallback cleanup candidates.
+    const candidates = fallbackCleanupCandidates([t1, t2, t3], [session('s1', t2.path)])
+    expect(candidates.map((c) => c.branch)).toEqual(['feat/a', 'feat/c'])
+    const groups = groupCleanupByRepo(candidates)
+    expect(groups.map((g) => [g.label, g.items.length])).toEqual([
+      ['app', 1],
+      ['web', 1]
+    ])
+    const first = candidates[0]
+    if (!first) throw new Error('missing candidate')
+    expect(cleanupTitle(first)).toBe('feat/a')
+    expect(cleanupSubtitle(first)).toBe('~/.cockpit/worktrees/app/a')
+    expect(toCleanupSelections(candidates, new Set([first.id]))).toEqual([
+      {
+        id: first.id,
+        kind: 'worktree',
+        repo: '~/dev/app',
+        path: '~/.cockpit/worktrees/app/a',
+        branch: 'feat/a',
+        deleteBranch: true
+      }
+    ])
   })
 })

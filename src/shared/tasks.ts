@@ -233,3 +233,154 @@ export function prLabel(pr: TaskPr): string {
   if (pr.checks === 'pending') return 'checks'
   return 'open'
 }
+
+/** Minimum idle time before a non-Cockpit worktree is eligible for cleanup (24 hours). */
+export const NON_COCKPIT_IDLE_MS = 24 * 60 * 60 * 1000
+
+export type CleanupKind = 'worktree' | 'prunable-worktree' | 'branch'
+
+/** Where a worktree lives so the user can tell Cockpit tasks from external/agent worktrees. */
+export type WorktreeOrigin = 'cockpit' | 'claude' | 'external'
+
+/** How git or GitHub proved a worktree or branch is safe to clean up. */
+export type CleanupReason = 'pr-merged' | 'in-default' | 'missing-dir'
+
+export interface CleanupCandidate {
+  /** Stable identifier for selecting and applying this cleanup item. */
+  id: string
+  kind: CleanupKind
+  /** Repository's main checkout, with ~ for home. */
+  repo: string
+  /** Worktree path (with ~ for home), or null for standalone local branches. */
+  path: string | null
+  /** Branch name (without refs/heads/), or null for detached/unknown worktrees. */
+  branch: string | null
+  /** Whether deleting this worktree will also delete its local branch. */
+  deleteBranch: boolean
+  /** Cockpit task worktree, .claude/worktrees, or another non-Cockpit worktree. */
+  origin?: WorktreeOrigin
+  reason: CleanupReason
+  /** Merged pull request metadata when proven via GitHub PR. */
+  pr?: Pick<TaskPr, 'number' | 'title' | 'url'> | null
+  /** Last modified timestamp of the worktree in ms since epoch, when applicable. */
+  mtimeMs?: number
+  /** Whether this item is pre-selected by default in the guided review UI. */
+  recommended: boolean
+  /** Short safety/origin badges displayed in the guided review UI. */
+  badges: string[]
+}
+
+export interface CleanupSelection {
+  id: string
+  kind: CleanupKind
+  /** Repository's main checkout, with ~ for home (or absolute path). */
+  repo: string
+  /** Worktree path for worktree / prunable-worktree items, or null for branches. */
+  path: string | null
+  /** Local branch name, or null for detached/prunable worktrees without a branch. */
+  branch: string | null
+  deleteBranch?: boolean
+}
+
+export interface CleanupItemResult {
+  id: string
+  ok: boolean
+  error?: string
+}
+
+export interface CleanupApplyResult {
+  removed: number
+  failed: number
+  results: CleanupItemResult[]
+}
+
+export interface CleanupListOptions {
+  /** Optional configured projectsDir whose child git repos are also scanned. */
+  projectsDir?: string
+  /** Minimum idle age (ms) required for non-Cockpit worktrees. Defaults to 24 hours. */
+  minNonCockpitIdleMs?: number
+  /** Override current timestamp (ms) for deterministic testing. */
+  now?: number
+}
+
+const stripTrailing = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, '') : p)
+
+/** True when `child` is `parent` itself or inside `parent` on a path segment boundary. */
+export function pathContains(parent: string, child: string): boolean {
+  const p = stripTrailing(parent)
+  const c = stripTrailing(child)
+  if (!p || !c) return false
+  if (p === '/') return c.startsWith('/')
+  return c === p || c.startsWith(`${p}/`)
+}
+
+/** Classifies a worktree path as Cockpit-managed, Claude Code (.claude/worktrees), or external. */
+export function classifyWorktreeOrigin(
+  worktreePath: string,
+  cockpitRoot: string,
+  repoPath: string
+): WorktreeOrigin {
+  if (cockpitRoot && pathContains(cockpitRoot, worktreePath)) return 'cockpit'
+  const claudeDir = `${stripTrailing(repoPath)}/.claude/worktrees`
+  if (
+    pathContains(claudeDir, worktreePath) ||
+    /(?:^|\/)\.claude\/worktrees(?:\/|$)/.test(worktreePath)
+  ) {
+    return 'claude'
+  }
+  return 'external'
+}
+
+/** Stable identifier for a cleanup candidate across list -> apply. */
+export function cleanupCandidateId(kind: CleanupKind, repo: string, target: string): string {
+  return `${kind}:${stripTrailing(repo)}:${stripTrailing(target)}`
+}
+
+/**
+ * True when `branch` is a repository's default branch or currently checked out
+ * in the main checkout and must never be deleted.
+ */
+export function isProtectedBranch(
+  branch: string,
+  defaultBranch: string | null,
+  mainBranch: string | null
+): boolean {
+  if (!branch) return true
+  if (defaultBranch && branch === defaultBranch) return true
+  if (mainBranch && branch === mainBranch) return true
+  // Fallback guard when git couldn't identify a remote default branch.
+  if (!defaultBranch && (branch === 'main' || branch === 'master')) return true
+  return false
+}
+
+/** Builds concise safety/provenance badges for a cleanup candidate. */
+export function buildCleanupBadges(opts: {
+  kind: CleanupKind
+  origin?: WorktreeOrigin
+  reason: CleanupReason
+  pr?: Pick<TaskPr, 'number'> | null
+  defaultBranch?: string | null
+  deleteBranch?: boolean
+}): string[] {
+  const badges: string[] = []
+  if (opts.kind === 'prunable-worktree') {
+    badges.push('missing folder', 'prune metadata')
+    return badges
+  }
+  if (opts.kind === 'worktree') {
+    badges.push('clean')
+    if (opts.origin === 'claude') badges.push('Claude worktree')
+    else if (opts.origin === 'external') badges.push('external worktree')
+  } else {
+    badges.push('local branch')
+  }
+  if (opts.reason === 'pr-merged') {
+    badges.push(opts.pr ? `PR #${String(opts.pr.number)} merged` : 'PR merged')
+  } else if (opts.reason === 'in-default') {
+    badges.push(`in ${opts.defaultBranch ?? 'default'}`)
+  }
+  if (opts.kind === 'worktree' && opts.deleteBranch) {
+    badges.push('deletes branch')
+  }
+  return badges
+}

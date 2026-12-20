@@ -234,3 +234,32 @@ export function processCwdsSync(pids: readonly number[]): Map<number, string> {
 export function processCwdSync(pid: number): string | null {
   return processCwdsSync([pid]).get(pid) ?? null
 }
+
+/**
+ * Current working directories of all live processes owned by the current user,
+ * via a single `lsof -d cwd` call. Used to avoid removing non-Cockpit worktrees
+ * where an external terminal or subagent process is still active.
+ */
+export function activeProcessCwds(timeoutMs = 3000): Promise<Set<string>> {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null
+  const args =
+    uid !== null ? ['-w', '-a', '-u', String(uid), '-d', 'cwd', '-Fn'] : ['-w', '-d', 'cwd', '-Fn']
+  return new Promise((resolve) => {
+    execFile('lsof', args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout) => {
+      const out = err
+        ? parseLsofError({
+            status: typeof err.code === 'number' ? err.code : undefined,
+            signal: err.signal,
+            killed: err.killed,
+            code: err.code,
+            stdout
+          })
+        : parseLsofCwds(stdout)
+      const dirs = new Set<string>()
+      for (const dir of out.values()) {
+        if (dir.startsWith('/')) dirs.add(dir)
+      }
+      resolve(dirs)
+    })
+  })
+}
