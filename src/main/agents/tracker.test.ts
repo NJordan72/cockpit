@@ -350,4 +350,104 @@ describe('with hooks', () => {
     tracker.exit('p1')
     expect(state()).toMatchObject({ status: 'exited', activeMs: 3500 })
   })
+
+  it('does not drop a hooked pane to idle on hookedQuietMs while a tool is running', () => {
+    const call = { id: 'toolu_1', scope: 'Bash@main' }
+    tracker.report('t1', report({ kind: 'working', clears: true }))
+    tracker.report('t1', report({ kind: 'working', starts: call }))
+    // Even long silence during a quiet Bash build/test keeps working.
+    vi.advanceTimersByTime(DEFAULT_TIMINGS.hookedQuietMs * 3)
+    expect(status()).toBe('working')
+
+    // Once the tool finishes, normal hookedQuietMs applies again.
+    tracker.report('t1', report({ kind: 'working', ends: call }))
+    expect(status()).toBe('working')
+    vi.advanceTimersByTime(DEFAULT_TIMINGS.hookedQuietMs + 10)
+    expect(status()).toBe('idle')
+  })
+
+  it('clears stuck working state promptly on Esc, including active running tools', () => {
+    const call = { id: 'toolu_1', scope: 'Bash@main' }
+    tracker.report('t1', report({ kind: 'working', clears: true }))
+    tracker.report('t1', report({ kind: 'working', starts: call }))
+    // Bare Esc starts the short interrupt window (even with a running tool).
+    tracker.input('p1', '\x1b')
+    // Brief "Interrupted" redraw refreshes it, then silence ends the turn promptly.
+    vi.advanceTimersByTime(100)
+    tracker.output('p1')
+    vi.advanceTimersByTime((DEFAULT_TIMINGS.interruptQuietMs ?? 1000) - 50)
+    expect(status()).toBe('working')
+    vi.advanceTimersByTime(100)
+    expect(status()).toBe('idle')
+
+    // Stale running tool was cleared: a new turn without a tool times out normally.
+    tracker.report('t1', report({ kind: 'working', clears: true }))
+    vi.advanceTimersByTime(DEFAULT_TIMINGS.hookedQuietMs + 10)
+    expect(status()).toBe('idle')
+  })
+
+  it('does not false-idle on Esc if output keeps streaming or another hook arrives', () => {
+    const call = { id: 'toolu_1', scope: 'Bash@main' }
+    tracker.report('t1', report({ kind: 'working', clears: true }))
+    tracker.report('t1', report({ kind: 'working', starts: call }))
+    tracker.input('p1', '\x1b')
+    // Spinner keeps animating (e.g. Esc in vim mode didn't interrupt).
+    stream(2000)
+    expect(status()).toBe('working')
+    // Next hook clears the interrupted flag and restores the running-tool guard.
+    tracker.report('t1', report({ kind: 'working', starts: { id: 'toolu_2', scope: 'Read@main' } }))
+    vi.advanceTimersByTime(DEFAULT_TIMINGS.hookedQuietMs * 2)
+    expect(status()).toBe('working')
+  })
+
+  it('clears a permission dialog promptly on bare Esc and clears stale tools on Stop/UserPromptSubmit/idle', () => {
+    const call = { id: 'toolu_1', scope: 'Bash@main' }
+    tracker.report('t1', report({ kind: 'working', starts: call }))
+    tracker.report(
+      't1',
+      report({ kind: 'waiting', key: 'Bash:1', scope: call.scope, message: 'May I?' })
+    )
+    expect(status()).toBe('needs-input')
+    tracker.input('p1', '\x1b')
+    expect(status()).toBe('working')
+    vi.advanceTimersByTime((DEFAULT_TIMINGS.interruptQuietMs ?? 1000) + 10)
+    expect(status()).toBe('idle')
+
+    // Unresolved PermissionRequest cleared immediately by UserPromptSubmit or Stop or OSC idle.
+    tracker.report('t1', report({ kind: 'working', starts: call }))
+    tracker.report(
+      't1',
+      report({ kind: 'waiting', key: 'Bash:1', scope: call.scope, message: 'May I?' })
+    )
+    tracker.report('t1', report({ kind: 'working', clears: true }))
+    expect(status()).toBe('working')
+    // Stale running tool from previous turn was cleared by clears: true.
+    vi.advanceTimersByTime(DEFAULT_TIMINGS.hookedQuietMs + 10)
+    expect(status()).toBe('idle')
+
+    // OSC 7501 idle clears stuck working + running tool immediately.
+    tracker.report('t1', report({ kind: 'working', starts: call }))
+    tracker.reportPane('p1', report({ kind: 'idle', keepDone: true }))
+    expect(status()).toBe('idle')
+  })
+
+  it('transitions straight to idle without flashing done when the pane is focused', () => {
+    const focusedChanges: [string, string | null, string][] = []
+    const t = new StatusTracker(
+      (id, prev, next) => focusedChanges.push([id, prev?.status ?? null, next.status]),
+      DEFAULT_TIMINGS,
+      (id) => id === 'p1'
+    )
+    t.spawn('p1', 'tok', 'claude')
+    t.report('tok', report({ kind: 'working', clears: true }))
+    vi.advanceTimersByTime(2500)
+    t.report('tok', report({ kind: 'done', message: 'Finished' }))
+    expect(t.get('p1')).toMatchObject({ status: 'idle', activeMs: 2500, doneMessage: null })
+    expect(focusedChanges).toEqual([
+      ['p1', null, 'idle'],
+      ['p1', 'idle', 'working'],
+      ['p1', 'working', 'idle']
+    ])
+    t.close()
+  })
 })

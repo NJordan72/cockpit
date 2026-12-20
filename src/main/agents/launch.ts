@@ -132,14 +132,19 @@ export function agentLaunch(
     ...modelFlags(found.agent, model, effort)
   ]
   const inserted = flags.map((f) => ` ${shQuote(f)}`).join('')
+  const tail = command.slice(found.end)
   const text = prompt?.trim()
-  // Joined to its flag with "=", a prompt that starts with "--" can't pass for another flag.
+  // Joined to its flag with "=", an agy prompt starting with "-" can't pass for a flag.
+  // For claude and codex, "--" ends option parsing so a prompt starting with "-" or
+  // matching a subcommand stays positional text.
   const first =
     text && resuming.length === 0
-      ? ` ${shQuote(found.agent === 'agy' ? `--prompt-interactive=${text}` : text)}`
+      ? found.agent === 'agy'
+        ? ` ${shQuote(`--prompt-interactive=${text}`)}`
+        : `${/(?:^|\s)--(?:\s|$)/.test(tail) ? '' : ' --'} ${shQuote(text)}`
       : ''
   return {
-    command: `${command.slice(0, found.end)}${inserted}${command.slice(found.end)}${first}`,
+    command: `${command.slice(0, found.end)}${inserted}${tail}${first}`,
     agent: found.agent,
     ...(first ? { prompted: true as const } : {})
   }

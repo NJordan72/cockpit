@@ -17,7 +17,7 @@ import {
   type SubagentRun
 } from '@shared/activity'
 import type { AgentKind } from '@shared/widgets'
-import type { AgentSignal } from './events'
+import { toolKey, toolScope, type AgentSignal } from './events'
 
 /** Entries kept per pane; older ones are dropped. */
 export const MAX_ENTRIES = ACTIVITY_MAX_ENTRIES
@@ -263,6 +263,14 @@ interface Spawn {
   background: boolean
 }
 
+interface PendingPermission {
+  key: string
+  scope: string
+  tool: string
+  entry: ReturnType<typeof describeTool> & ReturnType<typeof actionable>
+  agent: string | null
+}
+
 interface PaneLog {
   seq: number
   entries: ActivityEntry[]
@@ -274,6 +282,8 @@ interface PaneLog {
   plans: Map<string, AgentPlan>
   /** The ExitPlanMode call each proposed plan came from, so a second hook for it isn't a new round. */
   planCalls: Map<string, string>
+  /** Unresolved PermissionRequest hooks, by toolKey, waiting for tool result or denial. */
+  pendingPermissions: Map<string, PendingPermission>
   /** Agent tool calls whose subagent hasn't started yet. */
   spawns: Spawn[]
   /** Every recent Agent tool call's description, by tool_use_id. */
@@ -301,17 +311,44 @@ export class ActivityLog {
     private readonly home = os.homedir()
   ) {}
 
-  /** A pane's process started. Claude Code says so itself, through SessionStart. */
+  /** A pane's process started (or restarted). Claude Code says so itself, through SessionStart. */
   started(paneId: string, agent: AgentKind | null): void {
+    const prev = this.panes.get(paneId)
+    if (prev) {
+      const hadState =
+        prev.seq > 0 ||
+        prev.files.size > 0 ||
+        prev.agents.size > 0 ||
+        prev.plans.size > 0 ||
+        prev.reset
+      const fresh = this.freshPane()
+      this.panes.set(paneId, fresh)
+      if (hadState) {
+        fresh.reset = true
+        this.schedule()
+      }
+    }
     const pane = this.pane(paneId)
     const name = agent === 'codex' ? 'Codex' : agent === 'agy' ? 'Antigravity CLI' : null
     if (name) this.add(pane, { kind: 'session', label: 'Started', text: name })
+  }
+
+  /**
+   * The pane returned to its prompt without a hook confirming the turn ended
+   * (Esc interrupt, OSC 7501 idle, or quiet timeout after a refused dialog).
+   */
+  idle(paneId: string): void {
+    const pane = this.panes.get(paneId)
+    if (!pane) return
+    this.settlePending(pane)
+    this.stopRuns(pane, true)
   }
 
   /** A pane's process ended. Shells, which never logged anything, stay empty. */
   exited(paneId: string): void {
     const pane = this.panes.get(paneId)
     if (!pane || pane.seq === 0) return
+    pane.pendingPermissions.clear()
     this.stopRuns(pane, false)
     // Claude Code's SessionEnd already said so.
     const last = pane.entries.at(-1)
@@ -370,7 +407,13 @@ export class ActivityLog {
       }
       case 'SessionEnd':
         // /clear ends the session and starts the next one, which says "Cleared".
-        if (p.reason !== 'clear') this.add(pane, { kind: 'session', label: 'Ended', text: '' })
+        if (p.reason === 'clear') {
+          pane.pendingPermissions.clear()
+          this.rejectProposedPlans(pane)
+        } else {
+          this.settlePending(pane)
+          this.add(pane, { kind: 'session', label: 'Ended', text: '' })
+        }
         this.stopRuns(pane, false)
         break
       case 'UserPromptSubmit': {
@@ -380,12 +423,14 @@ export class ActivityLog {
           this.taskNotified(pane, task)
           break
         }
+        this.settlePending(pane)
         this.stopRuns(pane, true)
         this.add(pane, { kind: 'prompt', label: '', ...clip(prompt) })
         break
       }
       case 'PreToolUse': {
         if (tool === PLAN_TOOL && !agentId) {
+          this.clearPendingScope(pane, toolScope(p.tool_name, p.agent_id))
           this.proposed(pane, p.tool_input, str(p.tool_use_id))
         }
         this.add(pane, { kind: 'tool', ...call(), agent })
@@ -413,25 +458,69 @@ export class ActivityLog {
         }
         break
       }
-      case 'PermissionRequest':
+      case 'PermissionRequest': {
         // PreToolUse has already pinned it; this is the same call.
         if (tool === PLAN_TOOL && !agentId) this.proposed(pane, p.tool_input, null)
-        this.add(pane, { kind: 'ask', ...call(), agent })
+        const c = call()
+        this.recordPermission(
+          pane,
+          toolKey(p.tool_name, p.tool_input),
+          toolScope(p.tool_name, p.agent_id),
+          tool,
+          c,
+          agent
+        )
+        this.add(pane, { kind: 'ask', ...c, agent })
         break
+      }
       case 'PermissionDenied': {
+        this.resolvePermission(
+          pane,
+          toolKey(p.tool_name, p.tool_input),
+          toolScope(p.tool_name, p.agent_id),
+          tool
+        )
+        if (tool === PLAN_TOOL && !agentId) {
+          this.rejectProposedPlans(
+            pane,
+            isObj(p.tool_input) ? str(p.tool_input.planFilePath) : null
+          )
+        }
         const c = call()
         this.add(pane, { ...c, kind: 'fail', label: `${c.label} denied`, agent })
         break
       }
       case 'PostToolUse':
+        this.resolvePermission(
+          pane,
+          toolKey(p.tool_name, p.tool_input),
+          toolScope(p.tool_name, p.agent_id),
+          tool
+        )
         if (tool === PLAN_TOOL && !agentId) this.approved(pane, p.tool_response, p.tool_input)
         this.touch(pane, tool, p.tool_input, p.tool_response, where)
         if (SPAWN_TOOLS.has(tool)) this.spawned(pane, p, 'done')
         break
       case 'PostToolUseFailure': {
+        this.resolvePermission(
+          pane,
+          toolKey(p.tool_name, p.tool_input),
+          toolScope(p.tool_name, p.agent_id),
+          tool
+        )
+        if (tool === PLAN_TOOL && !agentId) {
+          this.rejectProposedPlans(
+            pane,
+            isObj(p.tool_input) ? str(p.tool_input.planFilePath) : null
+          )
+        }
         const error = p.is_interrupt === true ? 'interrupted' : (str(p.error) ?? 'failed')
         this.add(pane, { kind: 'fail', label: tool, ...clip(error), agent })
         if (SPAWN_TOOLS.has(tool)) this.spawned(pane, p, 'failed')
+        if (p.is_interrupt === true && !agentId) {
+          this.settlePending(pane)
+          this.stopRuns(pane, true)
+        }
         break
       }
       case 'Notification':
@@ -451,6 +540,7 @@ export class ActivityLog {
         if (agentId) this.finishRun(pane, agentId, p.last_assistant_message)
         break
       case 'Stop':
+        this.settlePending(pane)
         this.stopRuns(pane, true)
         this.add(pane, {
           kind: 'stop',
@@ -459,6 +549,7 @@ export class ActivityLog {
         })
         break
       case 'StopFailure':
+        this.settlePending(pane)
         this.stopRuns(pane, true)
         this.add(pane, { kind: 'fail', label: 'Turn failed', ...clip(str(p.error) ?? '') })
         break
@@ -534,25 +625,30 @@ export class ActivityLog {
     this.timer = null
   }
 
+  private freshPane(): PaneLog {
+    return {
+      seq: 0,
+      entries: [],
+      files: new Map(),
+      agents: new Map(),
+      plans: new Map(),
+      planCalls: new Map(),
+      pendingPermissions: new Map(),
+      spawns: [],
+      calls: new Map(),
+      cwd: null,
+      fresh: [],
+      filesDirty: false,
+      agentsDirty: false,
+      plansDirty: false,
+      reset: false
+    }
+  }
+
   private pane(paneId: string): PaneLog {
     let pane = this.panes.get(paneId)
     if (!pane) {
-      pane = {
-        seq: 0,
-        entries: [],
-        files: new Map(),
-        agents: new Map(),
-        plans: new Map(),
-        planCalls: new Map(),
-        spawns: [],
-        calls: new Map(),
-        cwd: null,
-        fresh: [],
-        filesDirty: false,
-        agentsDirty: false,
-        plansDirty: false,
-        reset: false
-      }
+      pane = this.freshPane()
       this.panes.set(paneId, pane)
     }
     return pane
@@ -588,12 +684,81 @@ export class ActivityLog {
     pane.fresh = []
     pane.files.clear()
     pane.agents.clear()
+    pane.pendingPermissions.clear()
     pane.spawns = []
     pane.calls.clear()
     pane.filesDirty = false
     pane.agentsDirty = false
     pane.reset = true
     this.schedule()
+  }
+
+  private recordPermission(
+    pane: PaneLog,
+    key: string,
+    scope: string,
+    tool: string,
+    entry: PendingPermission['entry'],
+    agent: string | null
+  ): void {
+    if (tool === PLAN_TOOL) this.clearPendingScope(pane, scope)
+    pane.pendingPermissions.delete(key)
+    pane.pendingPermissions.set(key, { key, scope, tool, entry, agent })
+  }
+
+  private clearPendingScope(pane: PaneLog, scope: string): void {
+    for (const [k, p] of pane.pendingPermissions) {
+      if (p.scope === scope) pane.pendingPermissions.delete(k)
+    }
+  }
+
+  private resolvePermission(pane: PaneLog, key: string, scope: string, tool: string): void {
+    if (tool === PLAN_TOOL) {
+      this.clearPendingScope(pane, scope)
+      return
+    }
+    if (pane.pendingPermissions.delete(key)) return
+    for (const [k, p] of pane.pendingPermissions) {
+      if (p.scope === scope) {
+        pane.pendingPermissions.delete(k)
+        return
+      }
+    }
+  }
+
+  /**
+   * Claude Code sends no hook when the user answers No to a permission dialog
+   * or rejects a plan. Once the turn ends, the user sends a new prompt, or the
+   * agent returns to its prompt, any unresolved requests were turned down.
+   */
+  private settlePending(pane: PaneLog): void {
+    for (const pending of pane.pendingPermissions.values()) {
+      this.add(pane, {
+        ...pending.entry,
+        kind: 'fail',
+        label: `${pending.entry.label} denied`,
+        agent: pending.agent
+      })
+    }
+    pane.pendingPermissions.clear()
+    this.rejectProposedPlans(pane)
+  }
+
+  private rejectProposedPlans(pane: PaneLog, file?: string | null): void {
+    const now = Date.now()
+    const rejectOne = (key: string, plan: AgentPlan): void => {
+      if (plan.status !== 'proposed') return
+      pane.planCalls.delete(key)
+      pane.plans.set(key, { ...plan, status: 'rejected', at: now })
+      pane.plansDirty = true
+    }
+    if (file) {
+      const plan = pane.plans.get(file)
+      if (plan) rejectOne(file, plan)
+    } else {
+      for (const [key, plan] of pane.plans) rejectOne(key, plan)
+    }
+    if (pane.plansDirty) this.schedule()
   }
 
   private schedule(): void {

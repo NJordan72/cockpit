@@ -104,12 +104,12 @@ describe('agentLaunch', () => {
     ).toBeUndefined()
   })
 
-  it('passes a first prompt last, quoted', () => {
+  it('passes a first prompt last, after -- and quoted', () => {
     expect(agentLaunch('claude', files, { prompt: "/start-story sc-12 it's" }).command).toBe(
-      `claude --settings ${files.claudeSettings} '/start-story sc-12 it'\\''s'`
+      `claude --settings ${files.claudeSettings} -- '/start-story sc-12 it'\\''s'`
     )
     expect(agentLaunch('codex', files, { prompt: 'fix it' })).toEqual({
-      command: `codex 'fix it'`,
+      command: `codex -- 'fix it'`,
       agent: 'codex',
       prompted: true
     })
@@ -117,6 +117,28 @@ describe('agentLaunch', () => {
     expect(agentLaunch('codex', files, { prompt: 'fix it', resume: true }).prompted).toBeUndefined()
     expect(agentLaunch('codex', files, { prompt: '  ' }).prompted).toBeUndefined()
     expect(agentLaunch('htop', files, { prompt: 'hi' }).command).toBe('htop')
+  })
+
+  it('prevents CLI flag injection when prompts start with - or --', () => {
+    expect(agentLaunch('claude', files, { prompt: '- bullet item' }).command).toBe(
+      `claude --settings ${files.claudeSettings} -- '- bullet item'`
+    )
+    expect(agentLaunch('claude', files, { prompt: '--dangerously-skip-permissions' }).command).toBe(
+      `claude --settings ${files.claudeSettings} -- --dangerously-skip-permissions`
+    )
+    expect(agentLaunch('codex --search', files, { prompt: '- bullet item' }).command).toBe(
+      `codex --search -- '- bullet item'`
+    )
+    expect(agentLaunch('codex', files, { prompt: '--dangerously-skip-permissions' }).command).toBe(
+      `codex -- --dangerously-skip-permissions`
+    )
+    expect(
+      agentLaunch('codex', files, { prompt: '--dangerously-bypass-approvals-and-sandbox' }).command
+    ).toBe(`codex -- --dangerously-bypass-approvals-and-sandbox`)
+    // Preset already ending options with "--" does not emit a duplicate "--".
+    expect(agentLaunch('claude --', files, { prompt: '- item' }).command).toBe(
+      `claude --settings ${files.claudeSettings} -- '- item'`
+    )
   })
 
   it('runs anything else unchanged', () => {
@@ -143,7 +165,7 @@ describe('agentLaunch with a model and effort', () => {
     })
     expect(r.command).toBe(
       `claude --settings ${files.claudeSettings} --model claude-opus-5-5 --effort medium ` +
-        `'/approve-ship --quick https://x.slack.com/archives/C1/p2'`
+        `-- '/approve-ship --quick https://x.slack.com/archives/C1/p2'`
     )
     expect(r.prompted).toBe(true)
   })
