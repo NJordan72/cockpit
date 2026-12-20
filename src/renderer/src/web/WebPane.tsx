@@ -31,6 +31,7 @@ interface Props {
 export function WebPane({ pane, focused, visible, onFocus, onPage }: Props): React.JSX.Element {
   const { id } = pane
   const viewRef = useRef<Webview>(null)
+  const addressRef = useRef<HTMLInputElement>(null)
   // The webview navigates whenever src changes, so it only gets the first URL.
   const [initialUrl] = useState(pane.url)
   const [address, setAddress] = useState(pane.url)
@@ -42,6 +43,14 @@ export function WebPane({ pane, focused, visible, onFocus, onPage }: Props): Rea
   useEffect(() => {
     callbacks.current = { onFocus, onPage }
   })
+
+  const focusAddress = useCallback((): void => {
+    const input = addressRef.current
+    if (!input) return
+    setEditing(true)
+    input.focus()
+    input.select()
+  }, [])
 
   useEffect(() => {
     const view = viewRef.current
@@ -78,6 +87,9 @@ export function WebPane({ pane, focused, visible, onFocus, onPage }: Props): Rea
       // -3 is a load the user replaced with another one.
       if (isMainFrame && errorCode !== -3) setError(errorDescription || `Error ${errorCode}`)
     }
+    const onViewFocus = (): void => {
+      callbacks.current.onFocus()
+    }
     view.addEventListener('dom-ready', onReady)
     view.addEventListener('did-start-loading', onStart)
     view.addEventListener('did-stop-loading', onStop)
@@ -86,12 +98,13 @@ export function WebPane({ pane, focused, visible, onFocus, onPage }: Props): Rea
     view.addEventListener('page-title-updated', sync)
     view.addEventListener('did-fail-load', onFail)
     // Clicks inside the page never reach this document; focus does.
-    view.addEventListener('focus', () => callbacks.current.onFocus())
+    view.addEventListener('focus', onViewFocus)
     webPanes.set(id, {
       focus: () => view.focus(),
       reload: () => {
         if (ready.current) view.reload()
-      }
+      },
+      focusAddress
     })
     return () => {
       webPanes.delete(id)
@@ -102,8 +115,9 @@ export function WebPane({ pane, focused, visible, onFocus, onPage }: Props): Rea
       view.removeEventListener('did-navigate-in-page', sync)
       view.removeEventListener('page-title-updated', sync)
       view.removeEventListener('did-fail-load', onFail)
+      view.removeEventListener('focus', onViewFocus)
     }
-  }, [id])
+  }, [id, focusAddress])
 
   useEffect(() => {
     if (focused && visible && !editing) viewRef.current?.focus()
@@ -131,7 +145,23 @@ export function WebPane({ pane, focused, visible, onFocus, onPage }: Props): Rea
   }
 
   return (
-    <div className={`web-pane${focused ? ' focused' : ''}`} onMouseDown={onFocus}>
+    <div
+      className={`web-pane${focused ? ' focused' : ''}`}
+      onMouseDown={onFocus}
+      onKeyDownCapture={(e) => {
+        if (
+          e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          !e.shiftKey &&
+          (e.code === 'KeyL' || e.key.toLowerCase() === 'l')
+        ) {
+          e.preventDefault()
+          e.stopPropagation()
+          focusAddress()
+        }
+      }}
+    >
       <form
         className="web-bar"
         onSubmit={(e) => {
@@ -169,6 +199,7 @@ export function WebPane({ pane, focused, visible, onFocus, onPage }: Props): Rea
           {nav.loading ? '×' : '⟳'}
         </button>
         <input
+          ref={addressRef}
           className="web-address"
           aria-label="Address"
           spellCheck={false}
