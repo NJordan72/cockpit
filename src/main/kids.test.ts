@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { listCharacters, MAX_FILE_BYTES } from './kids'
+import { kidsCoverHtml, listCharacters, MAX_FILE_BYTES } from './kids'
 
 let tmp: string
 
@@ -52,5 +52,14 @@ describe('listCharacters', () => {
     fs.symlinkSync(path.join(real, 'elsa.png'), path.join(dir, 'Elsa.png'))
     fs.symlinkSync(path.join(real, 'gone.png'), path.join(dir, 'gone.png'))
     expect((await listCharacters(dir)).map((c) => c.name)).toEqual(['Elsa'])
+  })
+})
+
+describe('kidsCoverHtml', () => {
+  it('embeds valid hex theme backgrounds and falls back safely for invalid values', () => {
+    expect(kidsCoverHtml('#0c0d0f')).toContain('background:#0c0d0f')
+    expect(kidsCoverHtml(' #f7f5f0 ')).toContain('background:#f7f5f0')
+    expect(kidsCoverHtml('red;}</style><script>alert(1)</script>')).toContain('background:#1e1f24')
+    expect(kidsCoverHtml('red;}</style><script>alert(1)</script>')).not.toContain('<script>')
   })
 })

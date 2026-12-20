@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react'
 import { MAX_WINDOWS, type Action, type Keybindings } from '@shared/config'
 import type { MenuItem, PaneSession } from '@shared/ipc'
 import { planStatus } from '../activity/PlanDialog'
@@ -64,45 +65,146 @@ function windowsTitle(count: number, open: number, displays: number): string {
     : `${what[0]?.toUpperCase() ?? ''}${what.slice(1)}${where}`
 }
 
-const BUTTONS: { action: Action; label: string; title: string; needsPane: boolean }[] = [
-  { action: 'newTab', label: '+ Tab', title: 'New tab', needsPane: false },
-  { action: 'newShell', label: '>_ Shell', title: 'New shell (no agent)', needsPane: false },
+type ToolbarTier = 'full' | 'medium' | 'compact' | 'narrow'
+
+const TIER_RANK: Record<ToolbarTier, number> = {
+  narrow: 0,
+  compact: 1,
+  medium: 2,
+  full: 3
+}
+
+/** Responsive breakpoint tier for collapsing secondary toolbar controls into an overflow menu. */
+export function toolbarTier(width: number): ToolbarTier {
+  if (width >= 1420) return 'full'
+  if (width >= 960) return 'medium'
+  if (width >= 660) return 'compact'
+  return 'narrow'
+}
+
+interface ToolbarButton {
+  action: Action
+  label: string
+  menuLabel: string
+  title: string
+  needsPane: boolean
+  /** Minimum width tier at which this button stays inline instead of the overflow menu. */
+  minTier: ToolbarTier
+}
+
+const BUTTONS: readonly ToolbarButton[] = [
+  {
+    action: 'newTab',
+    label: '+ Tab',
+    menuLabel: 'New tab',
+    title: 'New tab',
+    needsPane: false,
+    minTier: 'narrow'
+  },
+  {
+    action: 'newShell',
+    label: '>_ Shell',
+    menuLabel: 'New shell',
+    title: 'New shell (no agent)',
+    needsPane: false,
+    minTier: 'medium'
+  },
   {
     action: 'newTask',
     label: '⎇ Task',
+    menuLabel: 'New task',
     title: 'New task: a branch in a worktree of its own',
-    needsPane: false
+    needsPane: false,
+    minTier: 'medium'
   },
-  { action: 'openUrl', label: '◍ Web', title: 'Open a web page', needsPane: false },
+  {
+    action: 'openUrl',
+    label: '◍ Web',
+    menuLabel: 'Open web page',
+    title: 'Open a web page',
+    needsPane: false,
+    minTier: 'full'
+  },
   {
     action: 'quickCommand',
     label: '⚡ Quick',
+    menuLabel: 'Quick command…',
     title: 'Run a quick command from config.json',
-    needsPane: false
+    needsPane: false,
+    minTier: 'full'
   },
   {
     action: 'commandPalette',
     label: '⌕ Palette',
+    menuLabel: 'Command palette…',
     title: 'Open command palette',
-    needsPane: false
+    needsPane: false,
+    minTier: 'compact'
   },
-  { action: 'splitRight', label: '◫ Right', title: 'Split right', needsPane: true },
-  { action: 'splitDown', label: '⊟ Down', title: 'Split down', needsPane: true },
-  { action: 'clearPane', label: '⟲ Clear', title: 'Clear session', needsPane: true },
-  { action: 'resumePane', label: '↺ Resume', title: 'Open an old session', needsPane: true },
+  {
+    action: 'splitRight',
+    label: '◫ Right',
+    menuLabel: 'Split right',
+    title: 'Split right',
+    needsPane: true,
+    minTier: 'compact'
+  },
+  {
+    action: 'splitDown',
+    label: '⊟ Down',
+    menuLabel: 'Split down',
+    title: 'Split down',
+    needsPane: true,
+    minTier: 'medium'
+  },
+  {
+    action: 'clearPane',
+    label: '⟲ Clear',
+    menuLabel: 'Clear session',
+    title: 'Clear session',
+    needsPane: true,
+    minTier: 'full'
+  },
+  {
+    action: 'resumePane',
+    label: '↺ Resume',
+    menuLabel: 'Resume session',
+    title: 'Open an old session',
+    needsPane: true,
+    minTier: 'full'
+  },
   {
     action: 'openEditor',
     label: '✎ Editor',
+    menuLabel: 'Open in editor',
     title: "Open the pane's project in your editor",
-    needsPane: true
+    needsPane: true,
+    minTier: 'full'
   },
   {
     action: 'reviewDiff',
     label: '± Diff',
+    menuLabel: 'Review diff',
     title: 'Review branch diff',
-    needsPane: true
+    needsPane: true,
+    minTier: 'medium'
   }
 ]
+
+function SettingsIcon(): React.JSX.Element {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        d="M6.7 1.5h2.6l.4 1.7a5 5 0 0 1 1.3.7l1.6-.6 1.3 2.2-1.3 1.1c.1.4.1.9.1 1.4s0 1-.1 1.4l1.3 1.1-1.3 2.2-1.6-.6a5 5 0 0 1-1.3.7l-.4 1.7H6.7l-.4-1.7a5 5 0 0 1-1.3-.7l-1.6.6-1.3-2.2 1.3-1.1a5.7 5.7 0 0 1 0-2.8L2.1 5.5l1.3-2.2 1.6.6a5 5 0 0 1 1.3-.7l.4-1.7Z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.25"
+        strokeLinejoin="round"
+      />
+      <circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" strokeWidth="1.25" />
+    </svg>
+  )
+}
 
 /** The bar along the bottom of the window: the focused pane, and the actions most used on it. */
 export function Toolbar({
@@ -125,17 +227,101 @@ export function Toolbar({
   onOpenPort,
   waitingCount
 }: Props): React.JSX.Element {
+  const barRef = useRef<HTMLDivElement>(null)
+  const [tier, setTier] = useState<ToolbarTier>(() =>
+    toolbarTier(typeof window !== 'undefined' ? window.innerWidth : 1280)
+  )
+
+  useEffect(() => {
+    const el = barRef.current
+    if (!el) return
+    const update = (width: number): void => {
+      if (width > 0) setTier(toolbarTier(width))
+    }
+    update(el.getBoundingClientRect().width)
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (entry) update(entry.contentRect.width)
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
   const tip = (title: string, action: Action): string => {
     const keys = chordLabel(keybindings[action])
     return keys ? `${title} (${keys})` : title
+  }
+  const menuLabel = (label: string, action: Action): string => {
+    const keys = chordLabel(keybindings[action])
+    return keys ? `${label}   ${keys}` : label
   }
   // Buttons keep the keyboard where it was, in the terminal.
   const keepFocus = (e: React.MouseEvent): void => {
     e.preventDefault()
   }
 
+  const rank = TIER_RANK[tier]
+  const inlineButtons = BUTTONS.filter((b) => TIER_RANK[b.minTier] <= rank)
+  const overflowButtons = BUTTONS.filter((b) => TIER_RANK[b.minTier] > rank)
+  const showCompareInline = tier === 'full'
+  const showLayoutInline = rank >= TIER_RANK.compact
+  const showWindowsInline = rank >= TIER_RANK.medium
+  const hasOverflow =
+    overflowButtons.length > 0 ||
+    (Boolean(onCompare) && !showCompareInline) ||
+    !showLayoutInline ||
+    !showWindowsInline
+
+  const openOverflowMenu = async (): Promise<void> => {
+    const items: MenuItem[] = overflowButtons.map((b) => ({
+      id: `action:${b.action}`,
+      label: menuLabel(b.menuLabel, b.action),
+      enabled: !b.needsPane || focused !== null
+    }))
+    if (onCompare && !showCompareInline) {
+      items.push({ id: 'compare', label: 'Compare agents…' })
+    }
+    if (!showLayoutInline || !showWindowsInline) {
+      if (items.length > 0) items.push({ type: 'separator' })
+      if (!showLayoutInline) {
+        items.push({
+          label: 'Layout',
+          submenu: layouts.map((l) => ({
+            id: `layout:${l.id}`,
+            label: l.name,
+            checked: l.id === layout
+          }))
+        })
+      }
+      if (!showWindowsInline) {
+        items.push({
+          label: 'Windows',
+          submenu: COUNTS.map((n) => ({
+            id: `windows:${String(n)}`,
+            label: windowsTitle(n, windows, displays),
+            checked: n === windows
+          }))
+        })
+      }
+    }
+    const chosen = await window.cockpit.menu(items)
+    if (!chosen) return
+    if (chosen === 'compare') {
+      onCompare?.()
+    } else if (chosen.startsWith('action:')) {
+      const action = chosen.slice('action:'.length) as Action
+      onAction(action)
+    } else if (chosen.startsWith('layout:')) {
+      onLayout(chosen.slice('layout:'.length))
+    } else if (chosen.startsWith('windows:')) {
+      const count = Number(chosen.slice('windows:'.length))
+      if (Number.isInteger(count)) onWindows(count)
+    }
+  }
+
   return (
-    <div className="toolbar" role="toolbar" aria-label="Pane">
+    <div className="toolbar" role="toolbar" aria-label="Pane" ref={barRef}>
       <div className="toolbar-pane">
         {focused ? (
           <FocusedPane
@@ -171,7 +357,7 @@ export function Toolbar({
             {waitingCount} waiting
           </button>
         )}
-        {BUTTONS.map((b) => (
+        {inlineButtons.map((b) => (
           <button
             key={b.action}
             type="button"
@@ -184,7 +370,7 @@ export function Toolbar({
             {b.label}
           </button>
         ))}
-        {onCompare && (
+        {onCompare && showCompareInline && (
           <button
             type="button"
             tabIndex={-1}
@@ -193,6 +379,19 @@ export function Toolbar({
             onClick={onCompare}
           >
             ⇄ Compare
+          </button>
+        )}
+        {hasOverflow && (
+          <button
+            type="button"
+            tabIndex={-1}
+            className="toolbar-more"
+            aria-label="More actions"
+            title="More actions"
+            onMouseDown={keepFocus}
+            onClick={() => void openOverflowMenu()}
+          >
+            ⋯
           </button>
         )}
         <button
@@ -206,36 +405,51 @@ export function Toolbar({
         >
           Panels
         </button>
-        <select
+        {showLayoutInline && (
+          <select
+            tabIndex={-1}
+            aria-label="Layout"
+            title="Layout"
+            value={layout}
+            onChange={(e) => onLayout(e.target.value)}
+          >
+            {layouts.map((l) => (
+              <option key={l.id} value={l.id}>
+                {l.name}
+              </option>
+            ))}
+          </select>
+        )}
+        {showWindowsInline && (
+          <div className="toolbar-windows" role="group" aria-label="Windows">
+            <span aria-hidden>▭</span>
+            {COUNTS.map((n) => (
+              <button
+                key={n}
+                type="button"
+                tabIndex={-1}
+                className={n === windows ? 'on' : undefined}
+                aria-pressed={n === windows}
+                title={windowsTitle(n, windows, displays)}
+                onMouseDown={keepFocus}
+                onClick={() => onWindows(n)}
+              >
+                {n}
+              </button>
+            ))}
+          </div>
+        )}
+        <button
+          type="button"
           tabIndex={-1}
-          aria-label="Layout"
-          title="Layout"
-          value={layout}
-          onChange={(e) => onLayout(e.target.value)}
+          className="toolbar-settings"
+          aria-label="Settings"
+          title={tip('Settings', 'openSettings')}
+          onMouseDown={keepFocus}
+          onClick={() => onAction('openSettings')}
         >
-          {layouts.map((l) => (
-            <option key={l.id} value={l.id}>
-              {l.name}
-            </option>
-          ))}
-        </select>
-        <div className="toolbar-windows" role="group" aria-label="Windows">
-          <span aria-hidden>▭</span>
-          {COUNTS.map((n) => (
-            <button
-              key={n}
-              type="button"
-              tabIndex={-1}
-              className={n === windows ? 'on' : undefined}
-              aria-pressed={n === windows}
-              title={windowsTitle(n, windows, displays)}
-              onMouseDown={keepFocus}
-              onClick={() => onWindows(n)}
-            >
-              {n}
-            </button>
-          ))}
-        </div>
+          <SettingsIcon />
+        </button>
       </div>
     </div>
   )
@@ -297,13 +511,20 @@ function FocusedPane({
     return lines.join('\n')
   })()
 
+  const trimmedTab = session.tabName?.trim()
+  const tabName = trimmedTab && trimmedTab.length > 0 ? trimmedTab : null
   return (
     <>
       <span className="toolbar-status" title={session.message ?? label}>
         <span className={`status-dot ${session.status}`} aria-hidden />
         {label}
       </span>
-      <span className="toolbar-name">{session.title ?? session.name}</span>
+      <span
+        className="toolbar-name"
+        title={tabName && session.title ? `${tabName} · ${session.title}` : undefined}
+      >
+        {tabName ?? session.title ?? session.name}
+      </span>
       <span className="toolbar-cwd" title={session.cwd}>
         <bdi dir="ltr">{session.cwd}</bdi>
       </span>

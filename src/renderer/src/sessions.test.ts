@@ -12,6 +12,7 @@ import {
   nextAttentionTarget,
   rollupTelemetry,
   sessionActiveMs,
+  sessionDisplayName,
   type AttentionItem
 } from './sessions'
 
@@ -230,5 +231,30 @@ describe('nextAttentionTarget', () => {
   it('returns the sole attention pane when it is already focused', () => {
     const sessions = [item('p-wait-1', 'needs-input', 10), item('p-idle', 'idle', 5)]
     expect(nextAttentionTarget(sessions, 'p-wait-1')?.id).toBe('p-wait-1')
+  })
+})
+
+describe('sessionDisplayName', () => {
+  it('prefers background run label, then renamed tab name, then preset name', () => {
+    expect(
+      sessionDisplayName({
+        name: 'Claude Code',
+        tabName: 'Auth refactor',
+        background: { label: 'Approve ship' }
+      })
+    ).toBe('Approve ship')
+    expect(
+      sessionDisplayName({ name: 'Claude Code', tabName: 'Auth refactor', background: null })
+    ).toBe('Auth refactor')
+    expect(
+      sessionDisplayName({ name: 'Claude Code', tabName: '  Auth refactor  ', background: null })
+    ).toBe('Auth refactor')
+    expect(sessionDisplayName({ name: 'Claude Code', tabName: '   ', background: null })).toBe(
+      'Claude Code'
+    )
+    expect(sessionDisplayName({ name: 'Claude Code', tabName: null, background: null })).toBe(
+      'Claude Code'
+    )
+    expect(sessionDisplayName({ name: 'Claude Code', background: null })).toBe('Claude Code')
   })
 })

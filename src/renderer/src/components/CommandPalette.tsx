@@ -40,6 +40,7 @@ export function CommandPalette({
   displays,
   keybindings,
   hasFocusedPane,
+  canCompare,
   onSelect,
   onCancel
 }: Props): React.JSX.Element {
@@ -82,7 +83,8 @@ export function CommandPalette({
         windowCount,
         displays,
         keybindings,
-        hasFocusedPane
+        hasFocusedPane,
+        canCompare
       }),
     [
       sessions,
@@ -100,7 +102,8 @@ export function CommandPalette({
       windowCount,
       displays,
       keybindings,
-      hasFocusedPane
+      hasFocusedPane,
+      canCompare
     ]
   )
 

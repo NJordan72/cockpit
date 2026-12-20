@@ -90,6 +90,18 @@ export function Workspace({
     target.addEventListener('pointercancel', up)
   }
 
+  const equalizeSplit = (d: Divider): void => {
+    if (!active) return
+    const split = findSplit(active.root, d.splitId)
+    if (!split || split.children.length === 0) return
+    const equal = 1 / split.children.length
+    dispatch({
+      type: 'resize',
+      splitId: d.splitId,
+      sizes: split.children.map(() => equal)
+    })
+  }
+
   return (
     <div className="workspace" ref={ref}>
       {placed.map(({ tab, pane, rect }) => {
@@ -159,9 +171,14 @@ export function Workspace({
         return (
           <div
             key={`${d.splitId}:${d.index}`}
+            role="separator"
+            aria-orientation={d.direction === 'row' ? 'vertical' : 'horizontal'}
+            aria-label="Resize panes (double-click to equalize)"
+            title="Drag to resize · double-click to equalize"
             className={`divider ${d.direction}`}
             style={style}
             onPointerDown={(e) => startDrag(d, e)}
+            onDoubleClick={() => equalizeSplit(d)}
           />
         )
       })}

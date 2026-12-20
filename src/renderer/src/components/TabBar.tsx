@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   MAX_TAB_NAME,
   paneIds,
@@ -11,7 +11,7 @@ import {
 import type { MenuItem } from '@shared/ipc'
 import { pageLabel } from '@shared/web'
 import type { SessionStatus } from '@shared/widgets'
-import { dragPointer } from '../drag'
+import { dragPointer, edgeScrollVelocity } from '../drag'
 import type { KidsStatus } from '../kids/KidsMode'
 import { findPane } from '../layout/model'
 import type { LayoutAction } from '../layout/reducer'
@@ -19,6 +19,7 @@ import {
   dropIndex,
   folderHidden,
   foregroundTabs,
+  normalizePath,
   type RepoOf,
   type TabFolder
 } from '../layout/tabs'
@@ -39,6 +40,8 @@ interface Props {
   folders: readonly TabFolder[]
   hiddenDirs: readonly string[]
   projectsDir: string
+  /** User home directory for normalizing `~` against absolute paths. */
+  homeDir?: string
   /** A task's worktree is in its repository's folder. */
   repoOf: RepoOf
   presets: Preset[]
@@ -125,6 +128,7 @@ export function TabBar({
   folders,
   hiddenDirs,
   projectsDir,
+  homeDir,
   repoOf,
   presets,
   statuses,
@@ -137,6 +141,8 @@ export function TabBar({
 }: Props): React.JSX.Element {
   const listRef = useRef<HTMLDivElement>(null)
   const pinnedRef = useRef<HTMLDivElement>(null)
+  const autoScrollRaf = useRef<number | null>(null)
+  const draggingRef = useRef(false)
   const [drag, setDrag] = useState<TabDrag | null>(null)
   const [editing, setEditing] = useState<string | null>(null)
 
@@ -144,6 +150,21 @@ export function TabBar({
   const pinned = shown.filter((t) => t.pinned)
   // Background runs aren't hidden by the filter; they're never in the bar.
   const hiddenCount = foregroundTabs(layout.tabs).length - shown.length
+
+  useEffect(() => {
+    return () => {
+      if (autoScrollRaf.current !== null) cancelAnimationFrame(autoScrollRaf.current)
+    }
+  }, [])
+
+  // Keep the active tab visible when switching tabs via keyboard shortcuts or Sessions.
+  useEffect(() => {
+    if (kids || draggingRef.current) return
+    const activeEl =
+      listRef.current?.querySelector<HTMLElement>('.tab.active') ??
+      pinnedRef.current?.querySelector<HTMLElement>('.tab.active')
+    activeEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [layout.activeTabId, kids])
 
   // Pressing a tab selects it; dragging it along its group moves it. The other
   // tabs slide aside to show where it will land, and the layout changes once,
@@ -153,28 +174,94 @@ export function TabBar({
     const group = tab.pinned ? pinned : others
     const list = (tab.pinned ? pinnedRef : listRef).current
     const tabs = list?.querySelectorAll<HTMLElement>(':scope > .tab:not(.kids-tab)')
-    if (e.button !== 0 || !tabs || editing === tab.id) return
+    if (e.button !== 0 || !list || !tabs || editing === tab.id) return
+    const scroll0 = list.scrollLeft
     const rects = [...tabs].map((el) => el.getBoundingClientRect())
     const self = rects[from]
     const first = rects[0]
     const last = rects[rects.length - 1]
     if (!self || !first || !last) return
     const middles = rects.map((r) => r.left + r.width / 2)
+    const x0 = e.clientX
     let current: TabDrag | null = null
+    let lastDx = 0
+    let lastClientX = x0
+    let lastTick = 0
+
+    const stopAutoScroll = (): void => {
+      if (autoScrollRaf.current !== null) {
+        cancelAnimationFrame(autoScrollRaf.current)
+        autoScrollRaf.current = null
+      }
+      lastTick = 0
+    }
+
+    const updatePosition = (dx: number): void => {
+      // Account for any scroll change since drag start so the dragged tab stays
+      // under the pointer and sweeps smoothly past offscreen tabs.
+      const dScroll = list.scrollLeft - scroll0
+      const left = Math.min(Math.max(self.left + dx + dScroll, first.left), last.right - self.width)
+      // Another tab swaps sides once the dragged tab's leading edge crosses
+      // that tab's middle. Comparing middles would stop a wide tab from ever
+      // passing a narrower tab at the end of the row.
+      const right = left + self.width
+      const to = middles.filter((m, i) => i !== from && (i < from ? m < left : m < right)).length
+      current = { pinned: tab.pinned === true, from, to, dx: left - self.left, width: self.width }
+      setDrag(current)
+    }
+
+    const tickAutoScroll = (now: number): void => {
+      autoScrollRaf.current = null
+      if (!current) return
+      const box = list.getBoundingClientRect()
+      const maxScroll = list.scrollWidth - list.clientWidth
+      if (maxScroll <= 0) {
+        lastTick = 0
+        return
+      }
+      const velocity = edgeScrollVelocity(lastClientX, box.left, box.right)
+      if (velocity === 0) {
+        lastTick = 0
+        return
+      }
+      const dt = lastTick > 0 ? Math.min(50, Math.max(0, now - lastTick)) / 1000 : 1 / 60
+      lastTick = now
+      const prevScroll = list.scrollLeft
+      const nextScroll = Math.min(maxScroll, Math.max(0, prevScroll + velocity * dt))
+      if (nextScroll !== prevScroll) {
+        list.scrollLeft = nextScroll
+        updatePosition(lastDx)
+      }
+      if ((velocity < 0 && list.scrollLeft > 0) || (velocity > 0 && list.scrollLeft < maxScroll)) {
+        autoScrollRaf.current = requestAnimationFrame(tickAutoScroll)
+      } else {
+        lastTick = 0
+      }
+    }
+
+    const maybeAutoScroll = (): void => {
+      if (!current || autoScrollRaf.current !== null) return
+      if (list.scrollWidth <= list.clientWidth) return
+      const box = list.getBoundingClientRect()
+      if (edgeScrollVelocity(lastClientX, box.left, box.right) !== 0) {
+        lastTick = performance.now()
+        autoScrollRaf.current = requestAnimationFrame(tickAutoScroll)
+      }
+    }
+
     dragPointer(
       e,
-      (dx) => {
+      (dx, _dy, ev) => {
+        lastDx = dx
+        lastClientX = ev.clientX
         if (!current && Math.abs(dx) < DRAG_THRESHOLD_PX) return
-        const left = Math.min(Math.max(self.left + dx, first.left), last.right - self.width)
-        // Another tab swaps sides once the dragged tab's leading edge crosses
-        // that tab's middle. Comparing middles would stop a wide tab from ever
-        // passing a narrower tab at the end of the row.
-        const right = left + self.width
-        const to = middles.filter((m, i) => i !== from && (i < from ? m < left : m < right)).length
-        current = { pinned: tab.pinned === true, from, to, dx: left - self.left, width: self.width }
-        setDrag(current)
+        draggingRef.current = true
+        updatePosition(dx)
+        maybeAutoScroll()
       },
       () => {
+        stopAutoScroll()
+        draggingRef.current = false
         setDrag(null)
         if (!current || current.to === from) return
         const ids = group.map((t) => t.id)
@@ -235,7 +322,7 @@ export function TabBar({
   }
 
   const openFilter = async (): Promise<void> => {
-    const hidden = new Set(hiddenDirs)
+    const hidden = new Set(hiddenDirs.map((d) => normalizePath(d, homeDir)))
     const showing = folders.filter((f) => !hidden.has(f.dir)).length
     const items: MenuItem[] = [
       { id: 'all', label: 'Show all tabs', enabled: hidden.size > 0 },
@@ -261,7 +348,7 @@ export function TabBar({
     else if (kind === 'toggle' && folder) {
       onHiddenDirs(
         hidden.has(folder.dir)
-          ? hiddenDirs.filter((d) => d !== folder.dir)
+          ? hiddenDirs.filter((d) => normalizePath(d, homeDir) !== folder.dir)
           : [...hiddenDirs, folder.dir]
       )
     } else if (kind === 'only' && folder) {
@@ -293,7 +380,7 @@ export function TabBar({
       })
     )
     // The active tab shows even when the filter hides its folder.
-    const filtered = folderHidden(tab, hiddenDirs, projectsDir, repoOf)
+    const filtered = folderHidden(tab, hiddenDirs, projectsDir, repoOf, homeDir)
     const title = [
       tab.name ? auto : null,
       status

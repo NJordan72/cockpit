@@ -21,8 +21,28 @@
   color-scheme: var(--color-scheme);
 }
 
+:root[data-fullscreen],
+.app.fullscreen {
+  --traffic-lights-w: 0px;
+}
+
 * {
   box-sizing: border-box;
+}
+
+:where(
+  button,
+  a,
+  input,
+  select,
+  textarea,
+  summary,
+  [tabindex]:not([tabindex='-1']),
+  [role='button'],
+  [role='tab']
+):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 html,
@@ -57,7 +77,8 @@ kbd {
 }
 
 /* Everything but kids mode, so one `inert` covers it while kids mode is on. */
-.app-main {
+.app-main,
+.app-chrome {
   display: contents;
 }
 
@@ -484,8 +505,8 @@ kbd {
 .web-view {
   flex: 1;
   min-height: 0;
-  /* The page paints its own background; white is what browsers show before it does. */
-  background: #fff;
+  /* Match the active theme while a page loads to avoid bright flashes in dark themes. */
+  background: var(--bg);
 }
 
 .pane-slot:not(:only-child) .web-pane:not(.focused) .web-bar {
@@ -931,21 +952,23 @@ button.label-row:hover .label-title {
   height: 26px;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   padding: 0 8px;
   border-top: 1px solid var(--border);
   background: var(--bg-raised);
   color: var(--muted);
   font-size: 12px;
   user-select: none;
+  overflow: hidden;
 }
 
 .toolbar-pane {
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
+  overflow: hidden;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   white-space: nowrap;
 }
 
@@ -957,14 +980,16 @@ button.label-row:hover .label-title {
 }
 
 .toolbar-name {
-  flex: none;
-  max-width: 30%;
+  flex: 0 1 auto;
+  min-width: 40px;
+  max-width: 28%;
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--fg);
 }
 
 .toolbar-cwd {
+  flex: 1 2 48px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -975,7 +1000,11 @@ button.label-row:hover .label-title {
 }
 
 .toolbar-git {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-family: var(--font-mono);
 }
 
@@ -1156,7 +1185,7 @@ button.label-row:hover .label-title {
 }
 
 .toolbar-actions {
-  flex: none;
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -1168,9 +1197,23 @@ button.label-row:hover .label-title {
   border: 0;
   border-radius: var(--radius);
   background: none;
-  padding: 0 8px;
+  padding: 0 7px;
   color: var(--muted);
   font-size: 12px;
+}
+
+.toolbar-actions select {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.toolbar-actions button.toolbar-more,
+.toolbar-actions button.toolbar-settings {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
 }
 
 .toolbar-actions button:hover:not(:disabled),
@@ -1477,10 +1520,17 @@ button.label-row:hover .label-title {
   -webkit-app-region: no-drag;
 }
 
-.at-top.at-left > .frame-head,
-.frame-panel.at-top.at-left .frame-head,
+:root:not([data-fullscreen]) .at-top.at-left > .frame-head,
+:root:not([data-fullscreen]) .frame-panel.at-top.at-left .frame-head {
+  padding-left: var(--traffic-lights-w);
+}
+
 .panel-tabbar.at-top.at-left .titlebar {
   padding-left: var(--traffic-lights-w);
+}
+
+:root[data-fullscreen] .panel-tabbar.at-top.at-left .tab:first-child {
+  border-left: 0;
 }
 
 /* ---- clock, image, and system panels ---- */
@@ -1731,6 +1781,9 @@ button.label-row:hover .label-title {
 }
 
 .monitor {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -1824,6 +1877,13 @@ button.label-row:hover .label-title {
   padding: 2px 0;
   list-style: none;
   overflow-y: auto;
+}
+
+.session-empty {
+  margin: 0;
+  padding: 10px 12px;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .session {
@@ -2143,20 +2203,22 @@ button.icon:hover,
 }
 
 .activity-tabs button {
-  flex: 1 0 auto;
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 3px;
   height: calc(var(--header-height) - 1px);
   border: 0;
   background: none;
-  padding: 0 6px;
+  padding: 0 4px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: var(--header-weight);
-  letter-spacing: var(--header-tracking);
+  letter-spacing: min(var(--header-tracking), 0.04em);
   text-transform: var(--header-case);
+  white-space: nowrap;
 }
 
 .activity-tabs button:hover {
@@ -2169,13 +2231,13 @@ button.icon:hover,
 }
 
 .activity-count {
-  min-width: 18px;
-  padding: 0 5px;
+  min-width: 15px;
+  padding: 0 4px;
   border-radius: calc(var(--radius) * 2);
   background: var(--bg-hover);
   color: var(--muted);
   font-size: 10px;
-  line-height: 16px;
+  line-height: 15px;
   letter-spacing: 0;
   text-align: center;
   font-variant-numeric: tabular-nums;

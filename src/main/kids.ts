@@ -14,6 +14,14 @@ const TYPES: Record<string, string> = {
   '.svg': 'image/svg+xml'
 }
 
+const HEX_COLOR = /^#[0-9a-f]{3,8}$/i
+
+/** Blank themed HTML for secondary-display kids-mode cover windows. */
+export function kidsCoverHtml(background: string): string {
+  const bg = HEX_COLOR.test(background.trim()) ? background.trim() : '#1e1f24'
+  return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:${bg};user-select:none;cursor:none;}</style></head><body></body></html>`
+}
+
 export const MAX_FILE_BYTES = 8 * 1024 * 1024
 export const MAX_TOTAL_BYTES = 64 * 1024 * 1024
 const MAX_FILES = 100

@@ -10,7 +10,7 @@ import type { ThemeDefinition } from '@shared/theme'
 import type { SessionStatus } from '@shared/widgets'
 import { chordLabel } from '../keybindings'
 import { itemDot, itemMeta, phaseLabel, runMeta, sessionsIn } from '../runs/model'
-import { STATUS_LABEL } from '../sessions'
+import { attentionQueue, STATUS_LABEL } from '../sessions'
 import { prChip, sessionsByTask, taskMeta } from '../tasks/model'
 
 export type PaletteCategory =
@@ -44,6 +44,7 @@ export type PaletteEffect =
   | { type: 'quickCommand'; command: QuickCommand }
   | { type: 'slashCommand'; command: SavedCommand }
   | { type: 'action'; action: Action }
+  | { type: 'compareAgents' }
   | { type: 'cleanUpMerged' }
   | { type: 'windows'; count: number }
   | { type: 'layout'; layoutId: string }
@@ -86,6 +87,8 @@ export interface PaletteSource {
   displays: number
   keybindings: Keybindings
   hasFocusedPane: boolean
+  /** Whether this window can open side-by-side agent comparisons (defaults to true). */
+  canCompare?: boolean
 }
 
 const basename = (p: string): string =>
@@ -241,12 +244,16 @@ export function buildPaletteItems(source: PaletteSource): PaletteItem[] {
     const repo = task ? basename(task.repo) : basename(s.cwd)
     const statusLabel = STATUS_LABEL[s.status]
     const run = s.background
-    const label = run ? run.label : (s.title ?? `${s.name} · ${branch ?? repo}`)
+    const trimmedTab = s.tabName?.trim()
+    const tabName = run ? null : trimmedTab && trimmedTab.length > 0 ? trimmedTab : null
+    const label = run ? run.label : (tabName ?? s.title ?? `${s.name} · ${branch ?? repo}`)
     const detailParts = run
       ? [s.name, run.input, branch ? `⎇ ${branch}` : repo, 'background']
-      : s.title
-        ? [s.name, branch ? `⎇ ${branch}` : repo, s.cwd]
-        : [s.cwd]
+      : tabName
+        ? [s.name, s.title, branch ? `⎇ ${branch}` : repo, s.cwd]
+        : s.title
+          ? [s.name, branch ? `⎇ ${branch}` : repo, s.cwd]
+          : [s.cwd]
     const keywords = [
       'session',
       s.name,
@@ -255,6 +262,7 @@ export function buildPaletteItems(source: PaletteSource): PaletteItem[] {
       repo,
       s.status,
       statusLabel,
+      ...(tabName ? [tabName] : []),
       ...(branch ? [branch] : []),
       ...(task
         ? [task.repo, ...(task.pr ? [`#${String(task.pr.number)}`, task.pr.title] : [])]
@@ -402,6 +410,7 @@ export function buildPaletteItems(source: PaletteSource): PaletteItem[] {
   // 6. Core app actions
   const key = (a: Action): string | undefined => chordLabel(source.keybindings[a]) ?? undefined
   const mergedCount = source.tasks.filter(mergedAndClean).length
+  const attentionCount = attentionQueue(source.sessions).length
   const coreActions: {
     id: string
     label: string
@@ -467,6 +476,34 @@ export function buildPaletteItems(source: PaletteSource): PaletteItem[] {
       effect: { type: 'action', action: 'quickCommand' }
     },
     {
+      id: 'action:compareAgents',
+      label: 'Compare agents',
+      detail: 'Launch two agent presets side by side with the same prompt',
+      keywords: ['compare', 'agents', 'side by side', 'split', 'versus'],
+      disabled: source.canCompare === false,
+      effect: { type: 'compareAgents' }
+    },
+    {
+      id: 'action:nextAttention',
+      label: attentionCount > 0 ? `Next attention (${String(attentionCount)})` : 'Next attention',
+      detail:
+        attentionCount > 0
+          ? 'Jump to the next pane waiting for input or done'
+          : 'No panes waiting for attention',
+      keywords: ['attention', 'waiting', 'needs-input', 'next', 'jump', 'done'],
+      shortcut: key('nextAttention'),
+      disabled: attentionCount === 0,
+      effect: { type: 'action', action: 'nextAttention' }
+    },
+    {
+      id: 'action:openSettings',
+      label: 'Open settings',
+      detail: 'Configure presets, keybindings, tasks, and terminal preferences',
+      keywords: ['settings', 'preferences', 'config', 'options', 'keybindings', 'presets'],
+      shortcut: key('openSettings'),
+      effect: { type: 'action', action: 'openSettings' }
+    },
+    {
       id: 'action:toggleSidebar',
       label: source.panelsHidden ? 'Show panels' : 'Hide panels',
       detail: 'Toggle every panel around the terminals',
@@ -491,6 +528,33 @@ export function buildPaletteItems(source: PaletteSource): PaletteItem[] {
       shortcut: key('splitDown'),
       disabled: !source.hasFocusedPane,
       effect: { type: 'action', action: 'splitDown' }
+    },
+    {
+      id: 'action:reviewDiff',
+      label: 'Review diff',
+      detail: 'Review the focused pane’s branch diff',
+      keywords: ['diff', 'review', 'git', 'changes', 'branch'],
+      shortcut: key('reviewDiff'),
+      disabled: !source.hasFocusedPane,
+      effect: { type: 'action', action: 'reviewDiff' }
+    },
+    {
+      id: 'action:findInPane',
+      label: 'Find in pane',
+      detail: 'Search the focused terminal pane',
+      keywords: ['find', 'search', 'grep', 'terminal', 'pane'],
+      shortcut: key('findInPane'),
+      disabled: !source.hasFocusedPane,
+      effect: { type: 'action', action: 'findInPane' }
+    },
+    {
+      id: 'action:reloadPage',
+      label: 'Reload page',
+      detail: 'Reload the focused web, pull request, or diff review pane',
+      keywords: ['reload', 'refresh', 'web', 'page', 'pr', 'review'],
+      shortcut: key('reloadPage'),
+      disabled: !source.hasFocusedPane,
+      effect: { type: 'action', action: 'reloadPage' }
     },
     {
       id: 'action:clearPane',

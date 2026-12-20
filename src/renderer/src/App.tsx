@@ -78,8 +78,8 @@ import { PrPanel } from './panels/PrPanel'
 import { PrPaneContext, type PrPaneEnv } from './prs/context'
 import type { HandOffTarget } from './prs/model'
 import { activeTab, layoutReducer } from './layout/reducer'
-import { foregroundTabs, shownTabs, tabDirs, tabFolders } from './layout/tabs'
-import { nextAttentionTarget } from './sessions'
+import { foregroundTabs, normalizePath, shownTabs, tabDirs, tabFolders } from './layout/tabs'
+import { nextAttentionTarget, sessionDisplayName } from './sessions'
 import { terminalFinders, terminals } from './terminal/registry'
 import { queueRun } from './terminal/run'
 import { applyTheme } from './theme'
@@ -276,20 +276,45 @@ export function App(): React.JSX.Element {
     (tree ? panels(tree) : []).some((p) => p.panel === 'monitor' && visible.has(p.id))
 
   const projectsDir = config?.projectsDir ?? '~/dev'
+  const homeDir = windowInfo?.homeDir
+  const fullScreen = windowInfo?.fullScreen ?? false
   const hiddenDirs = view?.hiddenDirs
   // A task's tabs are in its repository's folder.
   const repoOf = useCallback((cwd: string) => taskAt(tasks, cwd)?.repo ?? null, [tasks])
   // The tabs the tab bar shows; the tab shortcuts go through these only.
   const shown = useMemo(
-    () => shownTabs(layout, hiddenDirs ?? [], projectsDir, repoOf),
-    [layout, hiddenDirs, projectsDir, repoOf]
+    () => shownTabs(layout, hiddenDirs ?? [], projectsDir, repoOf, homeDir),
+    [layout, hiddenDirs, projectsDir, repoOf, homeDir]
   )
   /** A tab is on screen; with only background runs (or nothing) open, the start screen is. */
   const onScreen = shown.length > 0
   const folders = useMemo(
-    () => tabFolders(layout, projectsDir, repoOf),
-    [layout, projectsDir, repoOf]
+    () => tabFolders(layout, projectsDir, repoOf, homeDir),
+    [layout, projectsDir, repoOf, homeDir]
   )
+
+  // Drop the 78px traffic-light gap while in macOS full screen (or kiosk mode).
+  useEffect(() => {
+    document.documentElement.toggleAttribute('data-fullscreen', fullScreen)
+    return () => {
+      document.documentElement.removeAttribute('data-fullscreen')
+    }
+  }, [fullScreen])
+
+  // Protect the terminal behind SettingsDialog so typing never leaks into it on open.
+  useEffect(() => {
+    if (!settingsOpen) return
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    const frame = requestAnimationFrame(() => {
+      const dialog = document.querySelector<HTMLElement>('.settings-dialog')
+      if (!dialog || dialog.contains(document.activeElement)) return
+      const focusable = dialog.querySelector<HTMLElement>(
+        'input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled)'
+      )
+      focusable?.focus()
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [settingsOpen])
 
   const configRef = useRef(config)
   const layoutRef = useRef(layout)
@@ -306,6 +331,7 @@ export function App(): React.JSX.Element {
   const settingsOpenRef = useRef(settingsOpen)
   const paletteOpenRef = useRef(paletteOpen)
   const compareOpenRef = useRef(compareOpen)
+  const runDraftsRef = useRef(runDrafts)
   const tasksRef = useRef(tasks)
   const openReviewRef = useRef<(req: ReviewPaneRequest) => void>(() => undefined)
   useEffect(() => {
@@ -324,6 +350,7 @@ export function App(): React.JSX.Element {
     settingsOpenRef.current = settingsOpen
     paletteOpenRef.current = paletteOpen
     compareOpenRef.current = compareOpen
+    runDraftsRef.current = runDrafts
     tasksRef.current = tasks
   })
 
@@ -433,12 +460,16 @@ export function App(): React.JSX.Element {
     const added = layout.tabs.filter((t) => !tabsBefore.current.has(t.id) && !t.background)
     tabsBefore.current = new Set(tabIds(layout.tabs))
     if (!hiddenDirs?.length || layout.tabs.length === 0) return
-    const live = new Set(tabFolders(layout, projectsDir, repoOf).map((f) => f.dir))
+    const live = new Set(tabFolders(layout, projectsDir, repoOf, homeDir).map((f) => f.dir))
     // A restore adds every tab at once; a new tab comes alone.
-    const opened = added.length === 1 && added[0] ? tabDirs(added[0], projectsDir, repoOf) : []
-    const next = hiddenDirs.filter((d) => live.has(d) && !opened.includes(d))
+    const opened =
+      added.length === 1 && added[0] ? tabDirs(added[0], projectsDir, repoOf, homeDir) : []
+    const next = hiddenDirs.filter((d) => {
+      const norm = normalizePath(d, homeDir)
+      return live.has(norm) && !opened.includes(norm)
+    })
     if (next.length !== hiddenDirs.length) updateView((v) => ({ ...v, hiddenDirs: next }))
-  }, [layout, hiddenDirs, projectsDir, repoOf, updateView])
+  }, [layout, hiddenDirs, projectsDir, repoOf, homeDir, updateView])
 
   // This window's view, saved the same way.
   useEffect(() => {
@@ -571,13 +602,13 @@ export function App(): React.JSX.Element {
     (dirs: string[]) => {
       updateView((v) => ({ ...v, hiddenDirs: dirs }))
       const l = layoutRef.current
-      const left = shownTabs({ ...l, activeTabId: null }, dirs, projectsDir, repoOf)
+      const left = shownTabs({ ...l, activeTabId: null }, dirs, projectsDir, repoOf, homeDir)
       const first = left[0]
       if (first && !left.some((t) => t.id === l.activeTabId)) {
         dispatch({ type: 'selectTab', tabId: first.id })
       } else requestAnimationFrame(focusWorkspace)
     },
-    [updateView, projectsDir, repoOf, focusWorkspace]
+    [updateView, projectsDir, repoOf, homeDir, focusWorkspace]
   )
 
   const runAppearance = useCallback(
@@ -661,7 +692,10 @@ export function App(): React.JSX.Element {
   }, [])
 
   const showPlan = useCallback((pane: PaneSession, key: string | null) => {
-    setPlanShown({ paneId: pane.id, key, label: `${pane.title ?? pane.name} · ${pane.cwd}` })
+    const trimmedTab = pane.tabName?.trim()
+    const title =
+      trimmedTab && trimmedTab.length > 0 ? trimmedTab : (pane.title ?? sessionDisplayName(pane))
+    setPlanShown({ paneId: pane.id, key, label: `${title} · ${pane.cwd}` })
   }, [])
 
   /**
@@ -860,24 +894,46 @@ export function App(): React.JSX.Element {
   // A window without terminals passed this one an action.
   useEffect(() => api.window.onAction(runAction), [api, runAction])
 
+  /** True whenever kids mode or any modal dialog owns keyboard focus. */
+  const hasModal = useCallback(
+    (): boolean =>
+      kidsRef.current ||
+      pickerRef.current !== null ||
+      promptRef.current !== null ||
+      savingRef.current !== null ||
+      openingUrlRef.current ||
+      planShownRef.current !== null ||
+      taskDialogRef.current !== null ||
+      quickOpenRef.current ||
+      settingsOpenRef.current ||
+      paletteOpenRef.current ||
+      compareOpenRef.current ||
+      runDraftsRef.current.length > 0,
+    []
+  )
+
   // App shortcuts run in the capture phase, before xterm sees the key.
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      // Kids mode takes every key itself; no shortcut may close or open anything.
+      // Kids mode and modal dialogs take every key themselves; no shortcut may fire behind them.
+      if (hasModal()) return
+      // Let Cmd+Shift+G step to Find Previous when the terminal find bar is open/focused.
       if (
-        kidsRef.current ||
-        pickerRef.current ||
-        promptRef.current ||
-        savingRef.current ||
-        openingUrlRef.current ||
-        planShownRef.current ||
-        taskDialogRef.current ||
-        quickOpenRef.current ||
-        settingsOpenRef.current ||
-        paletteOpenRef.current ||
-        compareOpenRef.current
-      )
-        return
+        e.metaKey &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        (e.code === 'KeyG' || e.key.toLowerCase() === 'g')
+      ) {
+        const target = e.target instanceof Element ? e.target : null
+        const activeEl = document.activeElement instanceof Element ? document.activeElement : null
+        const inFind = Boolean(
+          target?.closest('.terminal-find') ??
+          activeEl?.closest('.terminal-find') ??
+          target?.closest('.terminal-pane')?.querySelector('.terminal-find')
+        )
+        if (inFind) return
+      }
       const action = actionFor(keymap, e)
       if (!action) return
       e.preventDefault()
@@ -888,20 +944,7 @@ export function App(): React.JSX.Element {
     // Keys pressed while a widget has focus never reach this window; the
     // main process forwards Cmd chords instead.
     const offAppKey = api.onAppKey((key) => {
-      if (
-        kidsRef.current ||
-        pickerRef.current ||
-        promptRef.current ||
-        savingRef.current ||
-        openingUrlRef.current ||
-        planShownRef.current ||
-        taskDialogRef.current ||
-        quickOpenRef.current ||
-        settingsOpenRef.current ||
-        paletteOpenRef.current ||
-        compareOpenRef.current
-      )
-        return
+      if (hasModal()) return
       const action = actionFor(keymap, key)
       if (action) runAction(action)
     })
@@ -909,7 +952,7 @@ export function App(): React.JSX.Element {
       window.removeEventListener('keydown', onKey, true)
       offAppKey()
     }
-  }, [api, keymap, runAction])
+  }, [api, keymap, runAction, hasModal])
 
   // When the window comes back, Chromium can hand focus to the first button in
   // the page, where a stray Enter would close a tab. Give it to the terminal
@@ -918,20 +961,7 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     const onFocus = (): void => {
       requestAnimationFrame(() => {
-        if (
-          kidsRef.current ||
-          pickerRef.current ||
-          promptRef.current ||
-          savingRef.current ||
-          openingUrlRef.current ||
-          planShownRef.current ||
-          taskDialogRef.current ||
-          quickOpenRef.current ||
-          paletteOpenRef.current ||
-          compareOpenRef.current ||
-          settingsOpenRef.current
-        )
-          return
+        if (hasModal()) return
         const el = document.activeElement
         if (!el || el === document.body || el.tagName === 'BUTTON') focusWorkspace()
       })
@@ -940,7 +970,7 @@ export function App(): React.JSX.Element {
     return () => {
       window.removeEventListener('focus', onFocus)
     }
-  }, [focusWorkspace])
+  }, [focusWorkspace, hasModal])
 
   // Main owns kids mode (it also comes from the View menu and survives a reload).
   useEffect(() => {
@@ -1457,6 +1487,10 @@ export function App(): React.JSX.Element {
         case 'action':
           runAction(effect.action)
           return
+        case 'compareAgents':
+          setPicker(null)
+          setCompareOpen(true)
+          return
         case 'cleanUpMerged':
           void api.tasks.cleanUp()
           requestAnimationFrame(focusWorkspace)
@@ -1531,6 +1565,7 @@ export function App(): React.JSX.Element {
             folders={folders}
             hiddenDirs={view.hiddenDirs}
             projectsDir={projectsDir}
+            homeDir={homeDir}
             repoOf={repoOf}
             presets={config.presets}
             statuses={statuses}
@@ -1699,133 +1734,135 @@ export function App(): React.JSX.Element {
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 
   return (
-    <div className="app">
+    <div className={`app${fullScreen ? ' fullscreen' : ''}`}>
       {/* Kids mode draws over the terminals; the rest stays on screen but can't be used. */}
       <div className="app-main" inert={kids}>
-        <div className="frame-root">
-          <FrameView
-            tree={tree}
-            state={frameState}
-            visible={visible}
-            edges={frameEdges}
-            widgets={widgetMap}
-            sizing={{
-              contentWidgets: new Set(
-                widgets.filter((w) => w.manifest?.sizing === 'content').map((w) => w.id)
-              ),
-              state: frameState
-            }}
-            contentHeights={contentHeights}
-            onChange={setTree}
-            onReloadWidget={reloadWidget}
-            renderPanel={renderPanel}
-          />
-          {/* Not positioned: the items' containing block must be .frame-root,
+        <div className="app-chrome" inert={settingsOpen}>
+          <div className="frame-root">
+            <FrameView
+              tree={tree}
+              state={frameState}
+              visible={visible}
+              edges={frameEdges}
+              widgets={widgetMap}
+              sizing={{
+                contentWidgets: new Set(
+                  widgets.filter((w) => w.manifest?.sizing === 'content').map((w) => w.id)
+                ),
+                state: frameState
+              }}
+              contentHeights={contentHeights}
+              onChange={setTree}
+              onReloadWidget={reloadWidget}
+              renderPanel={renderPanel}
+            />
+            {/* Not positioned: the items' containing block must be .frame-root,
               the ancestor of the placeholders they anchor to. */}
-          <div className="frame-floating">
-            {/* Kept while a window of panels has tabs from before, so they live on. */}
-            {(terminals || layout.tabs.length > 0) && (
-              <div
-                className="floating-item"
-                style={{
-                  ['--anchor' as string]: slotName('workspace'),
-                  display: workspaceShown ? undefined : 'none'
-                }}
-              >
-                {/* Background runs keep the workspace mounted under the start screen. */}
-                {layout.tabs.length > 0 && (
-                  <div style={{ display: onScreen ? 'contents' : 'none' }}>
-                    <PrPaneContext.Provider value={prEnv}>
-                      <AgentHandoffContext.Provider value={agentHandoffEnv}>
-                        <Workspace
-                          layout={layout}
-                          presets={config.presets}
-                          settings={config.terminal}
-                          theme={terminalTheme}
-                          labels={labels}
-                          reviewFocusFiles={reviewFocusFiles}
-                          dispatch={dispatch}
-                        />
-                      </AgentHandoffContext.Provider>
-                    </PrPaneContext.Provider>
-                  </div>
-                )}
-                {!onScreen && (
-                  <Launcher
-                    presets={config.presets}
-                    initialPresetId={config.launcher.presetId}
-                    projectsDir={config.projectsDir}
-                    restoreTabs={restorable ? foregroundTabs(restorable.tabs).length : 0}
-                    canResume={
-                      restorable !== null &&
-                      foregroundTabs(restorable.tabs).some((t) =>
-                        allPanes(t.root).some(
-                          (p) =>
-                            isTerminalPane(p) &&
-                            presetAgent(
-                              config.presets.find((x) => x.id === p.presetId)?.command
-                            ) !== null
-                        )
-                      )
-                    }
-                    inputRef={launcherInput}
-                    onLaunch={launch}
-                    onRestore={restore}
-                  />
-                )}
-              </div>
-            )}
-            {floatingWidgets.map((w) =>
-              w.manifest ? (
+            <div className="frame-floating">
+              {/* Kept while a window of panels has tabs from before, so they live on. */}
+              {(terminals || layout.tabs.length > 0) && (
                 <div
-                  key={w.id}
                   className="floating-item"
                   style={{
-                    ['--anchor' as string]: slotName(`w-${w.id}`),
-                    display: shownWidgets.has(w.id) ? undefined : 'none'
+                    ['--anchor' as string]: slotName('workspace'),
+                    display: workspaceShown ? undefined : 'none'
                   }}
                 >
-                  <WidgetFrame
-                    key={`${String(w.revision)}:${String(reloads[w.id] ?? 0)}`}
-                    id={w.id}
-                    manifest={w.manifest}
-                    visible={windowVisible && shownWidgets.has(w.id)}
-                    onSize={(h) => setContentHeight(w.id, h)}
-                  />
+                  {/* Background runs keep the workspace mounted under the start screen. */}
+                  {layout.tabs.length > 0 && (
+                    <div style={{ display: onScreen ? 'contents' : 'none' }}>
+                      <PrPaneContext.Provider value={prEnv}>
+                        <AgentHandoffContext.Provider value={agentHandoffEnv}>
+                          <Workspace
+                            layout={layout}
+                            presets={config.presets}
+                            settings={config.terminal}
+                            theme={terminalTheme}
+                            labels={labels}
+                            reviewFocusFiles={reviewFocusFiles}
+                            dispatch={dispatch}
+                          />
+                        </AgentHandoffContext.Provider>
+                      </PrPaneContext.Provider>
+                    </div>
+                  )}
+                  {!onScreen && (
+                    <Launcher
+                      presets={config.presets}
+                      initialPresetId={config.launcher.presetId}
+                      projectsDir={config.projectsDir}
+                      restoreTabs={restorable ? foregroundTabs(restorable.tabs).length : 0}
+                      canResume={
+                        restorable !== null &&
+                        foregroundTabs(restorable.tabs).some((t) =>
+                          allPanes(t.root).some(
+                            (p) =>
+                              isTerminalPane(p) &&
+                              presetAgent(
+                                config.presets.find((x) => x.id === p.presetId)?.command
+                              ) !== null
+                          )
+                        )
+                      }
+                      inputRef={launcherInput}
+                      onLaunch={launch}
+                      onRestore={restore}
+                    />
+                  )}
                 </div>
-              ) : null
-            )}
+              )}
+              {floatingWidgets.map((w) =>
+                w.manifest ? (
+                  <div
+                    key={w.id}
+                    className="floating-item"
+                    style={{
+                      ['--anchor' as string]: slotName(`w-${w.id}`),
+                      display: shownWidgets.has(w.id) ? undefined : 'none'
+                    }}
+                  >
+                    <WidgetFrame
+                      key={`${String(w.revision)}:${String(reloads[w.id] ?? 0)}`}
+                      id={w.id}
+                      manifest={w.manifest}
+                      visible={windowVisible && shownWidgets.has(w.id)}
+                      onSize={(h) => setContentHeight(w.id, h)}
+                    />
+                  </div>
+                ) : null
+              )}
+            </div>
           </div>
+          <Toolbar
+            focused={toolbarPane}
+            sessions={sessions}
+            keybindings={config.keybindings}
+            layouts={layoutChoices(config.appearance)}
+            layout={view.layout}
+            panelsHidden={view.panelsHidden}
+            active={windowVisible}
+            onAction={runAction}
+            onLayout={(id) => runAppearance({ type: 'layout', id })}
+            windows={windowInfo.count}
+            displays={windowInfo.displays}
+            onWindows={(n) => api.window.setCount(n)}
+            onShowPlan={() => {
+              if (toolbarPane) showPlan(toolbarPane, null)
+            }}
+            onCompact={(paneId) => sendPrompt(paneId, '/compact')}
+            onFreshPane={(s) => openInTask(s.cwd, s.presetId)}
+            onCompare={
+              terminals
+                ? () => {
+                    setPicker(null)
+                    setCompareOpen(true)
+                  }
+                : undefined
+            }
+            onOpenPort={openPort}
+            waitingCount={sessions.filter((s) => s.status === 'needs-input').length}
+          />
         </div>
-        <Toolbar
-          focused={toolbarPane}
-          sessions={sessions}
-          keybindings={config.keybindings}
-          layouts={layoutChoices(config.appearance)}
-          layout={view.layout}
-          panelsHidden={view.panelsHidden}
-          active={windowVisible}
-          onAction={runAction}
-          onLayout={(id) => runAppearance({ type: 'layout', id })}
-          windows={windowInfo.count}
-          displays={windowInfo.displays}
-          onWindows={(n) => api.window.setCount(n)}
-          onShowPlan={() => {
-            if (toolbarPane) showPlan(toolbarPane, null)
-          }}
-          onCompact={(paneId) => sendPrompt(paneId, '/compact')}
-          onFreshPane={(s) => openInTask(s.cwd, s.presetId)}
-          onCompare={
-            terminals
-              ? () => {
-                  setPicker(null)
-                  setCompareOpen(true)
-                }
-              : undefined
-          }
-          onOpenPort={openPort}
-          waitingCount={sessions.filter((s) => s.status === 'needs-input').length}
-        />
         {picker && (
           <Picker
             title={PICKER_TITLES[picker.mode]}
@@ -1870,7 +1907,8 @@ export function App(): React.JSX.Element {
             windowCount={windowInfo.count}
             displays={windowInfo.displays}
             keybindings={config.keybindings}
-            hasFocusedPane={toolbarPane !== null}
+            hasFocusedPane={toolbarPane !== null || (terminals && ownTab !== null)}
+            canCompare={terminals}
             onSelect={runPaletteEffect}
             onCancel={closePalette}
           />

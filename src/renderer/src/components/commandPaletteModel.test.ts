@@ -259,6 +259,14 @@ describe('buildPaletteItems', () => {
     // Core actions (clean up merged reflects merged count, window count 1/2/3)
     expect(byId.get('action:cleanUpMerged')?.label).toBe('Clean up merged tasks (1)')
     expect(byId.get('action:cleanUpMerged')?.disabled).toBe(false)
+    expect(byId.get('action:openSettings')?.shortcut).toBe('⌘,')
+    expect(byId.get('action:reviewDiff')?.shortcut).toBe('⇧⌘G')
+    expect(byId.get('action:findInPane')?.shortcut).toBe('⌘F')
+    expect(byId.get('action:nextAttention')?.label).toBe('Next attention (2)')
+    expect(byId.get('action:nextAttention')?.disabled).toBe(false)
+    expect(byId.get('action:reloadPage')?.shortcut).toBe('⌘R')
+    expect(byId.get('action:compareAgents')?.effect).toEqual({ type: 'compareAgents' })
+    expect(byId.get('action:compareAgents')?.disabled).toBe(false)
     expect(byId.get('action:windows:1')).toBeDefined()
     expect(byId.get('action:windows:2')?.tag).toBe('active')
     expect(byId.get('action:windows:3')).toBeDefined()
@@ -276,13 +284,45 @@ describe('buildPaletteItems', () => {
 
   it('disables pane-scoped actions when no pane is focused and cleanUpMerged when none are merged', () => {
     const items = buildPaletteItems(
-      makeSource({ hasFocusedPane: false, tasks: [], panelsHidden: true, canResetLayout: false })
+      makeSource({
+        sessions: [makeSession({ id: 'p-idle', status: 'idle' })],
+        hasFocusedPane: false,
+        canCompare: false,
+        tasks: [],
+        panelsHidden: true,
+        canResetLayout: false
+      })
     )
     const byId = new Map(items.map((i) => [i.id, i]))
     expect(byId.get('action:splitRight')?.disabled).toBe(true)
+    expect(byId.get('action:reviewDiff')?.disabled).toBe(true)
+    expect(byId.get('action:findInPane')?.disabled).toBe(true)
+    expect(byId.get('action:reloadPage')?.disabled).toBe(true)
+    expect(byId.get('action:nextAttention')?.disabled).toBe(true)
+    expect(byId.get('action:compareAgents')?.disabled).toBe(true)
+    expect(byId.get('action:openSettings')?.disabled).toBeUndefined()
     expect(byId.get('action:cleanUpMerged')?.disabled).toBe(true)
     expect(byId.get('action:toggleSidebar')?.label).toBe('Show panels')
     expect(byId.get('layout:reset')).toBeUndefined()
+  })
+
+  it('names and indexes sessions by their renamed tab name when set', () => {
+    const items = buildPaletteItems(
+      makeSource({
+        sessions: [
+          makeSession({
+            id: 'p-named',
+            tabName: 'Release v0.9',
+            title: 'Prep changelog',
+            status: 'working'
+          })
+        ]
+      })
+    )
+    const entry = items.find((i) => i.id === 'session:p-named')
+    expect(entry?.label).toBe('Release v0.9')
+    expect(entry?.detail).toContain('Prep changelog')
+    expect(filterPaletteItems(items, 'release v0.9')[0]?.id).toBe('session:p-named')
   })
 })
 
@@ -316,6 +356,13 @@ describe('filterPaletteItems', () => {
 
     const byTaskPr = filterPaletteItems(items, '#42')
     expect(byTaskPr[0]?.id).toBe('task:~/.cockpit/worktrees/cockpit/fix-bug')
+
+    expect(filterPaletteItems(items, '> settings')[0]?.id).toBe('action:openSettings')
+    expect(filterPaletteItems(items, '> review diff')[0]?.id).toBe('action:reviewDiff')
+    expect(filterPaletteItems(items, '> find in pane')[0]?.id).toBe('action:findInPane')
+    expect(filterPaletteItems(items, '> next attention')[0]?.id).toBe('action:nextAttention')
+    expect(filterPaletteItems(items, '> reload page')[0]?.id).toBe('action:reloadPage')
+    expect(filterPaletteItems(items, '> compare agents')[0]?.id).toBe('action:compareAgents')
   })
 
   it('supports multi-term fuzzy queries across label and keywords', () => {
