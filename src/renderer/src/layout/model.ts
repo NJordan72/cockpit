@@ -281,3 +281,174 @@ export function findSplit(node: LayoutNode, id: string): SplitNode | null {
   }
   return null
 }
+
+export interface Size {
+  width: number
+  height: number
+}
+
+export interface PaneRectOptions {
+  /** Split divider thickness along each split's main axis, in CSS pixels. Defaults to 0 (overlay dividers). */
+  dividerThickness?: number
+}
+
+export interface PaneChrome {
+  /** Horizontal padding (left + right) inside `.terminal-host`, in CSS pixels. */
+  paddingX?: number
+  /** Vertical padding (top + bottom) inside `.terminal-host`, in CSS pixels. */
+  paddingY?: number
+  /** Scrollbar / overview-ruler width reserved by xterm's FitAddon (14px when scrollback > 0). */
+  scrollbarWidth?: number
+  /** Additional vertical chrome inside `.terminal-pane` (e.g. widget label strip). */
+  extraHeight?: number
+}
+
+export interface CellMetrics {
+  width: number
+  height: number
+}
+
+export interface TerminalGridSize {
+  cols: number
+  rows: number
+}
+
+/** Matches `.terminal-host { padding: 6px 4px 4px 8px }` and `@xterm/addon-fit`. */
+export const DEFAULT_TERMINAL_PADDING_X = 12
+export const DEFAULT_TERMINAL_PADDING_Y = 10
+export const DEFAULT_TERMINAL_SCROLLBAR_W = 14
+/** Matches `.label-row` (16px line-height + 3px top + 3px bottom) and `.label-strip` 1px border. */
+export const LABEL_ROW_HEIGHT = 22
+export const LABEL_STRIP_BORDER = 1
+export const MIN_TERMINAL_COLS = 2
+export const MIN_TERMINAL_ROWS = 1
+
+/** Estimated height in CSS pixels of the widget label strip above a terminal pane. */
+export function labelStripHeight(labelCount: number): number {
+  if (!Number.isFinite(labelCount) || labelCount <= 0) return 0
+  return Math.floor(labelCount) * LABEL_ROW_HEIGHT + LABEL_STRIP_BORDER
+}
+
+/**
+ * Lay out every pane in `root` as pixel rectangles inside a workspace of
+ * `workspace.width × workspace.height`, honoring split ratios and optional
+ * divider thickness along each split's main axis.
+ */
+export function panePixelRects(
+  root: LayoutNode,
+  workspace: Size,
+  opts?: PaneRectOptions
+): Map<string, Rect> {
+  const width = Number.isFinite(workspace.width) ? Math.max(0, workspace.width) : 0
+  const height = Number.isFinite(workspace.height) ? Math.max(0, workspace.height) : 0
+  const divider =
+    opts?.dividerThickness !== undefined && Number.isFinite(opts.dividerThickness)
+      ? Math.max(0, opts.dividerThickness)
+      : 0
+
+  const panes = new Map<string, Rect>()
+  const visit = (node: LayoutNode, r: Rect): void => {
+    if (node.type === 'pane') {
+      panes.set(node.id, r)
+      return
+    }
+    const count = node.children.length
+    if (count === 0) return
+    const sizes = normalizeSizes(node.sizes, count)
+    const axisLen = node.direction === 'row' ? r.w : r.h
+    const totalDivider = Math.min(axisLen, divider * Math.max(0, count - 1))
+    const usable = Math.max(0, axisLen - totalDivider)
+    const stepDivider = count > 1 ? totalDivider / (count - 1) : 0
+    let offset = 0
+    node.children.forEach((child, i) => {
+      const frac = sizes[i] ?? 0
+      const childLen = usable * frac
+      const childRect: Rect =
+        node.direction === 'row'
+          ? { x: r.x + offset, y: r.y, w: childLen, h: r.h }
+          : { x: r.x, y: r.y + offset, w: r.w, h: childLen }
+      visit(child, childRect)
+      offset += childLen + stepDivider
+    })
+  }
+  visit(root, { x: 0, y: 0, w: width, h: height })
+  return panes
+}
+
+/** Usable xterm grid area (CSS pixels) inside a pane rectangle after chrome and padding. */
+export function paneInnerSize(rect: Pick<Rect, 'w' | 'h'>, chrome: PaneChrome = {}): Size {
+  const padX =
+    chrome.paddingX !== undefined && Number.isFinite(chrome.paddingX)
+      ? Math.max(0, chrome.paddingX)
+      : DEFAULT_TERMINAL_PADDING_X
+  const padY =
+    chrome.paddingY !== undefined && Number.isFinite(chrome.paddingY)
+      ? Math.max(0, chrome.paddingY)
+      : DEFAULT_TERMINAL_PADDING_Y
+  const scrollbar =
+    chrome.scrollbarWidth !== undefined && Number.isFinite(chrome.scrollbarWidth)
+      ? Math.max(0, chrome.scrollbarWidth)
+      : DEFAULT_TERMINAL_SCROLLBAR_W
+  const extraH =
+    chrome.extraHeight !== undefined && Number.isFinite(chrome.extraHeight)
+      ? Math.max(0, chrome.extraHeight)
+      : 0
+  const w = Number.isFinite(rect.w) ? rect.w : 0
+  const h = Number.isFinite(rect.h) ? rect.h : 0
+  return {
+    width: Math.max(0, w - padX - scrollbar),
+    height: Math.max(0, h - padY - extraH)
+  }
+}
+
+/** Convert a pane's pixel dimensions and cell metrics into xterm cols/rows, matching FitAddon. */
+export function paneGridSize(
+  rect: Pick<Rect, 'w' | 'h'>,
+  cell: CellMetrics,
+  chrome: PaneChrome = {}
+): TerminalGridSize | null {
+  if (
+    !Number.isFinite(rect.w) ||
+    !Number.isFinite(rect.h) ||
+    rect.w <= 0 ||
+    rect.h <= 0 ||
+    !Number.isFinite(cell.width) ||
+    !Number.isFinite(cell.height) ||
+    cell.width <= 0 ||
+    cell.height <= 0
+  ) {
+    return null
+  }
+  const inner = paneInnerSize(rect, chrome)
+  return {
+    cols: Math.max(MIN_TERMINAL_COLS, Math.floor(inner.width / cell.width)),
+    rows: Math.max(MIN_TERMINAL_ROWS, Math.floor(inner.height / cell.height))
+  }
+}
+
+export interface EstimatePaneGridOptions extends PaneRectOptions {
+  chrome?: PaneChrome
+  /** Number of rows currently in the pane's widget label strip. */
+  labelCount?: number
+}
+
+/**
+ * Estimate initial cols/rows for a pane inside `root` given workspace bounds
+ * and terminal cell metrics, so hidden background tabs start at accurate sizes.
+ */
+export function estimatePaneGridSize(
+  root: LayoutNode,
+  paneId: string,
+  workspace: Size,
+  cell: CellMetrics,
+  opts?: EstimatePaneGridOptions
+): TerminalGridSize | null {
+  const rect = panePixelRects(root, workspace, opts).get(paneId)
+  if (!rect) return null
+  const labelH = labelStripHeight(opts?.labelCount ?? 0)
+  const chrome: PaneChrome = {
+    ...opts?.chrome,
+    extraHeight: (opts?.chrome?.extraHeight ?? 0) + labelH
+  }
+  return paneGridSize(rect, cell, chrome)
+}

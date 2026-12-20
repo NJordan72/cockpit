@@ -10,9 +10,11 @@ import type { MenuItem, PtyExitInfo } from '@shared/ipc'
 import type { PaneLabel } from '@shared/widgets'
 import { AgentHandoffContext } from '../handoff/context'
 import { handoffChoices, handoffMenuItems, selectionPrompt } from '../handoff/model'
+import type { TerminalGridSize } from '../layout/model'
 import { OutputAcks } from './acks'
 import { classifyKey } from './keys'
 import { LabelStrip } from './LabelStrip'
+import { TERMINAL_LINE_HEIGHT } from './metrics'
 import { openHyperlink, pathLinkProvider } from './pathLinks'
 import { terminalFinders, terminals } from './registry'
 import { runWhenReady, takeRun } from './run'
@@ -37,6 +39,11 @@ interface Props {
   visible: boolean
   /** What widgets say about the pane, in a strip above the terminal. */
   labels?: readonly PaneLabel[]
+  /** Estimated grid dimensions for hidden background tabs before first paint. */
+  initialCols?: number
+  initialRows?: number
+  /** On-demand estimator for initial mount before Workspace state settles. */
+  estimateInitialSize?: () => TerminalGridSize | null
   onFocus: () => void
   onStarted: (cwd: string) => void
 }
@@ -49,6 +56,9 @@ export function TerminalPane({
   focused,
   visible,
   labels,
+  initialCols,
+  initialRows,
+  estimateInitialSize,
   onFocus,
   onStarted
 }: Props): React.JSX.Element {
@@ -86,6 +96,9 @@ export function TerminalPane({
     sessionId: pane.sessionId,
     prompt: pane.prompt,
     quick: pane.quick,
+    initialCols,
+    initialRows,
+    estimateInitialSize,
     onFocus,
     onStarted
   })
@@ -106,6 +119,9 @@ export function TerminalPane({
       sessionId: pane.sessionId,
       prompt: pane.prompt,
       quick: pane.quick,
+      initialCols,
+      initialRows,
+      estimateInitialSize,
       onFocus,
       onStarted
     }
@@ -179,10 +195,21 @@ export function TerminalPane({
     if (!host) return
     const api = window.cockpit
 
+    const resolveInitialGrid = (): TerminalGridSize | null => {
+      const { initialCols: cols, initialRows: rows, estimateInitialSize: estimate } =
+        spawnArgs.current
+      if (cols !== undefined && rows !== undefined && cols > 0 && rows > 0) {
+        return { cols, rows }
+      }
+      return estimate?.() ?? null
+    }
+
+    const initialGrid = resolveInitialGrid()
     const term = new Terminal({
+      ...(initialGrid ? { cols: initialGrid.cols, rows: initialGrid.rows } : {}),
       fontFamily: terminalFontStack(settings.fontFamily),
       fontSize: settings.fontSize,
-      lineHeight: 1.1,
+      lineHeight: TERMINAL_LINE_HEIGHT,
       cursorBlink: true,
       macOptionIsMeta: true,
       macOptionClickForcesSelection: true,
@@ -226,7 +253,14 @@ export function TerminalPane({
     let typing: { dispose: () => void } | null = null
     const start = (): void => {
       setExit(null)
-      fit.fit()
+      if (host.clientWidth > 0 && host.clientHeight > 0) {
+        fit.fit()
+      } else {
+        const estimated = resolveInitialGrid()
+        if (estimated && (term.cols !== estimated.cols || term.rows !== estimated.rows)) {
+          term.resize(estimated.cols, estimated.rows)
+        }
+      }
       const { presetId, cwd, resume, sessionId, prompt, quick } = spawnArgs.current
       const run = pending
       pending = undefined
