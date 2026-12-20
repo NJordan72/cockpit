@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ActivityUpdate } from '@shared/activity'
+import { validHost } from '@shared/config'
 import type { AgentKind } from '@shared/widgets'
 import { claudeHome, codexHome } from '../paths'
 import { AGY_OSC7501_ENV, prependPath, stripPathDir, SYNC_OUTPUT_ENV } from '../ptyEnv'
@@ -18,6 +19,7 @@ import { agentEnv, agentLaunch, type AgentLaunch, type LaunchOptions } from './l
 import { Notifier, type NotifierDeps } from './notifier'
 import { agentFromProgramApp, ProgramStatusReader, ProgramStatusWatcher } from './programStatus'
 import { remoteClaudeSettings, remoteCommand, remoteSocketPath } from './remote'
+import { RemoteTranscriptReader, type SshRunner } from './remoteTranscript'
 import { EventServer, socketPath, type IncomingEvent, type RunRequestHandler } from './server'
 import { StatusTracker, type PaneStatus } from './tracker'
 import { readTranscript } from './transcript'
@@ -59,6 +61,10 @@ export interface AgentMonitorOptions extends Omit<NotifierDeps, 'status'> {
   codexHome?: string
   /** Override Codex JSONL polling interval in ms. */
   codexPollMs?: number
+  /** Injectable SSH runner for remote Claude transcript reads (tests). */
+  remoteTranscriptRunner?: SshRunner
+  /** Override remote Claude transcript polling interval in ms (0 disables periodic timer). */
+  remoteTranscriptPollMs?: number
 }
 
 /** Reads an agent's reports out of its pane's output (Codex, agy, remote Claude). */
@@ -161,11 +167,14 @@ export class AgentMonitor {
   private readonly tracker: StatusTracker
   private readonly notifier: Notifier
   private readonly codexTailer: CodexSessionTailer
+  private readonly remoteTranscripts: RemoteTranscriptReader
   private watchers = new Map<string, Watched>()
   /** Known working directory per local pane (from spawn, OSC 7, or Codex JSONL). */
   private paneCwds = new Map<string, string>()
   /** Panes whose agent runs on another machine; its files aren't on this one. */
   private remote = new Set<string>()
+  /** SSH host per remote pane (recorded via spawn or remoteCommand). */
+  private remoteHosts = new Map<string, string>()
   private transcripts = new Map<string, Transcript>()
   private focused: string | null = null
   /** True while tracker.report() is processing a Claude hook that activity.claude() will handle next. */
@@ -221,6 +230,19 @@ export class AgentMonitor {
         this.activity.codexFiles(paneId, files, cwd)
       }
     })
+    this.remoteTranscripts = new RemoteTranscriptReader({
+      home: opts.home,
+      pollIntervalMs: opts.remoteTranscriptPollMs ?? TRANSCRIPT_EVERY_MS,
+      runner: opts.remoteTranscriptRunner,
+      isActive: (paneId) => {
+        const st = this.tracker.get(paneId)
+        return st !== null && (st.status === 'working' || st.status === 'needs-input')
+      },
+      onUpdate: (paneId, info) => {
+        if (!this.remote.has(paneId)) return
+        this.tracker.annotate(paneId, info)
+      }
+    })
     this.server = new EventServer(socketPath(opts.home), (e) => this.onEvent(e), opts.runRequests)
   }
 
@@ -231,6 +253,8 @@ export class AgentMonitor {
   close(): void {
     this.server.close()
     this.codexTailer.close()
+    this.remoteTranscripts.close()
+    this.remoteHosts.clear()
     this.notifier.close()
     this.tracker.close()
     this.activity.close()
@@ -257,14 +281,21 @@ export class AgentMonitor {
     agent: AgentKind | null,
     remote = false,
     prompted = false,
-    cwd?: string
+    cwd?: string,
+    host?: string
   ): Record<string, string> {
     const token = randomUUID()
     const now = Date.now()
     this.transcripts.delete(paneId)
+    this.remoteTranscripts.remove(paneId)
+    this.remoteHosts.delete(paneId)
     this.codexTailer.detach(paneId)
-    if (remote) this.remote.add(paneId)
-    else this.remote.delete(paneId)
+    if (remote) {
+      this.remote.add(paneId)
+      if (host && validHost(host)) this.remoteHosts.set(paneId, host)
+    } else {
+      this.remote.delete(paneId)
+    }
     if (!remote && cwd && path.isAbsolute(cwd)) this.paneCwds.set(paneId, cwd)
     else this.paneCwds.delete(paneId)
 
@@ -342,6 +373,11 @@ export class AgentMonitor {
     return this.codexTailer.poll(paneId)
   }
 
+  /** Waits for any in-flight remote Claude transcript fetches to settle (useful in tests). */
+  waitForRemoteTranscript(paneId?: string): Promise<void> {
+    return this.remoteTranscripts.whenIdle(paneId)
+  }
+
   /**
    * The local command for a remote pane (see remote.ts). `env` is what spawn
    * returned; the remote machine gets SYNC_OUTPUT_ENV and AGY_OSC7501_ENV,
@@ -355,6 +391,10 @@ export class AgentMonitor {
     env: Record<string, string>
   ): string {
     const token = env.COCKPIT_SESSION_ID ?? ''
+    const paneId = token ? this.tracker.paneFor(token) : null
+    if (paneId && this.remote.has(paneId) && validHost(host)) {
+      this.remoteHosts.set(paneId, host)
+    }
     // ssh -R splits its argument at ":", so a socket path holding one can't be forwarded.
     const forward =
       launch.agent === 'claude' && token && !this.server.path.includes(':')
@@ -433,6 +473,9 @@ export class AgentMonitor {
     this.watchers.delete(paneId)
     this.paneCwds.delete(paneId)
     this.remote.delete(paneId)
+    this.remoteHosts.delete(paneId)
+    this.transcripts.delete(paneId)
+    this.remoteTranscripts.remove(paneId)
     this.codexTailer.detach(paneId)
     this.tracker.exit(paneId)
     this.activity.exited(paneId)
@@ -442,7 +485,9 @@ export class AgentMonitor {
     this.watchers.delete(paneId)
     this.paneCwds.delete(paneId)
     this.remote.delete(paneId)
+    this.remoteHosts.delete(paneId)
     this.transcripts.delete(paneId)
+    this.remoteTranscripts.remove(paneId)
     this.codexTailer.detach(paneId)
     this.notifier.dismiss(paneId)
     this.tracker.remove(paneId)
@@ -487,6 +532,7 @@ export class AgentMonitor {
     if (watched.spawnAgent !== null) return
     this.codexTailer.detach(paneId)
     this.transcripts.delete(paneId)
+    this.remoteTranscripts.remove(paneId)
     watched.agent = null
     watched.hooked = false
     watched.lastSignal = null
@@ -540,10 +586,26 @@ export class AgentMonitor {
     if (!ok) return false
     if (watched) watched.hooked = true
     this.activity.claude(paneId, e.event, e.payload)
-    // A remote pane's transcript is on the remote disk.
-    if (report.transcriptPath && !this.remote.has(paneId)) {
+    if (report.signal.kind === 'idle' && report.signal.fresh) {
+      this.transcripts.delete(paneId)
+      this.remoteTranscripts.remove(paneId)
+    }
+    if (isRealSessionEnd) {
+      this.transcripts.delete(paneId)
+      this.remoteTranscripts.remove(paneId)
+      return true
+    }
+    if (report.transcriptPath) {
       const kind = report.signal.kind
-      this.readTranscript(paneId, report.transcriptPath, kind === 'done' || kind === 'idle')
+      const urgent = kind === 'done' || kind === 'idle'
+      if (this.remote.has(paneId)) {
+        const host = this.remoteHosts.get(paneId)
+        if (host) {
+          this.remoteTranscripts.request(paneId, host, report.transcriptPath, urgent)
+        }
+      } else {
+        this.readTranscript(paneId, report.transcriptPath, urgent)
+      }
     }
     return true
   }
