@@ -792,8 +792,10 @@ export function parseCodexOutputFailure(output: unknown): {
 
   const exitMatch =
     /(?:Process|Command) exited with code (\d+)/i.exec(raw) ?? /^Exit code:\s*(\d+)/im.exec(raw)
-  if (exitMatch && Number(exitMatch[1]) !== 0) {
-    return { failed: true, error: `Exited with code ${exitMatch[1] ?? '?'}` }
+  if (exitMatch) {
+    return Number(exitMatch[1]) !== 0
+      ? { failed: true, error: `Exited with code ${exitMatch[1] ?? '?'}` }
+      : { failed: false, error: null }
   }
 
   if (
@@ -943,6 +945,7 @@ interface PaneTail {
   startedAt: number
   paneSpawnedAt: number
   cwd: string | null
+  cwdVersion: number
   sessionCwd: string | null
   file: string | null
   offset: number
@@ -1002,6 +1005,7 @@ export class CodexSessionTailer {
       startedAt,
       paneSpawnedAt: timing.paneSpawnedAt ?? startedAt,
       cwd,
+      cwdVersion: 0,
       sessionCwd: cwd,
       file: null,
       offset: 0,
@@ -1022,8 +1026,10 @@ export class CodexSessionTailer {
   setCwd(paneId: string, cwd: string): void {
     const pane = this.panes.get(paneId)
     if (!pane || !path.isAbsolute(cwd)) return
+    pane.cwdVersion++
     pane.cwd = cwd
-    pane.sessionCwd ??= cwd
+    if (!pane.file) pane.sessionCwd = cwd
+    else pane.sessionCwd ??= cwd
   }
 
   /** Triggers an immediate discovery/read pass for `paneId`. */
@@ -1103,12 +1109,18 @@ export class CodexSessionTailer {
   }
 
   private async discover(pane: PaneTail): Promise<void> {
-    if (!pane.cwd && this.opts.resolveCwd) {
+    if (this.opts.resolveCwd) {
+      const versionBefore = pane.cwdVersion
       try {
         const resolved = await this.opts.resolveCwd(pane.paneId)
-        if (resolved && path.isAbsolute(resolved)) {
+        if (
+          this.panes.get(pane.paneId) === pane &&
+          pane.cwdVersion === versionBefore &&
+          resolved &&
+          path.isAbsolute(resolved)
+        ) {
           pane.cwd = resolved
-          pane.sessionCwd ??= resolved
+          pane.sessionCwd = resolved
         }
       } catch {
         // ignore cwd lookup failures

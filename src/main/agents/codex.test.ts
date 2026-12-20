@@ -220,6 +220,16 @@ describe('parseCodexOutputFailure', () => {
     expect(
       parseCodexOutputFailure('Chunk ID: 1\nProcess exited with code 2\nOutput:\nbad')
     ).toEqual({ failed: true, error: 'Exited with code 2' })
+    // Explicit exit code 0 must not falsely fail when stdout contains error-like text.
+    expect(
+      parseCodexOutputFailure(
+        'Chunk ID: 2\nProcess exited with code 0\nOutput:\napply_patch verification failed: rejected by user'
+      )
+    ).toEqual({ failed: false, error: null })
+    expect(parseCodexOutputFailure('Exit code: 0\nOutput:\nFailed to apply patch')).toEqual({
+      failed: false,
+      error: null
+    })
     expect(parseCodexOutputFailure('apply_patch verification failed: no match')).toEqual({
       failed: true,
       error: 'apply_patch verification failed: no match'
@@ -750,6 +760,82 @@ describe('CodexSessionTailer', () => {
       await tailer.poll('p-resume')
       expect(tailer.claimedFile('p-resume')).toBe(file)
       expect(tools).toEqual(['echo resumed-turn'])
+    } finally {
+      tailer.close()
+    }
+  })
+
+  it('refreshes stale spawn cwd via resolveCwd without clobbering newer OSC 7 setCwd updates', async () => {
+    const repo2 = path.join(root, 'repo-2')
+    fs.mkdirSync(repo2, { recursive: true })
+    const file1 = rolloutPath('rollout-2026-10-17T11-00-00-r1.jsonl')
+    const file2 = rolloutPath('rollout-2026-10-17T11-00-01-r2.jsonl')
+    fs.writeFileSync(
+      file1,
+      jsonl(
+        { type: 'session_meta', payload: { id: 'r1', cwd: repoDir } },
+        {
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'exec_command',
+            call_id: 'c_cat',
+            arguments: JSON.stringify({ cmd: 'cat src/codex.ts' })
+          }
+        },
+        {
+          type: 'response_item',
+          payload: {
+            type: 'function_call_output',
+            call_id: 'c_cat',
+            output: 'Chunk ID: 1\nProcess exited with code 0\nOutput:\nrejected by user'
+          }
+        }
+      )
+    )
+    fs.writeFileSync(file2, jsonl({ type: 'session_meta', payload: { id: 'r2', cwd: repo2 } }))
+
+    const files: CodexFileOp[] = []
+    const failures: string[] = []
+    let releaseLookup: (dir: string | null) => void = () => undefined
+    let firstLookup = true
+    const tailer = new CodexSessionTailer({
+      codexHome: () => codexDir,
+      pollMs: 0,
+      home: root,
+      resolveCwd: (id) => {
+        if (id === 'p-cd') return Promise.resolve(repoDir)
+        if (id === 'p-race' && firstLookup) {
+          firstLookup = false
+          return new Promise<string | null>((resolve) => {
+            releaseLookup = resolve
+          })
+        }
+        return Promise.resolve(null)
+      },
+      onCwd: () => undefined,
+      onTool: () => undefined,
+      onToolFailed: (_id, label, err) => failures.push(`${label}: ${err}`),
+      onFiles: (_id, ops) => files.push(...ops)
+    })
+
+    try {
+      // Spawned in root (stale cwd), user cd'd to repoDir without OSC 7: resolveCwd finds repoDir.
+      tailer.attach('p-cd', root)
+      await tailer.poll('p-cd')
+      expect(tailer.claimedFile('p-cd')).toBe(file1)
+      // Exit-0 plain text mentioning "rejected by user" records the read file with no false failure.
+      expect(failures).toEqual([])
+      expect(files).toEqual([
+        { path: path.join(repoDir, 'src/codex.ts'), change: 'read', added: 0, removed: 0 }
+      ])
+
+      // While async resolveCwd is in flight, OSC 7 setCwd(repo2) arrives and must win over stale lookup.
+      tailer.attach('p-race', root)
+      tailer.setCwd('p-race', repo2)
+      releaseLookup(root)
+      await tailer.poll('p-race')
+      expect(tailer.claimedFile('p-race')).toBe(file2)
     } finally {
       tailer.close()
     }
