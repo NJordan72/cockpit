@@ -6,6 +6,8 @@ import {
   type PaneLabel,
   type SessionInfo,
   type WidgetCallResult,
+  type WidgetEvents,
+  type WidgetEventTopic,
   type WidgetMethod
 } from '@shared/widgets'
 import { toWidgetError, WidgetCallError } from './errors'
@@ -24,6 +26,14 @@ const MAX_PROMPT = 20_000
 
 export interface BrokerDeps<TCaller = undefined> {
   widget: (id: string) => LoadedWidget | undefined
+  /** Optional: lists all loaded widgets, used to push reactive updates such as runs. */
+  widgets?: () => readonly LoadedWidget[]
+  /** Optional: delivers a broker-pushed event into a widget iframe. */
+  emitEvent?: <T extends WidgetEventTopic>(
+    widgetId: string,
+    topic: T,
+    data: WidgetEvents[T]
+  ) => void
   storage: WidgetStorage
   secrets: SecretStore
   /** Ask the user for a secret in the host's own UI. null if they cancel. */
@@ -92,8 +102,66 @@ export function openableUrl(raw: string, parsed: ParsedManifest): string {
   return url.href
 }
 
+type RunsByWidget = ReadonlyMap<string, WidgetRun[]> | Record<string, WidgetRun[]>
+
+const isRunMap = (v: RunsByWidget): v is ReadonlyMap<string, WidgetRun[]> => v instanceof Map
+
 export class WidgetBroker<TCaller = undefined> {
+  /** Last serialized runs snapshot pushed to each widget, to avoid duplicate events. */
+  private lastRuns = new Map<string, string>()
+
   constructor(private readonly deps: BrokerDeps<TCaller>) {}
+
+  /**
+   * Pushes updated runs to every loaded widget allowed to access runs
+   * (`permissions.sessions === 'prompt'`), deduplicating unchanged snapshots
+   * per widget. When `runsByWidget` is omitted, reads each widget's own runs
+   * from `deps.runs.list(widgetId)` so widgets never see another widget's runs.
+   */
+  notifyRuns(runsByWidget?: RunsByWidget): void {
+    const emit = this.deps.emitEvent
+    if (!emit) return
+
+    let candidates: readonly LoadedWidget[]
+    if (this.deps.widgets) {
+      candidates = this.deps.widgets()
+      const liveIds = new Set(candidates.map((w) => w.info.id))
+      for (const id of this.lastRuns.keys()) {
+        if (!liveIds.has(id)) this.lastRuns.delete(id)
+      }
+    } else if (runsByWidget) {
+      const ids = isRunMap(runsByWidget) ? [...runsByWidget.keys()] : Object.keys(runsByWidget)
+      candidates = ids
+        .map((id) => this.deps.widget(id))
+        .filter((w): w is LoadedWidget => w !== undefined)
+    } else {
+      return
+    }
+
+    for (const widget of candidates) {
+      const id = widget.info.id
+      if (widget.parsed?.manifest.permissions.sessions !== 'prompt') {
+        this.lastRuns.delete(id)
+        continue
+      }
+      const list =
+        runsByWidget !== undefined
+          ? isRunMap(runsByWidget)
+            ? (runsByWidget.get(id) ?? [])
+            : (runsByWidget[id] ?? [])
+          : this.deps.runs.list(id)
+      const json = JSON.stringify(list)
+      if (this.lastRuns.get(id) === json) continue
+      this.lastRuns.set(id, json)
+      emit(id, 'runs', list)
+    }
+  }
+
+  /** Clears cached runs snapshots (e.g. when a widget reloads or all windows detach). */
+  resetRunsCache(widgetId?: string): void {
+    if (widgetId !== undefined) this.lastRuns.delete(widgetId)
+    else this.lastRuns.clear()
+  }
 
   async call(
     widgetId: string,
