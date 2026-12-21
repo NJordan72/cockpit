@@ -6,11 +6,13 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { Preset } from '@shared/config'
+import type { Effort } from '@shared/quickCommands'
 import {
   buildAgentInstructions,
   buildReopenPrompt,
   buildStartupPrompt,
   formatDeliveryPrompt,
+  formatMemberConfig,
   harnessShortLabel,
   isDeliverableMessage,
   isMemberId,
@@ -211,7 +213,24 @@ export class TeamStore {
       teamTitle: hit.team.title,
       memberId: hit.member.id,
       role: hit.member.role,
-      harness: hit.member.harness
+      harness: hit.member.harness,
+      ...(hit.team.yolo ? { yolo: true } : {})
+    }
+  }
+
+  /** Launch flags (YOLO mode, model, effort) configured for a bound team member. */
+  memberLaunchOptions(
+    teamId: string,
+    memberId: string
+  ): { yolo: boolean; model?: string; effort?: Effort } | null {
+    const entry = this.teams.get(teamId)
+    if (!entry) return null
+    const member = entry.team.members.find((m) => m.id === memberId)
+    if (!member) return null
+    return {
+      yolo: entry.team.yolo,
+      ...(member.model ? { model: member.model } : {}),
+      ...(member.effort ? { effort: member.effort } : {})
     }
   }
 
@@ -284,6 +303,8 @@ export class TeamStore {
         remote: m.remote,
         role: m.role,
         ...(m.focus ? { focus: m.focus } : {}),
+        ...(m.model ? { model: m.model } : {}),
+        ...(m.effort ? { effort: m.effort } : {}),
         cwd: memberCwd,
         ...(branch ? { branch } : {}),
         paneId,
@@ -299,6 +320,7 @@ export class TeamStore {
       cwd: repoMain ?? spec.cwd,
       workspaceMode: spec.workspaceMode,
       deliveryMode: spec.deliveryMode,
+      yolo: spec.yolo,
       status: 'active',
       nextSeq: 2,
       members,
@@ -307,10 +329,10 @@ export class TeamStore {
     }
 
     const rosterSummary = members
-      .map(
-        (m) =>
-          `@${m.id} (${m.role === 'leader' ? 'leader' : 'worker'}, ${harnessShortLabel(m.harness)}${m.branch ? `, ${m.branch}` : ''})`
-      )
+      .map((m) => {
+        const cfg = formatMemberConfig(m, ', ')
+        return `@${m.id} (${m.role === 'leader' ? 'leader' : 'worker'}, ${harnessShortLabel(m.harness)}${cfg ? `, ${cfg}` : ''}${m.branch ? `, ${m.branch}` : ''})`
+      })
       .join(', ')
 
     const welcome: BoardMessage = {
@@ -322,7 +344,7 @@ export class TeamStore {
       fromRole: 'system',
       kind: 'system',
       to: [],
-      body: `Team started. Leader: @${leader?.id ?? members[0]?.id ?? 'lead'}. Roster: ${rosterSummary}.`
+      body: `Team started${team.yolo ? ' [YOLO]' : ''}. Leader: @${leader?.id ?? members[0]?.id ?? 'lead'}. Roster: ${rosterSummary}.`
     }
 
     return this.serial(async (): Promise<TeamCreateResult> => {
@@ -1210,15 +1232,16 @@ function formatTeamInfo(view: TeamView, caller: TeamCaller): string {
   const leader = teamLeader(view.members)
   const lines: string[] = [
     `Team: ${view.title} (${view.id})`,
-    `Status: ${view.status} | Delivery: ${view.deliveryMode} | Workspaces: ${view.workspaceMode}`,
+    `Status: ${view.status} | Delivery: ${view.deliveryMode} | Workspaces: ${view.workspaceMode}${view.yolo ? ' | Permissions: YOLO' : ''}`,
     `Leader: @${leader?.id ?? 'none'}${leader ? ` (${harnessShortLabel(leader.harness)})` : ''}`,
     `Board: ${view.boardPath}`
   ]
   if (caller.kind === 'member' && caller.memberId) {
     const me = view.members.find((m) => m.id === caller.memberId)
     if (me) {
+      const myCfg = formatMemberConfig(me, ', ')
       lines.push(
-        `You: @${me.id} (${me.role}, ${harnessShortLabel(me.harness)}, workspace: ${me.cwd})`
+        `You: @${me.id} (${me.role}, ${harnessShortLabel(me.harness)}${myCfg ? `, ${myCfg}` : ''}, workspace: ${me.cwd})`
       )
     }
   }
@@ -1227,11 +1250,13 @@ function formatTeamInfo(view: TeamView, caller: TeamCaller): string {
   for (const m of view.members) {
     const handle = `@${m.id}`.padEnd(width)
     const role = m.role === 'leader' ? 'LEADER' : 'worker'
+    const cfg = formatMemberConfig(m, '/')
+    const cfgPart = cfg ? ` [${cfg}]` : ''
     const unread = m.pendingCount > 0 ? ` unread:${String(m.pendingCount)}` : ''
     const branch = m.branch ? ` branch:${m.branch}` : ''
     const focus = m.focus ? ` — ${m.focus}` : ''
     lines.push(
-      `  ${handle}  ${role.padEnd(6)}  ${harnessShortLabel(m.harness).padEnd(6)}  ${m.status.padEnd(11)}${unread}${branch}${focus}`
+      `  ${handle}  ${role.padEnd(6)}  ${harnessShortLabel(m.harness).padEnd(6)}  ${m.status.padEnd(11)}${cfgPart}${unread}${branch}${focus}`
     )
   }
   if (view.summary) {

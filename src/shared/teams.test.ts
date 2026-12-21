@@ -95,11 +95,39 @@ describe('validateTeamCreate', () => {
         cwd: '~/dev/app',
         workspaceMode: 'worktrees',
         deliveryMode: 'auto',
+        yolo: true,
         members: [
-          { id: 'lead', presetId: 'claude', role: 'leader', focus: 'plan & review' },
-          { id: 'codex-1', presetId: 'codex', role: 'worker', focus: 'backend' },
-          { id: 'agy-1', presetId: 'agy', role: 'worker', focus: 'UI' },
-          { id: 'custom-1', presetId: 'custom-cli', role: 'worker' },
+          {
+            id: 'lead',
+            presetId: 'claude',
+            role: 'leader',
+            focus: 'plan & review',
+            model: 'opus',
+            effort: 'high'
+          },
+          {
+            id: 'codex-1',
+            presetId: 'codex',
+            role: 'worker',
+            focus: 'backend',
+            model: 'gpt-5.5',
+            effort: 'xhigh'
+          },
+          {
+            id: 'agy-1',
+            presetId: 'agy',
+            role: 'worker',
+            focus: 'UI',
+            model: 'gemini-4-neon-high',
+            effort: 'medium'
+          },
+          {
+            id: 'custom-1',
+            presetId: 'custom-cli',
+            role: 'worker',
+            model: 'ignored-on-custom',
+            effort: 'low'
+          },
           { id: 'remote-1', presetId: 'remote-codex', role: 'worker' }
         ]
       },
@@ -109,12 +137,68 @@ describe('validateTeamCreate', () => {
     if (!res.ok) return
     expect(res.value.title).toBe('Refactor authentication')
     expect(res.value.layoutMode).toBe('tabs')
+    expect(res.value.yolo).toBe(true)
+    expect(res.value.members[0]).toMatchObject({ model: 'opus', effort: 'high' })
+    expect(res.value.members[1]).toMatchObject({ model: 'gpt-5.5', effort: 'xhigh' })
+    expect(res.value.members[2]).toMatchObject({ model: 'gemini-4-neon-high', effort: 'medium' })
+    // Custom presets ignore model and effort overrides.
+    expect(res.value.members[3]?.model).toBeUndefined()
+    expect(res.value.members[3]?.effort).toBeUndefined()
     expect(
       distinctHarnesses(
         res.value.members.map((m) => ({ harness: m.harness, presetId: m.preset.id }))
       )
     ).toBe(4)
     expect(res.value.members[4]?.remote).toBe(true)
+  })
+
+  it('rejects invalid yolo values, malformed model names, and unknown effort levels', () => {
+    const base = {
+      goal: 'Ship feature',
+      cwd: '~/dev/app',
+      workspaceMode: 'shared',
+      members: [
+        { id: 'lead', presetId: 'claude', role: 'leader' },
+        { id: 'codex-1', presetId: 'codex', role: 'worker' }
+      ]
+    }
+    expect(validateTeamCreate({ ...base, yolo: 'yes' }, PRESETS).ok).toBe(false)
+    expect(
+      validateTeamCreate(
+        {
+          ...base,
+          members: [
+            { id: 'lead', presetId: 'claude', role: 'leader', model: '--bad-flag' },
+            { id: 'codex-1', presetId: 'codex', role: 'worker' }
+          ]
+        },
+        PRESETS
+      ).ok
+    ).toBe(false)
+    expect(
+      validateTeamCreate(
+        {
+          ...base,
+          members: [
+            { id: 'lead', presetId: 'claude', role: 'leader', model: 'has space' },
+            { id: 'codex-1', presetId: 'codex', role: 'worker' }
+          ]
+        },
+        PRESETS
+      ).ok
+    ).toBe(false)
+    expect(
+      validateTeamCreate(
+        {
+          ...base,
+          members: [
+            { id: 'lead', presetId: 'claude', role: 'leader', effort: 'turbo' },
+            { id: 'codex-1', presetId: 'codex', role: 'worker' }
+          ]
+        },
+        PRESETS
+      ).ok
+    ).toBe(false)
   })
 
   it('enforces goal, directory, member count, unique handles, valid presets, and exactly one leader', () => {
@@ -279,6 +363,7 @@ describe('board Markdown and harness-specific instructions', () => {
     cwd: '~/dev/app',
     workspaceMode: 'worktrees',
     deliveryMode: 'auto',
+    yolo: false,
     status: 'active',
     nextSeq: 3,
     createdAt: 1_700_000_000_000,
@@ -383,6 +468,36 @@ describe('board Markdown and harness-specific instructions', () => {
     )
   })
 
+  it('includes YOLO permissions and member model/effort in BOARD.md and agent instructions', () => {
+    const [lead, codex] = team.members
+    if (!lead || !codex) throw new Error('expected members')
+    const yoloTeam: Team = {
+      ...team,
+      yolo: true,
+      members: [
+        { ...lead, model: 'opus', effort: 'high' },
+        { ...codex, model: 'gpt-5.5', effort: 'xhigh' }
+      ]
+    }
+    const md = renderBoardMarkdown(yoloTeam, [])
+    expect(md).toContain('- **Permissions**: YOLO (skip approvals)')
+    expect(md).toContain('Claude Code (opus, high)')
+    expect(md).toContain('Codex (gpt-5.5, xhigh)')
+
+    const paths = {
+      boardPath: '/tmp/teams/t1abc/BOARD.md',
+      instructionsPath: '/tmp/teams/t1abc/instructions/codex-1.md',
+      cliPath: '/Users/me/.cockpit/agents/cockpit-team'
+    }
+    const codexMember = yoloTeam.members[1]
+    if (!codexMember) throw new Error('expected codex member')
+    const instr = buildAgentInstructions(yoloTeam, codexMember, paths)
+    expect(instr).toContain('- **Permissions**: YOLO (tool approvals skipped)')
+    expect(instr).toContain('Codex (gpt-5.5, xhigh)')
+    expect(instr).toContain('Claude Code, opus, high')
+    expect(instr).not.toContain('if your sandbox blocks')
+  })
+
   it('builds distinct leader, worker, harness-specific, and remote SSH instructions', () => {
     const paths = {
       boardPath: '/tmp/teams/t1abc/BOARD.md',
@@ -459,6 +574,51 @@ describe('persistence deserializers', () => {
     })
     expect(repaired?.members[0]?.role).toBe('leader')
     expect(repaired?.members[1]?.role).toBe('worker')
+    expect(repaired?.yolo).toBe(false)
+
+    const withSettings = readTeam({
+      version: 1,
+      id: 't2',
+      title: 'Goal',
+      goal: 'Ship it',
+      cwd: '~/dev/app',
+      workspaceMode: 'shared',
+      deliveryMode: 'auto',
+      yolo: true,
+      status: 'active',
+      nextSeq: 2,
+      members: [
+        {
+          id: 'a',
+          name: 'A',
+          presetId: 'claude',
+          presetName: 'Claude',
+          harness: 'claude',
+          role: 'leader',
+          model: 'opus',
+          effort: 'high',
+          cwd: '~/dev/app'
+        },
+        {
+          id: 'b',
+          name: 'B',
+          presetId: 'codex',
+          presetName: 'Codex',
+          harness: 'codex',
+          role: 'worker',
+          model: '--invalid',
+          effort: 'bogus',
+          cwd: '~/dev/app'
+        }
+      ],
+      createdAt: 10,
+      updatedAt: 20
+    })
+    expect(withSettings?.yolo).toBe(true)
+    expect(withSettings?.members[0]).toMatchObject({ model: 'opus', effort: 'high' })
+    expect(withSettings?.members[1]?.model).toBeUndefined()
+    expect(withSettings?.members[1]?.effort).toBeUndefined()
+
     expect(readTeam({ version: 99, id: 't1' })).toBeNull()
     expect(
       readBoardMessage({

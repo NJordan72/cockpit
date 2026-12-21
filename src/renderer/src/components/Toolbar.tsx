@@ -530,7 +530,7 @@ function FocusedPane({
       {session.team && (
         <span
           className={`team-session-badge${session.team.role === 'leader' ? ' leader' : ''}`}
-          title={`Team: ${session.team.teamTitle} (${session.team.role})`}
+          title={`Team: ${session.team.teamTitle} (${session.team.role}${session.team.yolo ? ', YOLO' : ''})`}
         >
           {session.team.role === 'leader' ? '★ ' : ''}@{session.team.memberId}
         </span>

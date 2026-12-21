@@ -537,4 +537,73 @@ describe('TeamStore cross-harness coordination', () => {
     expect(store.getView(id)).toBeNull()
     expect(fs.existsSync(store.teamDir(id))).toBe(false)
   })
+
+  it('persists YOLO mode and per-member model/effort across launch options, info output, and reload', async () => {
+    const created = await store.create({
+      goal: 'Ship feature fast',
+      cwd: '~/dev/app',
+      workspaceMode: 'shared',
+      yolo: true,
+      members: [
+        { id: 'lead', presetId: 'claude', role: 'leader', model: 'opus', effort: 'high' },
+        { id: 'codex-1', presetId: 'codex', role: 'worker', model: 'gpt-5.5', effort: 'xhigh' },
+        { id: 'agy-1', presetId: 'agy', role: 'worker', model: 'gemini-4-neon-high', effort: 'low' }
+      ]
+    })
+    expect(created.ok).toBe(true)
+    if (!created.ok) return
+    const { team } = created
+    expect(team.yolo).toBe(true)
+    expect(store.memberLaunchOptions(team.id, 'lead')).toEqual({
+      yolo: true,
+      model: 'opus',
+      effort: 'high'
+    })
+    expect(store.memberLaunchOptions(team.id, 'codex-1')).toEqual({
+      yolo: true,
+      model: 'gpt-5.5',
+      effort: 'xhigh'
+    })
+    expect(store.memberLaunchOptions(team.id, 'agy-1')).toEqual({
+      yolo: true,
+      model: 'gemini-4-neon-high',
+      effort: 'low'
+    })
+
+    const leadPane = team.members[0]?.paneId ?? ''
+    expect(store.paneTeamInfo(leadPane)?.yolo).toBe(true)
+
+    tokenToPane.set('tok-lead', leadPane)
+    const info = await runCli(['info'], {
+      COCKPIT_SOCKET: server.path,
+      COCKPIT_SESSION_ID: 'tok-lead',
+      COCKPIT_TEAM_ID: team.id
+    })
+    expect(info.code).toBe(0)
+    expect(info.stdout).toContain('Permissions: YOLO')
+    expect(info.stdout).toContain('[opus/high]')
+    expect(info.stdout).toContain('[gpt-5.5/xhigh]')
+    expect(info.stdout).toContain('[gemini-4-neon-high/low]')
+
+    const reloaded = new TeamStore({
+      dir: path.join(tmpDir, 'teams'),
+      cliPath,
+      presets: () => PRESETS,
+      createWorktree: () => Promise.resolve({ ok: false, error: 'unused' }),
+      mainCheckout: (dir) => Promise.resolve({ ok: true, path: dir }),
+      paneStatus: () => null,
+      deliverToPane: () => false,
+      canDeliver: () => true,
+      notify: () => undefined,
+      onChange: () => undefined
+    })
+    await reloaded.ready()
+    expect(reloaded.getView(team.id)?.yolo).toBe(true)
+    expect(reloaded.memberLaunchOptions(team.id, 'codex-1')).toEqual({
+      yolo: true,
+      model: 'gpt-5.5',
+      effort: 'xhigh'
+    })
+    reloaded.close()
+  })
 })

@@ -4,6 +4,7 @@
 // board. Pure, so validation, mention routing, Markdown rendering, and prompt
 // generation can be unit tested.
 import { validHost, type Preset } from './config'
+import { EFFORTS, isEffort, validModel, type Effort } from './quickCommands'
 import type { AgentKind, SessionStatus } from './widgets'
 
 export const TEAM_VERSION = 1
@@ -61,6 +62,7 @@ export interface PaneTeamInfo {
   memberId: string
   role: TeamRole
   harness: TeamHarness
+  yolo?: boolean
 }
 
 /** One agent requested when creating a team. */
@@ -70,6 +72,10 @@ export interface TeamMemberSpec {
   presetId: string
   role: TeamRole
   focus?: string
+  /** Optional `--model` override for Claude Code, Codex, or Antigravity CLI. */
+  model?: string
+  /** Optional reasoning effort override for Claude Code, Codex, or Antigravity CLI. */
+  effort?: Effort
 }
 
 /** Input accepted when creating a new cross-harness team. */
@@ -80,6 +86,8 @@ export interface TeamCreateRequest {
   workspaceMode: TeamWorkspaceMode
   deliveryMode?: TeamDeliveryMode
   layoutMode?: TeamLayoutMode
+  /** Run built-in team harnesses without interactive approval prompts. */
+  yolo?: boolean
   members: TeamMemberSpec[]
 }
 
@@ -93,6 +101,10 @@ export interface TeamMember {
   remote: boolean
   role: TeamRole
   focus?: string
+  /** Optional `--model` override for Claude Code, Codex, or Antigravity CLI. */
+  model?: string
+  /** Optional reasoning effort override for Claude Code, Codex, or Antigravity CLI. */
+  effort?: Effort
   /** Resolved working directory (with ~ for home), or host:dir for remote presets. */
   cwd: string
   /** Branch name when the team uses isolated git worktrees. */
@@ -111,6 +123,8 @@ export interface Team {
   cwd: string
   workspaceMode: TeamWorkspaceMode
   deliveryMode: TeamDeliveryMode
+  /** True when built-in harness panes skip interactive tool approvals (YOLO mode). */
+  yolo: boolean
   status: TeamStatus
   summary?: string
   nextSeq: number
@@ -323,6 +337,14 @@ export function distinctHarnesses(
   return kinds.size
 }
 
+/** Formats a member's optional model and effort overrides, e.g. `opus · high`. */
+export function formatMemberConfig(
+  member: Pick<TeamMember, 'model' | 'effort'>,
+  separator = ' · '
+): string {
+  return [member.model, member.effort].filter(Boolean).join(separator)
+}
+
 export interface NormalizedMemberSpec {
   id: string
   name: string
@@ -331,6 +353,8 @@ export interface NormalizedMemberSpec {
   remote: boolean
   role: TeamRole
   focus?: string
+  model?: string
+  effort?: Effort
 }
 
 export interface NormalizedTeamCreate {
@@ -340,6 +364,7 @@ export interface NormalizedTeamCreate {
   workspaceMode: TeamWorkspaceMode
   deliveryMode: TeamDeliveryMode
   layoutMode: TeamLayoutMode
+  yolo: boolean
   members: NormalizedMemberSpec[]
 }
 
@@ -383,6 +408,11 @@ export function validateTeamCreate(
   ) {
     return fail('Delivery mode must be "auto", "leader-only", or "manual"')
   }
+
+  if (raw.yolo !== undefined && typeof raw.yolo !== 'boolean') {
+    return fail('YOLO mode must be true or false')
+  }
+  const yolo = raw.yolo === true
 
   if (!Array.isArray(raw.members)) return fail('Add at least two agents to the team')
   if (raw.members.length < MIN_TEAM_MEMBERS) {
@@ -436,6 +466,17 @@ export function validateTeamCreate(
     const harness = detectHarness(preset.command)
     const remote = Boolean(preset.host && validHost(preset.host))
 
+    const modelRaw = typeof entry.model === 'string' ? entry.model.trim() : ''
+    if (modelRaw && !validModel(modelRaw)) {
+      return fail(`Agent "@${id}" has an invalid model name "${modelRaw}"`)
+    }
+    const effortRaw = typeof entry.effort === 'string' ? entry.effort.trim() : ''
+    if (effortRaw && !isEffort(effortRaw)) {
+      return fail(`Agent "@${id}" effort must be one of ${EFFORTS.join(', ')}`)
+    }
+    const model = harness !== 'custom' && modelRaw ? modelRaw : undefined
+    const effort = harness !== 'custom' && isEffort(effortRaw) ? effortRaw : undefined
+
     members.push({
       id,
       name,
@@ -443,7 +484,9 @@ export function validateTeamCreate(
       harness,
       remote,
       role,
-      ...(focus ? { focus } : {})
+      ...(focus ? { focus } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {})
     })
   }
 
@@ -459,6 +502,7 @@ export function validateTeamCreate(
       workspaceMode,
       deliveryMode,
       layoutMode,
+      yolo,
       members
     }
   }
@@ -664,6 +708,7 @@ export function renderBoardMarkdown(team: Team, messages: readonly BoardMessage[
     `- **Leader**: ${leader ? `@${leader.id} (${harnessLabel(leader.harness)})` : 'none'}`,
     `- **Workspaces**: ${team.workspaceMode === 'worktrees' ? 'Isolated git worktrees (one branch per agent)' : `Shared directory (${team.cwd})`}`,
     `- **Delivery**: ${team.deliveryMode}`,
+    `- **Permissions**: ${team.yolo ? 'YOLO (skip approvals)' : 'Standard (ask for approvals)'}`,
     `- **Updated**: ${formatClock(team.updatedAt)}`,
     '',
     '## Goal',
@@ -684,7 +729,16 @@ export function renderBoardMarkdown(team: Team, messages: readonly BoardMessage[
   )
   for (const m of team.members) {
     const role = m.role === 'leader' ? 'Leader' : 'Worker'
-    const harness = m.remote ? `${harnessLabel(m.harness)} (SSH)` : harnessLabel(m.harness)
+    const harnessMeta = [
+      ...(m.remote ? ['SSH'] : []),
+      ...(m.model ? [m.model] : []),
+      ...(m.effort ? [m.effort] : [])
+    ]
+    const harness = escapeMarkdownTableCell(
+      harnessMeta.length > 0
+        ? `${harnessLabel(m.harness)} (${harnessMeta.join(', ')})`
+        : harnessLabel(m.harness)
+    )
     const ws = escapeMarkdownTableCell(m.branch ? `${m.cwd} (\`${m.branch}\`)` : m.cwd)
     const focus = escapeMarkdownTableCell(m.focus ?? '—')
     lines.push(`| \`@${m.id}\` | ${role} | ${harness} | ${ws} | ${focus} |`)
@@ -716,7 +770,7 @@ export function renderBoardMarkdown(team: Team, messages: readonly BoardMessage[
   return lines.join('\n')
 }
 
-function harnessGuidance(member: TeamMember): string[] {
+function harnessGuidance(member: TeamMember, yolo: boolean): string[] {
   const lines: string[] = [
     'Your teammates run across separate terminal harnesses (such as Claude Code, Codex, and Antigravity CLI). Do not use single-harness subagent or swarm messaging tools to contact teammates; they can only hear you through this shared Cockpit board.'
   ]
@@ -734,7 +788,9 @@ function harnessGuidance(member: TeamMember): string[] {
       break
     case 'codex':
       lines.push(
-        'Cockpit tracks your Codex turns via OSC 7501 and delivers new `@mentions` and leader directives to your terminal once your turn ends. Run `cockpit-team` from your shell tool; if your sandbox blocks `$COCKPIT_SOCKET`, you can still inspect `$COCKPIT_TEAM_BOARD` directly.'
+        yolo
+          ? 'Cockpit tracks your Codex turns via OSC 7501 and delivers new `@mentions` and leader directives to your terminal once your turn ends. Run `cockpit-team` directly from your shell tool, or inspect `$COCKPIT_TEAM_BOARD`.'
+          : 'Cockpit tracks your Codex turns via OSC 7501 and delivers new `@mentions` and leader directives to your terminal once your turn ends. Run `cockpit-team` from your shell tool; if your sandbox blocks `$COCKPIT_SOCKET`, you can still inspect `$COCKPIT_TEAM_BOARD` directly.'
       )
       break
     case 'agy':
@@ -817,13 +873,15 @@ export function buildAgentInstructions(
   const teammates = team.members.filter((m) => m.id !== member.id)
   const isLeader = member.role === 'leader'
 
+  const myCfg = formatMemberConfig(member, ', ')
   const lines: string[] = [
     `# Team Instructions for @${member.id} (${isLeader ? 'Leader' : 'Worker'})`,
     '',
     `- **Team**: ${team.title} (\`${team.id}\`)`,
     `- **Your handle**: \`@${member.id}\` (${member.name})`,
     `- **Your role**: ${isLeader ? 'Delegated Leader' : `Worker (reporting to @${leader?.id ?? 'lead'})`}`,
-    `- **Your harness**: ${harnessLabel(member.harness)}${member.remote ? ' over SSH' : ''}`,
+    `- **Your harness**: ${harnessLabel(member.harness)}${myCfg ? ` (${myCfg})` : ''}${member.remote ? ' over SSH' : ''}`,
+    ...(team.yolo ? ['- **Permissions**: YOLO (tool approvals skipped)'] : []),
     `- **Your workspace**: \`${member.cwd}\`${member.branch ? ` (branch \`${member.branch}\`)` : ''}`,
     ...(member.focus ? [`- **Your focus**: ${member.focus}`] : []),
     `- **Shared board file**: \`${paths.boardPath}\``,
@@ -839,12 +897,15 @@ export function buildAgentInstructions(
 
   for (const t of teammates) {
     const role = t.role === 'leader' ? 'LEADER' : 'worker'
+    const cfg = formatMemberConfig(t, ', ')
     const ws = t.branch ? `${t.cwd} on branch \`${t.branch}\`` : t.cwd
     const focus = t.focus ? ` — focus: ${t.focus}` : ''
-    lines.push(`- \`@${t.id}\` (${role}, ${harnessLabel(t.harness)}): ${ws}${focus}`)
+    lines.push(
+      `- \`@${t.id}\` (${role}, ${harnessLabel(t.harness)}${cfg ? `, ${cfg}` : ''}): ${ws}${focus}`
+    )
   }
 
-  lines.push('', '## Cross-Harness Notes', '', ...harnessGuidance(member), '')
+  lines.push('', '## Cross-Harness Notes', '', ...harnessGuidance(member, team.yolo), '')
   lines.push(
     '## Shared Message Board Commands',
     '',
@@ -1057,6 +1118,12 @@ function readMember(raw: unknown): TeamMember | null {
   if (typeof raw.focus === 'string' && raw.focus.trim()) {
     member.focus = raw.focus.trim().slice(0, MAX_MEMBER_FOCUS)
   }
+  if (harness !== 'custom' && typeof raw.model === 'string' && validModel(raw.model.trim())) {
+    member.model = raw.model.trim()
+  }
+  if (harness !== 'custom' && isEffort(raw.effort)) {
+    member.effort = raw.effort
+  }
   if (typeof raw.branch === 'string' && raw.branch.trim()) {
     member.branch = raw.branch.trim()
   }
@@ -1124,6 +1191,7 @@ export function readTeam(raw: unknown): Team | null {
     cwd,
     workspaceMode,
     deliveryMode,
+    yolo: raw.yolo === true,
     status,
     nextSeq,
     members,

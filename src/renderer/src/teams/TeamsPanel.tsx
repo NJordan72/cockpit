@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { MenuItem } from '@shared/ipc'
 import {
   distinctHarnesses,
+  formatMemberConfig,
   harnessShortLabel,
   teamLeader,
   type TeamMemberView,
@@ -188,6 +189,14 @@ export function TeamsPanel({
                     <span className={`task-pr team-status-chip status-${team.status}`}>
                       {team.status}
                     </span>
+                    {team.yolo && (
+                      <span
+                        className="task-pr team-yolo-chip"
+                        title="YOLO mode: tool approval prompts are skipped"
+                      >
+                        YOLO
+                      </span>
+                    )}
                     <button
                       type="button"
                       tabIndex={-1}
@@ -219,49 +228,52 @@ export function TeamsPanel({
                 </p>
 
                 <ol className="run-items">
-                  {team.members.map((m) => (
-                    <li key={m.id}>
-                      <button
-                        type="button"
-                        tabIndex={-1}
-                        className="prs-row task-row run-row team-member-row"
-                        title={
-                          m.paneId && m.status !== 'offline'
-                            ? `@${m.id} (${m.role}, ${harnessShortLabel(m.harness)}) — click to focus, right-click for actions`
-                            : `@${m.id} is offline — click to reopen pane`
-                        }
-                        onClick={() => {
-                          if (m.paneId && m.status !== 'offline') onReveal(m.paneId)
-                          else onReopenMember(team, m)
-                        }}
-                        onContextMenu={(e) => {
-                          e.preventDefault()
-                          void memberMenu(team, m)
-                        }}
-                      >
-                        <span className={`status-dot ${memberDot(m)}`} />
-                        <span className="prs-title team-member-label">
-                          {m.role === 'leader' && (
-                            <span className="team-leader-star" title="Team leader">
-                              ★
+                  {team.members.map((m) => {
+                    const cfg = formatMemberConfig(m)
+                    return (
+                      <li key={m.id}>
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          className="prs-row task-row run-row team-member-row"
+                          title={
+                            m.paneId && m.status !== 'offline'
+                              ? `@${m.id} (${m.role}, ${harnessShortLabel(m.harness)}${cfg ? `, ${cfg}` : ''}) — click to focus, right-click for actions`
+                              : `@${m.id} is offline${cfg ? ` (${cfg})` : ''} — click to reopen pane`
+                          }
+                          onClick={() => {
+                            if (m.paneId && m.status !== 'offline') onReveal(m.paneId)
+                            else onReopenMember(team, m)
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault()
+                            void memberMenu(team, m)
+                          }}
+                        >
+                          <span className={`status-dot ${memberDot(m)}`} />
+                          <span className="prs-title team-member-label">
+                            {m.role === 'leader' && (
+                              <span className="team-leader-star" title="Team leader">
+                                ★
+                              </span>
+                            )}
+                            @{m.id}
+                            <span className={`team-harness-pill harness-${m.harness}`}>
+                              {harnessShortLabel(m.harness)}
                             </span>
-                          )}
-                          @{m.id}
-                          <span className={`team-harness-pill harness-${m.harness}`}>
-                            {harnessShortLabel(m.harness)}
                           </span>
-                        </span>
-                        <span className="team-member-right">
-                          {m.pendingCount > 0 && (
-                            <span className="team-unread-badge" title="Unread board messages">
-                              {m.pendingCount}
-                            </span>
-                          )}
-                          <span className="prs-meta">{memberStatusLabel(m)}</span>
-                        </span>
-                      </button>
-                    </li>
-                  ))}
+                          <span className="team-member-right">
+                            {m.pendingCount > 0 && (
+                              <span className="team-unread-badge" title="Unread board messages">
+                                {m.pendingCount}
+                              </span>
+                            )}
+                            <span className="prs-meta">{memberStatusLabel(m)}</span>
+                          </span>
+                        </button>
+                      </li>
+                    )
+                  })}
                 </ol>
 
                 {recent.length > 0 && (

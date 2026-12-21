@@ -8,7 +8,7 @@ import {
   type SettingsPatch
 } from '@shared/config'
 import { ITEM_KINDS, type ActionTarget, type ItemAction, type ItemKind } from '@shared/itemActions'
-import { inputPattern, type Effort, type QuickCommand } from '@shared/quickCommands'
+import { inputPattern, MODEL_RE, type Effort, type QuickCommand } from '@shared/quickCommands'
 import { isRepoPath, type RepoTaskSettings, type TaskSettings } from '@shared/tasks'
 import { resolveTheme, type ThemeDefinition, type ThemeOverrides } from '@shared/theme'
 import { BUILT_IN_THEMES } from '@shared/themes'
@@ -71,8 +71,8 @@ export const ITEM_KIND_LABELS: Record<ItemKind, string> = {
   file: 'Activity files'
 }
 
+export { MODEL_RE }
 export const QUICK_ID_RE = /^[A-Za-z0-9_-]{1,40}$/
-export const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,99}$/
 
 let uidCounter = 0
 

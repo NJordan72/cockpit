@@ -3,7 +3,7 @@
 // one runs in a tab the tab bar leaves out until it's opened. Pure, so it can
 // be unit tested.
 
-/** Claude Code's `--effort` levels. */
+/** Reasoning effort levels shared by Claude Code, Codex, and Antigravity CLI. */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 export type Effort = (typeof EFFORTS)[number]
 
@@ -25,9 +25,9 @@ export interface QuickCommand {
   preset: string
   /** The agent's first prompt. `{input}` stands for the typed value. */
   prompt: string
-  /** Passed as `--model` to Claude Code and Codex. */
+  /** Passed as `--model` to Claude Code, Codex, and Antigravity CLI. */
   model?: string
-  /** Passed as `--effort` to Claude Code. */
+  /** Passed as `--effort` to Claude Code and Antigravity CLI, or `-c model_reasoning_effort=...` to Codex. */
   effort?: Effort
   input?: QuickInput
   /** Where it runs; the preset's directory when left out. */
@@ -41,8 +41,16 @@ const MAX_LABEL = 40
 const MAX_PROMPT = 20_000
 export const MAX_INPUT = 2000
 const ID = /^[A-Za-z0-9_-]{1,40}$/
-/** `claude-opus-5-5`, `opus`, `opus[1m]`, `gpt-5.5`, `vendor/model:tag`. */
-const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,99}$/
+/** `claude-opus-5-5`, `opus`, `opus[1m]`, `gpt-5.5`, `gemini-4-neon-high`, `vendor/model:tag`. */
+export const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,99}$/
+
+export function validModel(model: string): boolean {
+  return MODEL_RE.test(model)
+}
+
+export function isEffort(v: unknown): v is Effort {
+  return typeof v === 'string' && (EFFORTS as readonly string[]).includes(v)
+}
 
 type Obj = Record<string, unknown>
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -76,9 +84,8 @@ function readQuickCommand(v: unknown): QuickCommand | null {
   if (!ID.test(id) || !label || !preset || !prompt || prompt.length > MAX_PROMPT) return null
   const cmd: QuickCommand = { id, label, preset, prompt, background: v.background !== false }
   const model = text(v.model)
-  if (MODEL.test(model)) cmd.model = model
-  const effort = EFFORTS.find((e) => e === v.effort)
-  if (effort) cmd.effort = effort
+  if (validModel(model)) cmd.model = model
+  if (isEffort(v.effort)) cmd.effort = v.effort
   const input = readInput(v.input)
   if (input) cmd.input = input
   const cwd = text(v.cwd)

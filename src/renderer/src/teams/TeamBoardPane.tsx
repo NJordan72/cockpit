@@ -3,6 +3,7 @@ import type { PaneNode } from '@shared/config'
 import type { MenuItem } from '@shared/ipc'
 import {
   distinctHarnesses,
+  formatMemberConfig,
   harnessLabel,
   harnessShortLabel,
   renderBoardMarkdown,
@@ -208,6 +209,7 @@ export function TeamBoardPane({
         cwd: team.cwd,
         workspaceMode: team.workspaceMode,
         deliveryMode: team.deliveryMode,
+        yolo: team.yolo,
         status: team.status,
         summary: team.summary,
         nextSeq: team.nextSeq,
@@ -237,6 +239,14 @@ export function TeamBoardPane({
         <div className="team-board-head-main">
           <span className="team-board-title">{team.title}</span>
           <span className={`task-pr team-status-chip status-${team.status}`}>{team.status}</span>
+          {team.yolo && (
+            <span
+              className="task-pr team-yolo-chip"
+              title="YOLO mode: tool approval prompts are skipped for built-in harnesses"
+            >
+              YOLO
+            </span>
+          )}
           <span className="team-board-meta">
             {team.members.length} agents · {harnessCount}{' '}
             {harnessCount === 1 ? 'harness' : 'harnesses'} ·{' '}
@@ -347,6 +357,7 @@ export function TeamBoardPane({
         {team.members.map((m) => {
           const isLeader = m.role === 'leader'
           const live = Boolean(m.paneId) && m.status !== 'offline'
+          const cfg = formatMemberConfig(m)
           return (
             <div
               key={m.id}
@@ -359,7 +370,7 @@ export function TeamBoardPane({
               <button
                 type="button"
                 className="team-agent-main"
-                title={`${m.name} (${harnessLabel(m.harness)})\nWorkspace: ${m.cwd}${m.branch ? `\nBranch: ${m.branch}` : ''}${m.focus ? `\nFocus: ${m.focus}` : ''}\nClick to ${live ? 'focus pane' : 'reopen pane'}; right-click for actions`}
+                title={`${m.name} (${harnessLabel(m.harness)})\nWorkspace: ${m.cwd}${cfg ? `\nConfig: ${cfg}` : ''}${m.branch ? `\nBranch: ${m.branch}` : ''}${m.focus ? `\nFocus: ${m.focus}` : ''}\nClick to ${live ? 'focus pane' : 'reopen pane'}; right-click for actions`}
                 onClick={() => {
                   if (live && m.paneId) onRevealPane(m.paneId)
                   else onReopenMember(team, m)
@@ -380,6 +391,7 @@ export function TeamBoardPane({
                 </span>
                 <span className="team-agent-sub">
                   {m.status === 'offline' ? 'offline · click to reopen' : STATUS_LABEL[m.status]}
+                  {cfg ? ` · ${cfg}` : ''}
                   {m.branch ? ` · ⎇ ${m.branch}` : ''}
                   {m.focus ? ` · ${m.focus}` : ''}
                 </span>

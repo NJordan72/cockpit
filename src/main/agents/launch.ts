@@ -3,7 +3,7 @@
 // environment: Cockpit never edits ~/.claude/settings.json,
 // ~/.codex/config.toml, or ~/.gemini. Pure, so it can be tested.
 import { validSessionId } from '@shared/config'
-import type { Effort } from '@shared/quickCommands'
+import { isEffort, validModel, type Effort } from '@shared/quickCommands'
 import type { AgentKind } from '@shared/widgets'
 
 /** Quote a string for sh, zsh, and bash. */
@@ -66,21 +66,39 @@ export interface LaunchOptions {
   sessionId?: string
   /** The first prompt of a new session. */
   prompt?: string
-  /** `--model`, for Claude Code and Codex. */
+  /** `--model`, for Claude Code, Codex, and Antigravity CLI. */
   model?: string
-  /** `--effort`, for Claude Code. */
+  /** `--effort` for Claude Code and Antigravity CLI, or `-c model_reasoning_effort=...` for Codex. */
   effort?: Effort
+  /** Skip interactive tool approval prompts for Claude Code, Codex, and Antigravity CLI. */
+  yolo?: boolean
 }
 
 /**
- * The flags that pick a model and an effort level. Claude Code takes both;
- * Codex takes `--model`, and its effort is a `-c` setting, which would keep it
- * off its shared background server, so it's left out. agy gets neither.
+ * Flags for model and reasoning effort. Claude Code and agy take `--model`
+ * and `--effort`. Codex takes `--model`, and gets `-c model_reasoning_effort=<level>`
+ * only when effort is explicitly requested so default Codex launches keep its
+ * shared background server.
  */
 function modelFlags(agent: AgentKind, model?: string, effort?: Effort): string[] {
-  if (agent === 'agy') return []
-  const flags = model ? ['--model', model] : []
-  return agent === 'claude' && effort ? [...flags, '--effort', effort] : flags
+  const flags: string[] = []
+  const trimmedModel = model?.trim()
+  if (trimmedModel && validModel(trimmedModel)) flags.push('--model', trimmedModel)
+  if (isEffort(effort)) {
+    if (agent === 'codex') flags.push('-c', `model_reasoning_effort=${effort}`)
+    else flags.push('--effort', effort)
+  }
+  return flags
+}
+
+/** Flags that bypass tool approval prompts for `agent`, unless already present in `tailOpts`. */
+function yoloFlags(agent: AgentKind, tailOpts: string): string[] {
+  const flag =
+    agent === 'codex'
+      ? '--dangerously-bypass-approvals-and-sandbox'
+      : '--dangerously-skip-permissions'
+  const present = new RegExp(`(?:^|\\s)${flag}(?:\\s|$)`).test(tailOpts)
+  return present ? [] : [flag]
 }
 
 /** Flags that resume a past conversation for `agent`, or empty for a fresh start. */
@@ -121,18 +139,20 @@ function resumeFlags(
 export function agentLaunch(
   command: string | undefined,
   files: { claudeSettings: string },
-  { resume, sessionId, prompt, model, effort }: LaunchOptions = {}
+  { resume, sessionId, prompt, model, effort, yolo }: LaunchOptions = {}
 ): AgentLaunch {
   const found = detectAgent(command)
   if (!command || !found) return { command, agent: null }
+  const tail = command.slice(found.end)
+  const tailOpts = tail.split(/(?:^|\s)--(?:\s|$)/, 1)[0] ?? ''
   const resuming = resumeFlags(found.agent, resume, sessionId)
   const flags = [
     ...resuming,
     ...(found.agent === 'claude' ? ['--settings', files.claudeSettings] : []),
+    ...(yolo ? yoloFlags(found.agent, tailOpts) : []),
     ...modelFlags(found.agent, model, effort)
   ]
   const inserted = flags.map((f) => ` ${shQuote(f)}`).join('')
-  const tail = command.slice(found.end)
   const text = prompt?.trim()
   // Joined to its flag with "=", an agy prompt starting with "-" can't pass for a flag.
   // For claude and codex, "--" ends option parsing so a prompt starting with "-" or
