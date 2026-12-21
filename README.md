@@ -774,6 +774,17 @@ in the **Teams** panel. Set the goal, pick the working directory (either one
 shared directory or one isolated git worktree per agent), add agents across
 whichever harnesses you want, and mark one agent as the leader.
 
+Each built-in agent row (Claude Code, Codex, or Antigravity CLI) also accepts an
+optional **Model** (`--model`) and **Effort** (`low`, `medium`, `high`, `xhigh`,
+or `max`, passed as `--effort` to Claude Code and Antigravity CLI or
+`-c model_reasoning_effort=<level>` to Codex). To skip interactive tool approval
+prompts across the team, switch **Permissions** to **YOLO (skip approvals)**;
+Cockpit then launches Claude Code and Antigravity CLI with
+`--dangerously-skip-permissions` and Codex with
+`--dangerously-bypass-approvals-and-sandbox` (custom CLI presets run as
+configured). Team permissions, models, and effort levels are saved in
+`team.json` and reused whenever you restart, restore, or reopen a member pane.
+
 When a team launches, Cockpit creates `~/.cockpit/teams/<id>/` with:
 
 - `BOARD.md` and `board.jsonl`: the shared message board, updated on every post
@@ -1181,10 +1192,11 @@ paste shows up before it runs.
 - `prompt`: the agent's first prompt. `{input}` is replaced by the value
   typed in. A command with an `input` but no `{input}` gets the value added
   at the end.
-- `model`: passed as `--model` to Claude Code and Codex. agy gets none.
+- `model`: passed as `--model` to Claude Code, Codex, and Antigravity CLI.
 - `effort`: `low`, `medium`, `high`, `xhigh`, or `max`, passed as `--effort`
-  to Claude Code. Codex takes effort only as a `-c` setting, which would keep
-  it off its shared background server, so Codex runs without it.
+  to Claude Code and Antigravity CLI, or `-c model_reasoning_effort=<level>` to
+  Codex. Leaving `effort` unset keeps Codex free of `-c` flags so it stays on
+  its shared background server.
 - `input`: a field to fill in before the command runs, with a `label` and
   an optional `pattern` (a JavaScript regular expression) the value must
   match. When the clipboard matches the pattern, the field starts filled in,
