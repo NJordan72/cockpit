@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Preset } from '@shared/config'
+import { EFFORTS, validModel, type Effort } from '@shared/quickCommands'
 import {
   defaultTeamMembers,
   detectHarness,
@@ -12,6 +13,7 @@ import {
   type TeamCreateRequest,
   type TeamCreateResult,
   type TeamDeliveryMode,
+  type TeamHarness,
   type TeamLayoutMode,
   type TeamMemberSpec,
   type TeamWorkspaceMode
@@ -36,6 +38,19 @@ function makeDrafts(specs: readonly TeamMemberSpec[]): MemberDraft[] {
   return specs.map((s) => ({ ...s, uid: nextUid() }))
 }
 
+function modelPlaceholder(harness: TeamHarness): string {
+  switch (harness) {
+    case 'claude':
+      return 'Model (e.g. opus, sonnet)'
+    case 'codex':
+      return 'Model (e.g. gpt-5.5)'
+    case 'agy':
+      return 'Model (e.g. gemini-4-neon-high)'
+    case 'custom':
+      return 'Model (set in preset)'
+  }
+}
+
 /**
  * Dialog for launching a cross-harness agent team: set a shared goal, pick
  * agents across Claude Code, Codex, Antigravity CLI, or custom presets,
@@ -54,6 +69,7 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
   const [workspaceMode, setWorkspaceMode] = useState<TeamWorkspaceMode>('shared')
   const [deliveryMode, setDeliveryMode] = useState<TeamDeliveryMode>('auto')
   const [layoutMode, setLayoutMode] = useState<TeamLayoutMode>('split')
+  const [yolo, setYolo] = useState(false)
   const [members, setMembers] = useState<MemberDraft[]>(() =>
     makeDrafts(defaultTeamMembers(presets))
   )
@@ -130,14 +146,19 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
       workspaceMode,
       deliveryMode,
       layoutMode,
+      yolo,
       members: members.map((m) => {
         const trimmedName = m.name?.trim()
+        const harness = detectHarness(presetMap.get(m.presetId)?.command)
+        const trimmedModel = m.model?.trim()
         return {
           id: normalizeHandle(m.id, 'agent'),
           name: trimmedName && trimmedName.length > 0 ? trimmedName : m.id.trim(),
           presetId: m.presetId,
           role: m.role,
-          ...(m.focus?.trim() ? { focus: m.focus.trim() } : {})
+          ...(m.focus?.trim() ? { focus: m.focus.trim() } : {}),
+          ...(harness !== 'custom' && trimmedModel ? { model: trimmedModel } : {}),
+          ...(harness !== 'custom' && m.effort ? { effort: m.effort } : {})
         }
       })
     }
@@ -189,7 +210,7 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
           id="team-goal"
           ref={goalRef}
           className="picker-input task-prompt"
-          rows={3}
+          rows={2}
           spellCheck={false}
           disabled={busy}
           placeholder="What should the team accomplish together?"
@@ -246,75 +267,131 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
             const preset = presetMap.get(m.presetId)
             const harness = detectHarness(preset?.command)
             const isLeader = m.role === 'leader'
+            const isCustom = harness === 'custom'
+            const modelVal = m.model ?? ''
+            const invalidModel =
+              !isCustom && modelVal.trim().length > 0 && !validModel(modelVal.trim())
             return (
               <div
                 key={m.uid}
                 className={`team-roster-row${isLeader ? ' leader' : ''}`}
                 role="listitem"
               >
-                <button
-                  type="button"
-                  className={`team-leader-pick${isLeader ? ' on' : ''}`}
-                  disabled={busy}
-                  aria-pressed={isLeader}
-                  title={isLeader ? 'Team leader (can steer other agents)' : 'Make team leader'}
-                  onClick={() => setLeaderUid(m.uid)}
-                >
-                  {isLeader ? '★ Lead' : '☆ Worker'}
-                </button>
-                <input
-                  type="text"
-                  className="picker-input team-handle-input"
-                  aria-label={`Agent ${String(idx + 1)} handle`}
-                  disabled={busy}
-                  value={m.id}
-                  spellCheck={false}
-                  placeholder="handle"
-                  onChange={(e) => updateMember(m.uid, { id: e.target.value })}
-                />
-                <select
-                  className="picker-input team-preset-select"
-                  aria-label={`Agent ${String(idx + 1)} harness`}
-                  disabled={busy}
-                  value={m.presetId}
-                  onChange={(e) => {
-                    const nextPresetId = e.target.value
-                    const nextPreset = presetMap.get(nextPresetId)
-                    updateMember(m.uid, {
-                      presetId: nextPresetId,
-                      name: nextPreset?.name ?? nextPresetId
-                    })
-                  }}
-                >
-                  {agentPool.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                      {p.host ? ` (${p.host})` : ''}
-                    </option>
-                  ))}
-                </select>
-                <span className={`team-harness-pill harness-${harness}`}>
-                  {harness === 'custom' ? 'CLI' : harness}
-                </span>
-                <input
-                  type="text"
-                  className="picker-input team-focus-input"
-                  aria-label={`Agent ${String(idx + 1)} focus`}
-                  disabled={busy}
-                  value={m.focus ?? ''}
-                  placeholder="Optional focus (e.g. API, tests, UI)"
-                  onChange={(e) => updateMember(m.uid, { focus: e.target.value })}
-                />
-                <button
-                  type="button"
-                  className="icon team-remove-btn"
-                  aria-label={`Remove ${m.id}`}
-                  title="Remove agent"
-                  disabled={busy || members.length <= MIN_TEAM_MEMBERS}
-                  onClick={() => removeMember(m.uid)}
-                >
-                  ×
-                </button>
+                <div className="team-roster-row-top">
+                  <button
+                    type="button"
+                    className={`team-leader-pick${isLeader ? ' on' : ''}`}
+                    disabled={busy}
+                    aria-pressed={isLeader}
+                    title={isLeader ? 'Team leader (can steer other agents)' : 'Make team leader'}
+                    onClick={() => setLeaderUid(m.uid)}
+                  >
+                    {isLeader ? '★ Lead' : '☆ Worker'}
+                  </button>
+                  <input
+                    type="text"
+                    className="picker-input team-handle-input"
+                    aria-label={`Agent ${String(idx + 1)} handle`}
+                    disabled={busy}
+                    value={m.id}
+                    spellCheck={false}
+                    placeholder="handle"
+                    onChange={(e) => updateMember(m.uid, { id: e.target.value })}
+                  />
+                  <select
+                    className="picker-input team-preset-select"
+                    aria-label={`Agent ${String(idx + 1)} harness`}
+                    disabled={busy}
+                    value={m.presetId}
+                    onChange={(e) => {
+                      const nextPresetId = e.target.value
+                      const nextPreset = presetMap.get(nextPresetId)
+                      const nextHarness = detectHarness(nextPreset?.command)
+                      const patch: Partial<MemberDraft> = {
+                        presetId: nextPresetId,
+                        name: nextPreset?.name ?? nextPresetId
+                      }
+                      if (nextHarness === 'custom') {
+                        patch.model = undefined
+                        patch.effort = undefined
+                      } else if (nextHarness !== harness) {
+                        patch.model = undefined
+                      }
+                      updateMember(m.uid, patch)
+                    }}
+                  >
+                    {agentPool.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                        {p.host ? ` (${p.host})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <span className={`team-harness-pill harness-${harness}`}>
+                    {harness === 'custom' ? 'CLI' : harness}
+                  </span>
+                  <button
+                    type="button"
+                    className="icon team-remove-btn"
+                    aria-label={`Remove ${m.id}`}
+                    title="Remove agent"
+                    disabled={busy || members.length <= MIN_TEAM_MEMBERS}
+                    onClick={() => removeMember(m.uid)}
+                  >
+                    ×
+                  </button>
+                </div>
+                <div className="team-roster-row-bottom">
+                  <input
+                    type="text"
+                    className={`picker-input team-model-input${invalidModel ? ' invalid' : ''}`}
+                    aria-label={`Agent ${String(idx + 1)} model`}
+                    disabled={busy || isCustom}
+                    value={isCustom ? '' : modelVal}
+                    spellCheck={false}
+                    placeholder={modelPlaceholder(harness)}
+                    title={
+                      isCustom
+                        ? 'Custom CLI presets configure model flags in their command'
+                        : 'Optional --model override (leave blank for CLI default)'
+                    }
+                    onChange={(e) => updateMember(m.uid, { model: e.target.value || undefined })}
+                  />
+                  <select
+                    className="picker-input team-effort-select"
+                    aria-label={`Agent ${String(idx + 1)} effort`}
+                    disabled={busy || isCustom}
+                    value={isCustom ? '' : (m.effort ?? '')}
+                    title={
+                      isCustom
+                        ? 'Custom CLI presets configure effort flags in their command'
+                        : harness === 'codex'
+                          ? 'Optional reasoning effort (-c model_reasoning_effort=...)'
+                          : 'Optional reasoning effort (--effort)'
+                    }
+                    onChange={(e) =>
+                      updateMember(m.uid, {
+                        effort: (e.target.value || undefined) as Effort | undefined
+                      })
+                    }
+                  >
+                    <option value="">Effort: default</option>
+                    {EFFORTS.map((ef) => (
+                      <option key={ef} value={ef}>
+                        Effort: {ef}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    className="picker-input team-focus-input"
+                    aria-label={`Agent ${String(idx + 1)} focus`}
+                    disabled={busy}
+                    value={m.focus ?? ''}
+                    placeholder="Optional focus (e.g. API, tests, UI)"
+                    onChange={(e) => updateMember(m.uid, { focus: e.target.value })}
+                  />
+                </div>
               </div>
             )
           })}
@@ -343,6 +420,33 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
                 onClick={() => setWorkspaceMode('worktrees')}
               >
                 Separate git worktrees
+              </button>
+            </div>
+          </div>
+
+          <div className="team-option-group">
+            <span className="secret-label">Permissions</span>
+            <div className="picker-presets" role="radiogroup" aria-label="Permissions mode">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!yolo}
+                className={!yolo ? 'on' : ''}
+                disabled={busy}
+                onClick={() => setYolo(false)}
+              >
+                Ask
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={yolo}
+                className={`team-yolo-btn${yolo ? ' on' : ''}`}
+                disabled={busy}
+                title="Skip approval prompts (--dangerously-skip-permissions for Claude Code and Antigravity CLI; --dangerously-bypass-approvals-and-sandbox for Codex)"
+                onClick={() => setYolo(true)}
+              >
+                YOLO (skip approvals)
               </button>
             </div>
           </div>
@@ -390,6 +494,15 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
             </div>
           </div>
         </div>
+
+        {yolo && (
+          <p className="team-yolo-warning">
+            YOLO mode runs Claude Code and Antigravity CLI with{' '}
+            <code>--dangerously-skip-permissions</code> and Codex with{' '}
+            <code>--dangerously-bypass-approvals-and-sandbox</code>. Custom CLI presets are
+            unchanged.
+          </p>
+        )}
 
         <p className="secret-hint">
           Creates a shared message board (<code>BOARD.md</code> + <code>cockpit-team</code> CLI) and

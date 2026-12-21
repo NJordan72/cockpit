@@ -1491,14 +1491,19 @@ function registerIpc(): void {
         }
       }
     }
+    const teamRef = isTeamRef(opts.team) ? opts.team : null
+    if (teamRef && teams) await teams.ready()
+    const teamLaunch =
+      teamRef && teams ? teams.memberLaunchOptions(teamRef.teamId, teamRef.memberId) : null
     const launch = agents.launch(
       preset.command,
       {
         resume,
         sessionId: resume === 'last' ? sessionId : undefined,
         prompt: opts.prompt,
-        model: quick?.model,
-        effort: quick?.effort
+        model: teamLaunch?.model ?? quick?.model,
+        effort: teamLaunch?.effort ?? quick?.effort,
+        yolo: teamLaunch?.yolo
       },
       host !== undefined
     )
@@ -1509,7 +1514,6 @@ function registerIpc(): void {
       launch.prompted,
       host ? undefined : cwd
     )
-    const teamRef = isTeamRef(opts.team) ? opts.team : null
     if (teamRef && teams) {
       teams.bindPane(teamRef.teamId, teamRef.memberId, opts.id)
     }

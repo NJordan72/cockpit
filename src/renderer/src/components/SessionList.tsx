@@ -294,7 +294,7 @@ function SessionRow({
               {s.team && (
                 <span
                   className={`team-session-badge${s.team.role === 'leader' ? ' leader' : ''}`}
-                  title={`Team: ${s.team.teamTitle} (${s.team.role})`}
+                  title={`Team: ${s.team.teamTitle} (${s.team.role}${s.team.yolo ? ', YOLO' : ''})`}
                 >
                   {s.team.role === 'leader' ? '★ ' : ''}@{s.team.memberId}
                 </span>

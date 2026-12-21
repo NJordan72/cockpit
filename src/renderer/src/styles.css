@@ -5063,8 +5063,9 @@ img.kids-sprite {
 
 .team-dialog {
   width: min(740px, 94vw);
-  max-height: 90vh;
+  max-height: 92vh;
   overflow-y: auto;
+  gap: 6px;
 }
 
 .team-dialog-sub {
@@ -5103,18 +5104,31 @@ img.kids-sprite {
 .team-roster-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .team-roster-row {
-  display: grid;
-  grid-template-columns: 78px 110px 150px 56px 1fr 24px;
-  align-items: center;
-  gap: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   padding: 5px 6px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--bg);
+}
+
+.team-roster-row-top {
+  display: grid;
+  grid-template-columns: 78px 130px 1fr 56px 24px;
+  align-items: center;
+  gap: 6px;
+}
+
+.team-roster-row-bottom {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.1fr) 132px minmax(140px, 1fr);
+  align-items: center;
+  gap: 6px;
 }
 
 .team-roster-row.leader {
@@ -5142,14 +5156,23 @@ img.kids-sprite {
 
 .team-handle-input,
 .team-preset-select,
+.team-model-input,
+.team-effort-select,
 .team-focus-input {
   min-width: 0;
-  padding: 4px 6px;
+  padding: 3px 6px;
   font-size: 12px;
 }
 
-.team-handle-input {
+.team-handle-input,
+.team-model-input {
   font-family: var(--font-mono);
+}
+
+.team-model-input:disabled,
+.team-effort-select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .team-remove-btn {
@@ -5165,21 +5188,50 @@ img.kids-sprite {
 
 .team-options-row {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: 1fr 1fr;
   align-items: start;
-  gap: 10px;
-  margin-top: 8px;
+  gap: 8px 10px;
+  margin-top: 4px;
 }
 
 .team-option-group {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
 }
 
 .team-option-group .picker-presets {
   margin: 0;
+}
+
+.picker-presets button.team-yolo-btn.on {
+  border-color: var(--yellow);
+  background: color-mix(in srgb, var(--yellow) 18%, transparent);
+  color: var(--yellow);
+}
+
+.team-yolo-warning {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--yellow) 45%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--yellow) 10%, transparent);
+  color: var(--yellow);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.team-yolo-warning code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.team-yolo-chip {
+  color: var(--yellow);
+  border-color: color-mix(in srgb, var(--yellow) 45%, var(--border));
+  background: color-mix(in srgb, var(--yellow) 12%, transparent);
+  font-weight: 600;
 }
 
 .team-error,
