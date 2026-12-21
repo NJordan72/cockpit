@@ -176,17 +176,108 @@ describe('agentLaunch with a model and effort', () => {
     )
   })
 
-  it('gives Codex the model only', () => {
+  it('gives Codex the model and only adds -c when effort is set', () => {
+    expect(agentLaunch('codex', files, { model: 'gpt-5.5' }).command).toBe('codex --model gpt-5.5')
     expect(agentLaunch('codex', files, { model: 'gpt-5.5', effort: 'high' }).command).toBe(
-      'codex --model gpt-5.5'
+      'codex --model gpt-5.5 -c model_reasoning_effort=high'
+    )
+    expect(agentLaunch('codex', files, { effort: 'xhigh' }).command).toBe(
+      'codex -c model_reasoning_effort=xhigh'
     )
   })
 
-  it('gives agy neither', () => {
-    expect(agentLaunch('agy', files, { model: 'x', effort: 'low' }).command).toBe('agy')
+  it('gives agy both model and effort', () => {
+    expect(agentLaunch('agy', files, { model: 'gemini-4-neon-high', effort: 'low' }).command).toBe(
+      'agy --model gemini-4-neon-high --effort low'
+    )
+    expect(
+      agentLaunch('agy', files, {
+        model: 'gemini-4-neon-high',
+        effort: 'xhigh',
+        prompt: 'build UI'
+      }).command
+    ).toBe(`agy --model gemini-4-neon-high --effort xhigh '--prompt-interactive=build UI'`)
+  })
+
+  it('ignores malformed model or effort values as defense in depth', () => {
+    expect(
+      agentLaunch('claude', files, {
+        model: '--dangerously-skip-permissions',
+        effort: 'huge' as never
+      }).command
+    ).toBe(`claude --settings ${files.claudeSettings}`)
   })
 
   it('leaves other commands alone', () => {
-    expect(agentLaunch('bash', files, { model: 'x' }).command).toBe('bash')
+    expect(agentLaunch('bash', files, { model: 'x', effort: 'high', yolo: true }).command).toBe(
+      'bash'
+    )
+  })
+})
+
+describe('agentLaunch with YOLO mode', () => {
+  it('passes each harness its approval-skip flag alongside model, effort, and prompt', () => {
+    expect(
+      agentLaunch('claude', files, {
+        yolo: true,
+        model: 'opus',
+        effort: 'high',
+        prompt: 'ship it'
+      }).command
+    ).toBe(
+      `claude --settings ${files.claudeSettings} --dangerously-skip-permissions --model opus --effort high -- 'ship it'`
+    )
+    expect(
+      agentLaunch('codex', files, {
+        yolo: true,
+        model: 'gpt-5.5',
+        effort: 'xhigh',
+        prompt: 'ship it'
+      }).command
+    ).toBe(
+      `codex --dangerously-bypass-approvals-and-sandbox --model gpt-5.5 -c model_reasoning_effort=xhigh -- 'ship it'`
+    )
+    expect(
+      agentLaunch('agy', files, {
+        yolo: true,
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        prompt: 'ship it'
+      }).command
+    ).toBe(
+      `agy --dangerously-skip-permissions --model gemini-4-neon-high --effort high '--prompt-interactive=ship it'`
+    )
+  })
+
+  it('places YOLO flags after resume subcommands/flags', () => {
+    expect(
+      agentLaunch('claude', files, { resume: 'last', sessionId: 'sess-1', yolo: true }).command
+    ).toBe(
+      `claude --resume sess-1 --settings ${files.claudeSettings} --dangerously-skip-permissions`
+    )
+    expect(agentLaunch('codex', files, { resume: 'last', yolo: true }).command).toBe(
+      'codex resume --last --dangerously-bypass-approvals-and-sandbox'
+    )
+    expect(agentLaunch('agy', files, { resume: 'last', yolo: true }).command).toBe(
+      'agy --continue --dangerously-skip-permissions'
+    )
+  })
+
+  it('does not duplicate a YOLO flag already present in the preset command options', () => {
+    expect(
+      agentLaunch('claude --dangerously-skip-permissions', files, { yolo: true }).command
+    ).toBe(`claude --settings ${files.claudeSettings} --dangerously-skip-permissions`)
+    expect(
+      agentLaunch('codex --dangerously-bypass-approvals-and-sandbox', files, { yolo: true }).command
+    ).toBe('codex --dangerously-bypass-approvals-and-sandbox')
+    expect(agentLaunch('agy --dangerously-skip-permissions', files, { yolo: true }).command).toBe(
+      'agy --dangerously-skip-permissions'
+    )
+    // A flag-shaped token after "--" is positional text, not an active option.
+    expect(
+      agentLaunch('claude -- --dangerously-skip-permissions', files, { yolo: true }).command
+    ).toBe(
+      `claude --settings ${files.claudeSettings} --dangerously-skip-permissions -- --dangerously-skip-permissions`
+    )
   })
 })
