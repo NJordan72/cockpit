@@ -61,7 +61,8 @@ export const ACTION_LABELS: Record<Action, string> = {
   findInPane: 'Find in terminal',
   commandPalette: 'Command palette',
   openSettings: 'Open Settings',
-  reviewDiff: 'Review branch diff'
+  reviewDiff: 'Review branch diff',
+  followUp: 'Queue a follow-up'
 }
 
 export const ITEM_KIND_LABELS: Record<ItemKind, string> = {

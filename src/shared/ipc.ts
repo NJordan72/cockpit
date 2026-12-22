@@ -13,6 +13,7 @@ import type {
   SshHostEntry,
   WindowView
 } from './config'
+import type { FollowUpAction, FollowUpQueue, FollowUpResult, FollowUpSummary } from './followUps'
 import type { LocalServer } from './ports'
 import type { PrAct, PrActResult, PrDetailResult, PrList, PrLogResult, PrRef } from './prs'
 import type { ReviewDiffResult, ReviewRef } from './review'
@@ -117,6 +118,10 @@ export const IPC = {
   turnsChanged: 'turns:changed',
   turnsRestore: 'turns:restore',
   turnsReview: 'turns:review',
+  followUpsGet: 'follow-ups:get',
+  followUpsChanged: 'follow-ups:changed',
+  followUpsAdd: 'follow-ups:add',
+  followUpsAct: 'follow-ups:act',
   tasksList: 'tasks:list',
   tasksChanged: 'tasks:changed',
   tasksRefresh: 'tasks:refresh',
@@ -189,6 +194,8 @@ export interface PaneSession extends SessionInfo {
   ports: LocalServer[]
   /** Team membership metadata when this pane belongs to a cross-harness team. */
   team?: PaneTeamInfo | null
+  /** Prompts waiting for the agent's turn to finish, or null with none. */
+  followUps?: FollowUpSummary | null
 }
 
 export interface PtyCreateOptions {
@@ -507,6 +514,14 @@ export interface CockpitApi {
     restore(id: string): Promise<RestoreResult>
     /** A prompt that asks another agent to review a turn's changes, or null when there are none. */
     reviewPrompt(id: string): Promise<string | null>
+  }
+  followUps: {
+    get(paneId: string): Promise<FollowUpQueue>
+    onChange(cb: (queue: FollowUpQueue) => void): () => void
+    /** Queues a prompt for when the agent's turn finishes, or sends it now if it's at its prompt. */
+    add(paneId: string, text: string): Promise<FollowUpResult>
+    /** `id` names the prompt to remove or to send now. */
+    act(paneId: string, action: FollowUpAction, id?: string): void
   }
   runs: {
     /** Every confirmed run, newest first, with its items' states. */

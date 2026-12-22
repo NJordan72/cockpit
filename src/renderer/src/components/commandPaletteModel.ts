@@ -443,6 +443,7 @@ export function buildPaletteItems(source: PaletteSource): PaletteItem[] {
   const key = (a: Action): string | undefined => chordLabel(source.keybindings[a]) ?? undefined
   const mergedCount = source.tasks.filter(mergedAndClean).length
   const attentionCount = attentionQueue(source.sessions).length
+  const agentRunning = source.sessions.some((s) => s.agent !== null && s.status !== 'exited')
   const coreActions: {
     id: string
     label: string
@@ -508,6 +509,15 @@ export function buildPaletteItems(source: PaletteSource): PaletteItem[] {
       keywords: ['clean', 'cleanup', 'merged', 'tasks', 'worktree', 'prune'],
       disabled: mergedCount === 0,
       effect: { type: 'cleanUpMerged' }
+    },
+    {
+      id: 'action:followUp',
+      label: 'Follow up',
+      detail: 'Queue a prompt for when an agent finishes its turn',
+      keywords: ['queue', 'next', 'prompt', 'later', 'chain', 'broadcast', 'all agents'],
+      shortcut: key('followUp'),
+      disabled: !agentRunning,
+      effect: { type: 'action', action: 'followUp' }
     },
     {
       id: 'action:openUrl',

@@ -84,7 +84,8 @@ describe('listSessions', () => {
         toolCalls: 4,
         model: 'claude-opus-5-5',
         ports: [{ url: 'http://localhost:5173', port: 5173 }],
-        team: null
+        team: null,
+        followUps: null
       },
       {
         id: 'pane-b',
@@ -107,7 +108,8 @@ describe('listSessions', () => {
         toolCalls: 0,
         model: null,
         ports: [],
-        team: null
+        team: null,
+        followUps: null
       }
     ])
   })
@@ -117,13 +119,17 @@ describe('listSessions', () => {
       ...layout,
       tabs: layout.tabs.map((t) => ({ ...t, name: '  Auth refactor  ' }))
     }
-    const [first, second] = listSessions(namedLayout, DEFAULT_PRESETS, lookup)
+    const [first, second] = listSessions(namedLayout, DEFAULT_PRESETS, {
+      ...lookup,
+      followUps: () => ({ count: 1, next: 'then deploy it', paused: null, waiting: null })
+    })
     if (!first || !second) throw new Error('missing sessions')
     expect(first.tabName).toBe('Auth refactor')
     expect(second.tabName).toBe('Auth refactor')
     // Preset name is preserved even when the tab is renamed.
     expect(first.name).toBe('Claude Code')
     expect(second.name).toBe('Shell')
+    expect(first.followUps?.next).toBe('then deploy it')
 
     const shared = widgetSession(first)
     expect('tabName' in shared).toBe(false)
@@ -135,6 +141,7 @@ describe('listSessions', () => {
     expect('model' in shared).toBe(false)
     expect('ports' in shared).toBe(false)
     expect('team' in shared).toBe(false)
+    expect('followUps' in shared).toBe(false)
     expect(shared.name).toBe('Claude Code')
     expect(shared.status).toBe('needs-input')
     expect(shared.branch).toBe('nick/sc-1234/fix-login')

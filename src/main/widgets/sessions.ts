@@ -5,6 +5,7 @@ import {
   type PaneNode,
   type Preset
 } from '@shared/config'
+import type { FollowUpSummary } from '@shared/followUps'
 import type { PaneSession } from '@shared/ipc'
 import type { LocalServer } from '@shared/ports'
 import type { PaneTeamInfo } from '@shared/teams'
@@ -15,7 +16,7 @@ function panes(node: LayoutNode): PaneNode[] {
   return node.type === 'pane' ? [node] : node.children.flatMap(panes)
 }
 
-/** What widgets may see of a session: not tab names, prompts, labels, nor detected ports. */
+/** What widgets may see of a session: not tab names, prompts sent or waiting, labels, nor detected ports. */
 export function widgetSession({
   tabName: _tabName,
   message: _message,
@@ -26,6 +27,7 @@ export function widgetSession({
   model: _model,
   ports: _ports,
   team: _team,
+  followUps: _followUps,
   ...info
 }: PaneSession): SessionInfo {
   return info
@@ -38,6 +40,7 @@ export interface PaneLookup {
   labels: (paneId: string) => PaneLabel[]
   ports?: (paneId: string) => LocalServer[]
   team?: (paneId: string) => PaneTeamInfo | null
+  followUps?: (paneId: string) => FollowUpSummary | null
 }
 
 /** The active tab's focused pane. */
@@ -85,7 +88,8 @@ export function listSessions(
           toolCalls: s?.toolCalls ?? 0,
           model: s?.model ?? null,
           ports: lookup.ports?.(p.id) ?? [],
-          team: lookup.team?.(p.id) ?? null
+          team: lookup.team?.(p.id) ?? null,
+          followUps: lookup.followUps?.(p.id) ?? null
         }
       })
   })

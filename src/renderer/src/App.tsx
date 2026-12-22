@@ -59,6 +59,7 @@ import { SettingsDialog } from './components/SettingsDialog'
 import { TabBar } from './components/TabBar'
 import { Toolbar } from './components/Toolbar'
 import { Workspace } from './components/Workspace'
+import { FollowUpDialog } from './followUps/FollowUpDialog'
 import { AgentHandoffContext, type AgentHandoffEnv } from './handoff/context'
 import type { AgentHandoffTarget } from './handoff/model'
 import { Clock } from './frame/Clock'
@@ -143,7 +144,8 @@ const OWN_ACTIONS: readonly Action[] = [
   'showPlan',
   'nextAttention',
   'commandPalette',
-  'openSettings'
+  'openSettings',
+  'followUp'
 ]
 
 /** Give a pane the keyboard, whether it's a terminal or a web page. */
@@ -204,6 +206,8 @@ export function App(): React.JSX.Element {
   const [compareOpen, setCompareOpen] = useState(false)
   /** The New agent team dialog is up. */
   const [teamDialogOpen, setTeamDialogOpen] = useState(false)
+  /** The Follow up dialog is up, and the pane it was opened for. */
+  const [followUp, setFollowUp] = useState<{ paneId: string | null } | null>(null)
   /** The New task dialog: what it starts with, and the repository it suggests. */
   const [taskDialog, setTaskDialog] = useState<{
     key: number
@@ -353,6 +357,7 @@ export function App(): React.JSX.Element {
   const paletteOpenRef = useRef(paletteOpen)
   const compareOpenRef = useRef(compareOpen)
   const teamDialogOpenRef = useRef(teamDialogOpen)
+  const followUpRef = useRef(followUp)
   const runDraftsRef = useRef(runDrafts)
   const tasksRef = useRef(tasks)
   const teamsRef = useRef(teams)
@@ -374,6 +379,7 @@ export function App(): React.JSX.Element {
     paletteOpenRef.current = paletteOpen
     compareOpenRef.current = compareOpen
     teamDialogOpenRef.current = teamDialogOpen
+    followUpRef.current = followUp
     runDraftsRef.current = runDrafts
     tasksRef.current = tasks
     teamsRef.current = teams
@@ -744,6 +750,14 @@ export function App(): React.JSX.Element {
     [api]
   )
 
+  const openFollowUp = useCallback((paneId: string | null) => {
+    if (kidsRef.current) return
+    setPicker(null)
+    setPaletteOpen(false)
+    setOpeningUrl(false)
+    setFollowUp({ paneId })
+  }, [])
+
   /** The dialog for a submitted run, suggesting the focused pane's repository like the New task dialog. */
   const openRunDialog = useCallback(
     async (draft: RunDraft) => {
@@ -916,6 +930,9 @@ export function App(): React.JSX.Element {
         case 'findInPane':
           if (tab) terminalFinders.get(tab.activePaneId)?.()
           return
+        case 'followUp':
+          openFollowUp(sessionsRef.current.find((s) => s.focused)?.id ?? null)
+          return
         default: {
           const n = /^goToTab(\d)$/.exec(action)?.[1]
           if (n)
@@ -927,7 +944,17 @@ export function App(): React.JSX.Element {
         }
       }
     },
-    [api, terminals, openPicker, openShell, openTaskDialog, runAppearance, showPlan, revealPane]
+    [
+      api,
+      terminals,
+      openPicker,
+      openShell,
+      openTaskDialog,
+      openFollowUp,
+      runAppearance,
+      showPlan,
+      revealPane
+    ]
   )
 
   // A window without terminals passed this one an action.
@@ -948,6 +975,7 @@ export function App(): React.JSX.Element {
       paletteOpenRef.current ||
       compareOpenRef.current ||
       teamDialogOpenRef.current ||
+      followUpRef.current !== null ||
       runDraftsRef.current.length > 0,
     []
   )
@@ -1033,6 +1061,7 @@ export function App(): React.JSX.Element {
         setCompareOpen(false)
         setTeamDialogOpen(false)
         setSettingsOpen(false)
+        setFollowUp(null)
       } else requestAnimationFrame(focusWorkspace)
     })
     void api.kids.active().then((active) => {
@@ -1819,6 +1848,7 @@ export function App(): React.JSX.Element {
             onSelect={revealPane}
             onCompact={(paneId) => sendPrompt(paneId, '/compact')}
             onFreshPane={(s) => openInTask(s.cwd, s.presetId)}
+            onFollowUp={openFollowUp}
             onOpenPort={openPort}
             onDismiss={
               terminals
@@ -2106,6 +2136,7 @@ export function App(): React.JSX.Element {
             }}
             onCompact={(paneId) => sendPrompt(paneId, '/compact')}
             onFreshPane={(s) => openInTask(s.cwd, s.presetId)}
+            onFollowUp={openFollowUp}
             onCompare={
               terminals
                 ? () => {
@@ -2193,6 +2224,16 @@ export function App(): React.JSX.Element {
             initialDir={toolbarPane?.cwd ?? config.projectsDir}
             onCompare={openCompare}
             onCancel={closeCompare}
+          />
+        )}
+        {followUp && (
+          <FollowUpDialog
+            sessions={sessions}
+            paneId={followUp.paneId}
+            onClose={() => {
+              setFollowUp(null)
+              requestAnimationFrame(focusWorkspace)
+            }}
           />
         )}
         {teamDialogOpen && (

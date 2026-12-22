@@ -249,6 +249,7 @@ export type Action =
   | 'commandPalette'
   | 'openSettings'
   | 'reviewDiff'
+  | 'followUp'
 
 export type Keybindings = Record<Action, string>
 
@@ -539,7 +540,8 @@ export const DEFAULT_KEYBINDINGS: Keybindings = {
   findInPane: 'Cmd+F',
   commandPalette: 'Cmd+P',
   openSettings: 'Cmd+,',
-  reviewDiff: 'Cmd+Shift+G'
+  reviewDiff: 'Cmd+Shift+G',
+  followUp: 'Cmd+Shift+Enter'
 }
 
 export const DEFAULT_TERMINAL: TerminalSettings = {

@@ -3,6 +3,7 @@ import { MAX_WINDOWS, type Action, type Keybindings } from '@shared/config'
 import type { MenuItem, PaneSession } from '@shared/ipc'
 import { planStatus } from '../activity/PlanDialog'
 import { useGit, usePanePlans } from '../activity/useActivity'
+import { queueTooltip } from '../followUps/model'
 import { chordLabel } from '../keybindings'
 import {
   contextLimit,
@@ -41,6 +42,8 @@ interface Props {
   /** Open a fresh pane in the same directory with the same preset. */
   onFreshPane: (session: PaneSession) => void
   /** Open the Compare agents dialog to launch two presets side by side. */
+  /** Queue a prompt for a pane's agent, or look at what's waiting for it. */
+  onFollowUp: (paneId: string) => void
   onCompare?: () => void
   /** Open (or focus) a split web pane beside a pane at a detected local server URL. */
   onOpenPort: (paneId: string, url: string) => void
@@ -88,9 +91,12 @@ interface ToolbarButton {
   menuLabel: string
   title: string
   needsPane: boolean
-  /** Minimum width tier at which this button stays inline instead of the overflow menu. */
-  minTier: ToolbarTier
+  /** Minimum width tier at which this button stays inline instead of the overflow menu; `menu` never does. */
+  minTier: ToolbarTier | 'menu'
 }
+
+const inlineFrom = (b: ToolbarButton): number =>
+  b.minTier === 'menu' ? Infinity : TIER_RANK[b.minTier]
 
 const BUTTONS: readonly ToolbarButton[] = [
   {
@@ -196,6 +202,14 @@ const BUTTONS: readonly ToolbarButton[] = [
     title: 'Review branch diff',
     needsPane: true,
     minTier: 'medium'
+  },
+  {
+    action: 'followUp',
+    label: '⇥ Follow up',
+    menuLabel: 'Follow up…',
+    title: 'Queue a prompt for when the turn finishes',
+    needsPane: true,
+    minTier: 'menu'
   }
 ]
 
@@ -231,6 +245,7 @@ export function Toolbar({
   onShowPlan,
   onCompact,
   onFreshPane,
+  onFollowUp,
   onCompare,
   onOpenPort,
   waitingCount
@@ -270,8 +285,8 @@ export function Toolbar({
   }
 
   const rank = TIER_RANK[tier]
-  const inlineButtons = BUTTONS.filter((b) => TIER_RANK[b.minTier] <= rank)
-  const overflowButtons = BUTTONS.filter((b) => TIER_RANK[b.minTier] > rank)
+  const inlineButtons = BUTTONS.filter((b) => inlineFrom(b) <= rank)
+  const overflowButtons = BUTTONS.filter((b) => inlineFrom(b) > rank)
   const showCompareInline = tier === 'full'
   const showLayoutInline = rank >= TIER_RANK.compact
   const showWindowsInline = rank >= TIER_RANK.medium
@@ -340,6 +355,7 @@ export function Toolbar({
             onShowPlan={onShowPlan}
             onCompact={onCompact}
             onFreshPane={onFreshPane}
+            onFollowUp={onFollowUp}
             onOpenPort={onOpenPort}
           />
         ) : (
@@ -471,6 +487,7 @@ function FocusedPane({
   onShowPlan,
   onCompact,
   onFreshPane,
+  onFollowUp,
   onOpenPort
 }: {
   session: PaneSession
@@ -481,6 +498,7 @@ function FocusedPane({
   onShowPlan: () => void
   onCompact: (paneId: string) => void
   onFreshPane: (session: PaneSession) => void
+  onFollowUp: (paneId: string) => void
   onOpenPort: (paneId: string, url: string) => void
 }): React.JSX.Element {
   // Read git again when the agent finishes something; it may have committed.
@@ -606,6 +624,18 @@ function FocusedPane({
         className="toolbar-ports"
         onOpenPort={onOpenPort}
       />
+      {session.followUps && (
+        <button
+          type="button"
+          tabIndex={-1}
+          className={`toolbar-queue${session.followUps.paused ? ' paused' : ''}`}
+          title={`${queueTooltip(session.followUps)}\nClick to see them all`}
+          onMouseDown={keepFocus}
+          onClick={() => onFollowUp(session.id)}
+        >
+          {session.followUps.paused ? '⏸' : '⇥'} {session.followUps.count} queued
+        </button>
+      )}
       <PlanButton paneId={session.id} tip={planTip} onShow={onShowPlan} />
     </>
   )

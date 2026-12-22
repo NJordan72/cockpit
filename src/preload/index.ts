@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { ActivityUpdate } from '@shared/activity'
 import type { Action, AppearanceSettings, CockpitConfig } from '@shared/config'
+import type { FollowUpQueue } from '@shared/followUps'
 import {
   IPC,
   type AppearanceCommand,
@@ -89,6 +90,7 @@ const onPrPane: Subscribe<[PrPaneRequest]> = channel(IPC.prsPane)
 const onReviewPane: Subscribe<[ReviewPaneRequest]> = channel(IPC.reviewPane)
 const onWebOpenPane: Subscribe<[WebPaneRequest]> = channel(IPC.webOpenPane)
 const onTurnChanged: Subscribe<[TurnInfo]> = channel(IPC.turnsChanged)
+const onFollowUpsChanged: Subscribe<[FollowUpQueue]> = channel(IPC.followUpsChanged)
 
 function subscribe<T>(map: Map<string, Set<T>>, id: string, cb: T): () => void {
   let set = map.get(id)
@@ -195,6 +197,12 @@ const api: CockpitApi = {
     onChange: onTurnChanged,
     restore: (id) => ipcRenderer.invoke(IPC.turnsRestore, id),
     reviewPrompt: (id) => ipcRenderer.invoke(IPC.turnsReview, id)
+  },
+  followUps: {
+    get: (paneId) => ipcRenderer.invoke(IPC.followUpsGet, paneId),
+    onChange: onFollowUpsChanged,
+    add: (paneId, text) => ipcRenderer.invoke(IPC.followUpsAdd, paneId, text),
+    act: (paneId, action, id) => ipcRenderer.send(IPC.followUpsAct, paneId, action, id)
   },
   runs: {
     list: () => ipcRenderer.invoke(IPC.runsList),

@@ -56,6 +56,12 @@ import {
 } from '@shared/ipc'
 import type { SaveResult } from '@shared/commands'
 import {
+  FOLLOW_UP_ACTIONS,
+  type FollowUpAction,
+  type FollowUpQueue,
+  type FollowUpResult
+} from '@shared/followUps'
+import {
   isPrRef,
   MERGE_LABEL,
   prRefFromUrl,
@@ -125,6 +131,7 @@ import {
 } from './displays'
 import { deleteCommand, listCommands, saveCommand } from './commands'
 import { existingPaths, resolveIn } from './files'
+import { FollowUps } from './followUps'
 import { editorCommand, openInEditor } from './editor'
 import { gitRoot, gitStatus } from './git'
 import { kidsCoverHtml, listCharacters } from './kids'
@@ -155,7 +162,11 @@ const ptys = new PtyManager({
     agents.output(id, data)
     ports.output(id, data)
   },
-  input: (id, data) => agents.input(id, data),
+  input: (id, data) => {
+    // First, while a dialog this may answer still counts as open.
+    if (!typing) followUps.input(id, data)
+    agents.input(id, data)
+  },
   resized: (id) => agents.resized(id),
   exited: (id) => {
     cancelPromptQueue(id)
@@ -168,7 +179,24 @@ const ptys = new PtyManager({
     ports.clear(id)
     agents.killed(id)
     teams?.paneClosed(id)
+    followUps.removed(id)
     turns?.removed(id)
+  }
+})
+/** True while Cockpit itself types a prompt, which isn't the user's doing. */
+let typing = false
+const followUps = new FollowUps({
+  status: (id) => agents.status(id),
+  started: (id) => agents.started(id),
+  asking: (id) => agents.asking(id),
+  holding: (id) =>
+    agents.activity.hasBackgroundRuns(id) ? 'Waiting for background subagents' : agents.holding(id),
+  canSend: () => !kidsActive,
+  // Queued with nobody watching, so its Enter mustn't land in a dialog that opens meanwhile.
+  send: (id, text) => enqueuePrompt(id, text, { afterDialog: true }),
+  onChange: (id) => {
+    broadcast(IPC.followUpsChanged, followUps.get(id))
+    if (windows.length > 0) sessionsChanged()
   }
 })
 let config: ConfigStore
@@ -320,7 +348,8 @@ function sessions(): PaneSession[] {
       branch: (id) => branches.get(id),
       labels: (id) => widgets.labels.of(id),
       ports: (id) => ports.get(id),
-      team: (id) => teams?.paneTeamInfo(id) ?? null
+      team: (id) => teams?.paneTeamInfo(id) ?? null,
+      followUps: (id) => followUps.summary(id)
     },
     focusedPaneId()
   )
@@ -540,10 +569,17 @@ const MAX_PROMPT = 20_000
 /** Delay between bracketed paste and pressing Enter so agents accept the paste first. */
 const PROMPT_SUBMIT_MS = 150
 
+interface PromptOptions {
+  /** Also for a pane whose program Cockpit doesn't know as an agent. */
+  allowCustom?: boolean
+  /** Never answer a dialog that opens meanwhile. Without it, a prompt can be the answer to one. */
+  afterDialog?: boolean
+}
+
 interface PromptQueue {
   pid: number
   allowCustom: boolean
-  pending: string[]
+  pending: { text: string; afterDialog: boolean }[]
   timer: NodeJS.Timeout | null
 }
 
@@ -572,14 +608,26 @@ function flushNextPrompt(paneId: string): void {
     cancelPromptQueue(paneId)
     return
   }
-  const next = q.pending.shift()
+  const [next] = q.pending
   if (next === undefined) {
     promptQueues.delete(paneId)
     return
   }
+  // Claude Code takes text with a dialog open, and sends it before it goes on
+  // with that. In other agents the paste would be lost, and the Enter an answer.
+  const inTheWay = (): boolean =>
+    next.afterDialog && agents.status(paneId)?.agent !== 'claude' && agents.asking(paneId)
+  if (inTheWay()) {
+    q.timer = setTimeout(() => {
+      q.timer = null
+      flushNextPrompt(paneId)
+    }, PROMPT_SUBMIT_MS)
+    return
+  }
+  q.pending.shift()
   // An ESC in the text could end the paste early, so none go through.
-  ptys.write(paneId, `\x1b[200~${next.replaceAll('\x1b', '')}\x1b[201~`)
-  q.timer = setTimeout(() => {
+  typeInto(paneId, `\x1b[200~${next.text.replaceAll('\x1b', '')}\x1b[201~`)
+  const submit = (): void => {
     q.timer = null
     if (kidsActive || ptys.pid(paneId) !== q.pid) {
       cancelPromptQueue(paneId)
@@ -590,7 +638,11 @@ function flushNextPrompt(paneId: string): void {
       cancelPromptQueue(paneId)
       return
     }
-    ptys.write(paneId, '\r')
+    if (inTheWay()) {
+      q.timer = setTimeout(submit, PROMPT_SUBMIT_MS)
+      return
+    }
+    typeInto(paneId, '\r')
     if (q.pending.length > 0) {
       q.timer = setTimeout(() => {
         q.timer = null
@@ -599,10 +651,24 @@ function flushNextPrompt(paneId: string): void {
     } else {
       promptQueues.delete(paneId)
     }
-  }, PROMPT_SUBMIT_MS)
+  }
+  q.timer = setTimeout(submit, PROMPT_SUBMIT_MS)
 }
 
-function enqueuePrompt(paneId: string, prompt: string, allowCustom: boolean): boolean {
+function typeInto(paneId: string, data: string): void {
+  typing = true
+  try {
+    ptys.write(paneId, data)
+  } finally {
+    typing = false
+  }
+}
+
+function enqueuePrompt(
+  paneId: string,
+  prompt: string,
+  { allowCustom = false, afterDialog = false }: PromptOptions = {}
+): boolean {
   if (kidsActive) return false
   const status = agents.status(paneId)
   const pid = ptys.pid(paneId)
@@ -628,7 +694,7 @@ function enqueuePrompt(paneId: string, prompt: string, allowCustom: boolean): bo
   } else if (allowCustom) {
     q.allowCustom = true
   }
-  q.pending.push(text)
+  q.pending.push({ text, afterDialog })
   flushNextPrompt(paneId)
   return true
 }
@@ -640,12 +706,12 @@ function enqueuePrompt(paneId: string, prompt: string, allowCustom: boolean): bo
  * abort if the pane exits, restarts, or enters kids mode.
  */
 function sendPrompt(paneId: string, prompt: string): boolean {
-  return enqueuePrompt(paneId, prompt, false)
+  return enqueuePrompt(paneId, prompt)
 }
 
 /** Delivers a team board update or steering directive to a bound team pane (including custom CLIs). */
 function deliverTeamPrompt(paneId: string, prompt: string): boolean {
-  return enqueuePrompt(paneId, prompt, true)
+  return enqueuePrompt(paneId, prompt, { allowCustom: true })
 }
 
 /** Asks the chrome of the terminal window to open a new agent session that starts with `prompt`. */
@@ -1175,6 +1241,7 @@ function setKids(active: boolean, from: CockpitWindow | null = null): void {
   updateFocus()
   // Run items, team deliveries, and deferred update offers wait while kids mode is on.
   if (!active) {
+    followUps.poke()
     runs?.poke()
     teams?.onPaneStatusChanged()
     if (!quitting) updates?.nudge()
@@ -1818,6 +1885,34 @@ function registerIpc(): void {
     const turn = turns.get(id)
     const range = await turns.range(id)
     return turn && !('error' in range) ? readTurnReview(turn, range) : null
+  })
+  ipcMain.handle(IPC.followUpsGet, (e, paneId: unknown): FollowUpQueue => {
+    if (!trusted(e) || typeof paneId !== 'string') throw new Error('untrusted sender')
+    return followUps.get(paneId)
+  })
+  ipcMain.handle(IPC.followUpsAdd, (e, paneId: unknown, text: unknown): FollowUpResult => {
+    if (!trusted(e) || typeof paneId !== 'string' || typeof text !== 'string') {
+      return { ok: false, error: 'untrusted sender' }
+    }
+    if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+    return followUps.add(paneId, text)
+  })
+  ipcMain.on(IPC.followUpsAct, (e, paneId: unknown, action: unknown, id: unknown) => {
+    if (!trusted(e) || kidsActive || typeof paneId !== 'string') return
+    if (!FOLLOW_UP_ACTIONS.includes(action as FollowUpAction)) return
+    switch (action as FollowUpAction) {
+      case 'remove':
+        if (typeof id === 'string') followUps.remove(paneId, id)
+        return
+      case 'sendNow':
+        if (typeof id === 'string') followUps.sendNow(paneId, id)
+        return
+      case 'resume':
+        followUps.resume(paneId)
+        return
+      case 'clear':
+        followUps.clear(paneId)
+    }
   })
   // A window of panels opens diff review panes in the window with terminals.
   ipcMain.on(IPC.reviewPane, (e, req: unknown) => {
@@ -2524,8 +2619,10 @@ async function startup(): Promise<void> {
     home: cockpitHome(),
     onStatus: (paneId, prev, next) => {
       turns?.statusChanged(paneId, prev, next)
+      followUps.statusChanged(paneId, prev, next)
     },
     onPrompt: (paneId, text) => turns?.prompted(paneId, text),
+    onFree: (paneId) => followUps.poke(paneId),
     onMaybeDone: (paneId) => turns?.maybeDone(paneId),
     onWentOn: (paneId) => turns?.wentOn(paneId),
     onChange: (paneId) => {
@@ -2534,7 +2631,11 @@ async function startup(): Promise<void> {
       teams?.onPaneStatusChanged(paneId)
       void branches.refresh([paneId])
     },
-    onActivity: (update) => broadcast(IPC.activityUpdate, update),
+    onActivity: (update) => {
+      broadcast(IPC.activityUpdate, update)
+      // A follow-up may be waiting for its background subagents.
+      if (update.agents) followUps.poke(update.paneId)
+    },
     runRequests: runRequests(runs),
     teamRequests: teamRequests(teams, (token) => agents.paneForToken(token)),
     reply: (paneId, data) => ptys.reply(paneId, data),
@@ -2636,7 +2737,7 @@ app.on('will-quit', () => {
   if (branchesTimer) clearInterval(branchesTimer)
   if (awakeBlocker !== null) powerSaveBlocker.stop(awakeBlocker)
   // A startup that failed partway leaves some of these unset.
-  const parts = [config, themes, images, system, widgets, agents, teams, updates] as (
+  const parts = [config, themes, images, system, widgets, agents, teams, updates, followUps] as (
     { close: () => void } | undefined
   )[]
   for (const part of parts) part?.close()

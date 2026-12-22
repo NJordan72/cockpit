@@ -6003,3 +6003,141 @@ img.kids-sprite {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ---- follow-ups ---- */
+
+.session-queue,
+.toolbar-queue {
+  flex: none;
+  color: var(--accent);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.toolbar-queue {
+  border: 1px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  border-radius: var(--radius);
+  background: none;
+  padding: 0 6px;
+}
+
+.toolbar-queue:hover {
+  background: var(--bg-hover);
+}
+
+.session-queue.paused,
+.toolbar-queue.paused {
+  color: var(--yellow);
+  border-color: color-mix(in srgb, var(--yellow) 50%, transparent);
+}
+
+.follow-up-dialog {
+  gap: 10px;
+  width: min(620px, 92vw);
+}
+
+.follow-up-targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 96px;
+  overflow-y: auto;
+}
+
+.follow-up-targets button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: none;
+  padding: 2px 8px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.follow-up-targets button.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--fg);
+}
+
+.follow-up-queue {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.follow-up-queue ol {
+  margin: 0;
+  max-height: 160px;
+  padding: 4px 6px;
+  overflow-y: auto;
+  counter-reset: follow-up;
+  color: var(--muted);
+  font-size: 12px;
+  list-style: none;
+}
+
+.follow-up-queue li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 0;
+  counter-increment: follow-up;
+  font-variant-numeric: tabular-nums;
+}
+
+.follow-up-queue li::before {
+  content: counter(follow-up) '.';
+  min-width: 16px;
+  text-align: right;
+}
+
+.follow-up-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.follow-up-queue button {
+  border: 0;
+  background: none;
+  padding: 0 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.follow-up-queue button:hover:not(:disabled) {
+  color: var(--fg);
+}
+
+.follow-up-queue button:disabled {
+  opacity: 0.5;
+}
+
+.follow-up-state {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  padding: 4px 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.follow-up-state.paused {
+  background: color-mix(in srgb, var(--yellow) 10%, transparent);
+  color: var(--fg);
+}
+
+.follow-up-state button {
+  color: var(--accent);
+}

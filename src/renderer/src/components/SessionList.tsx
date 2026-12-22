@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { MenuItem, PaneSession } from '@shared/ipc'
 import { taskAt, type TaskInfo } from '@shared/tasks'
+import { queueTooltip } from '../followUps/model'
 import {
   contextLimit,
   contextPressure,
@@ -26,6 +27,8 @@ interface Props {
   onCompact?: (paneId: string) => void
   /** Open a fresh pane in the same directory with the same preset. */
   onFreshPane?: (session: PaneSession) => void
+  /** Queue a prompt for an agent pane, or look at what's waiting for it. */
+  onFollowUp?: (paneId: string) => void
   /** Open (or focus) a split web pane beside a session at a detected local server URL. */
   onOpenPort: (paneId: string, url: string) => void
   /** Close a background run's pane. Missing in a window without terminals. */
@@ -57,6 +60,7 @@ export function SessionList({
   onSelect,
   onCompact,
   onFreshPane,
+  onFollowUp,
   onOpenPort,
   onDismiss,
   onApprove,
@@ -111,6 +115,7 @@ export function SessionList({
                 onSelect={onSelect}
                 onCompact={onCompact}
                 onFreshPane={onFreshPane}
+                onFollowUp={onFollowUp}
                 onOpenPort={onOpenPort}
                 onApprove={onApprove}
                 onDeny={onDeny}
@@ -132,6 +137,7 @@ export function SessionList({
                 onSelect={onSelect}
                 onCompact={onCompact}
                 onFreshPane={onFreshPane}
+                onFollowUp={onFollowUp}
                 onOpenPort={onOpenPort}
                 onDismiss={onDismiss}
                 onApprove={onApprove}
@@ -153,6 +159,7 @@ interface RowProps {
   onSelect: (paneId: string) => void
   onCompact?: (paneId: string) => void
   onFreshPane?: (session: PaneSession) => void
+  onFollowUp?: (paneId: string) => void
   onOpenPort: (paneId: string, url: string) => void
   /** Shown as a close button: a background run is dismissed, not opened. */
   onDismiss?: (paneId: string) => void
@@ -191,6 +198,7 @@ function SessionRow({
   onSelect,
   onCompact,
   onFreshPane,
+  onFollowUp,
   onOpenPort,
   onDismiss,
   onApprove,
@@ -253,6 +261,8 @@ function SessionRow({
   const canCompact = Boolean(onCompact && s.agent !== null && s.status !== 'exited')
   const elevated = pressure !== null && pressure.tone !== 'normal'
   const showCompactBtn = elevated && canCompact
+  const canFollowUp = Boolean(onFollowUp && s.agent !== null && s.status !== 'exited')
+  const queued = s.followUps ?? null
 
   const openMenu = (e: React.MouseEvent): void => {
     e.preventDefault()
@@ -262,6 +272,13 @@ function SessionRow({
       if (onApprove) items.push({ id: 'approve', label: 'Approve (Enter)' })
       if (onDeny) items.push({ id: 'deny', label: 'Deny (Esc)' })
       if (onReply) items.push({ id: 'reply', label: 'Quick reply…' })
+    }
+    if (canFollowUp || queued) {
+      items.push({ type: 'separator' })
+      items.push({
+        id: 'follow-up',
+        label: queued ? `Follow-ups (${String(queued.count)})…` : 'Follow up…'
+      })
     }
     if (canCompact || onFreshPane) {
       items.push({ type: 'separator' })
@@ -273,6 +290,7 @@ function SessionRow({
       else if (choice === 'approve') onApprove?.(s.id)
       else if (choice === 'deny') onDeny?.(s.id)
       else if (choice === 'reply') setReplying(true)
+      else if (choice === 'follow-up') onFollowUp?.(s.id)
       else if (choice === 'compact') onCompact?.(s.id)
       else if (choice === 'fresh') onFreshPane?.(s)
     })
@@ -308,8 +326,16 @@ function SessionRow({
           </span>
           <span className="session-meta">
             <span className={`session-status ${s.status}`}>{STATUS_LABEL[s.status]}</span>
-            {(pr !== null || pressure !== null) && (
+            {(pr !== null || pressure !== null || queued !== null) && (
               <span className="session-meta-row">
+                {queued && (
+                  <span
+                    className={`session-queue${queued.paused ? ' paused' : ''}`}
+                    title={queueTooltip(queued)}
+                  >
+                    {queued.paused ? '⏸' : '⇥'} {queued.count}
+                  </span>
+                )}
                 {pr && (
                   <span className={`task-pr ${prTone(pr)}`} title={pr.title}>
                     {prChip(pr)}
