@@ -3,7 +3,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'bun:test'
-import { readReviewDiff } from './review'
+import type { TurnInfo } from '@shared/turns'
+import { readReviewDiff, readTurnDiff, readTurnReview } from './review'
+import { openRepo, takeSnapshot } from './snapshots'
+import type { TurnRange } from './turns'
 
 describe('readReviewDiff', () => {
   it('reads branch commits since merge-base plus uncommitted, untracked, and binary files', async () => {
@@ -108,6 +111,76 @@ describe('readReviewDiff', () => {
       expect(byPath.get('日本語.ts')).toBe('modified')
       expect(byPath.get('🚀-launch.ts')).toBe('added')
       expect(byPath.get('🎉-new.txt')).toBe('untracked')
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+})
+
+describe('one turn', () => {
+  it('shows only what changed between its snapshots, and lets another agent read the same', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ck-review turn's-")))
+    const dir = path.join(root, 'repo')
+    const git = (...args: string[]): string =>
+      execFileSync('git', ['-C', dir, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], {
+        encoding: 'utf8'
+      })
+    const put = (name: string, text: string): void => fs.writeFileSync(path.join(dir, name), text)
+    try {
+      fs.mkdirSync(dir)
+      git('init', '-q', '-b', 'main')
+      put('a.txt', 'one\n')
+      git('add', '.')
+      git('commit', '-qm', 'init')
+      // From before the turn, so it isn't the turn's.
+      put('mine.txt', 'mine\n')
+
+      const repo = await openRepo(dir, path.join(root, 'store'))
+      if (!repo) throw new Error('not a repository')
+      const from = await takeSnapshot(repo)
+      put('a.txt', 'one\ntwo\n')
+      put('café.txt', 'new\n')
+      // A commit during the turn doesn't hide what it did.
+      git('add', 'a.txt')
+      git('commit', '-qm', 'two')
+      const to = await takeSnapshot(repo)
+      if (!from.ok || !to.ok) throw new Error('no snapshots')
+      const range: TurnRange = {
+        repo,
+        from: from.snapshot.tree,
+        to: to.snapshot.tree,
+        label: 'before the turn'
+      }
+
+      const r = await readTurnDiff(range)
+      if (!r.ok) throw new Error(r.error)
+      expect(r.diff).toMatchObject({
+        branch: 'main',
+        base: 'before the turn',
+        mergeBase: null,
+        totalAdded: 2,
+        totalRemoved: 0
+      })
+      expect(r.diff.files.map((f) => [f.path, f.status])).toEqual([
+        ['a.txt', 'modified'],
+        ['café.txt', 'added']
+      ])
+
+      const turn = { name: 'Codex', root: dir, prompt: 'add two' } as TurnInfo
+      expect(await readTurnReview(turn, range)).toContain('+two')
+      expect(await readTurnReview(turn, { ...range, to: range.from })).toBeNull()
+
+      // A long one goes as a command, which has to work in a shell without Cockpit's settings.
+      put('long.txt', 'x\n'.repeat(20_000))
+      const last = await takeSnapshot(repo)
+      if (!last.ok) throw new Error('no snapshot')
+      const prompt = await readTurnReview(turn, { ...range, to: last.snapshot.tree })
+      const command = /```sh\n(.*)\n```/.exec(prompt ?? '')?.[1] ?? ''
+      const out = execFileSync('sh', ['-c', command], { cwd: root, encoding: 'utf8' })
+      expect(out).toContain('+two')
+      expect(out).toContain('long.txt')
+      // Nothing of this reached the repository.
+      expect(git('count-objects', '-v')).toContain('count: 6\n')
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }

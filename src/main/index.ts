@@ -103,10 +103,12 @@ import {
   type RunView
 } from '@shared/runs'
 import { resolveTheme, type ResolvedTheme } from '@shared/theme'
+import { restoreLeftovers, restoreQuestion, type RestoreResult, type TurnInfo } from '@shared/turns'
 import { canOpenExternally, isWebUrl, WEB_PARTITION } from '@shared/web'
 import { hasAgentSession } from './agents/history'
 import { detectAgent } from './agents/launch'
 import { AgentMonitor } from './agents/monitor'
+import type { PaneDescription } from './agents/notifier'
 import { copyCommand, listSshHosts, remoteTarget } from './agents/remote'
 import { serveAssets } from './assets'
 import { BranchTracker } from './branches'
@@ -129,7 +131,7 @@ import { kidsCoverHtml, listCharacters } from './kids'
 import { buildKidsMenu, buildMenu, menuTemplate } from './menu'
 import { abbreviateHome, agyHome, claudeHome, cockpitHome, codexHome, expandHome } from './paths'
 import { actOnPr, checkLog, listPrs, readPr, readPrAct } from './prs'
-import { readReviewDiff } from './review'
+import { readReviewDiff, readTurnDiff, readTurnReview } from './review'
 import { PortTracker } from './ports'
 import { PtyManager } from './pty'
 import { runRequests, RunStore } from './runs'
@@ -138,6 +140,7 @@ import { SystemMonitor } from './system'
 import { defaultBranch, detectRepoSetup, mainCheckout, TaskStore, withSetup } from './tasks'
 import { isTeamAction, teamRequests, TeamStore } from './teams'
 import { ThemeStore } from './themes'
+import { Turns, type RestoreQuestion } from './turns'
 import { restartPrompt, signedWithDeveloperId, Updates } from './updater'
 import { TreeWatcher } from './watch'
 import { WidgetHost } from './widgets/host'
@@ -165,6 +168,7 @@ const ptys = new PtyManager({
     ports.clear(id)
     agents.killed(id)
     teams?.paneClosed(id)
+    turns?.removed(id)
   }
 })
 let config: ConfigStore
@@ -182,6 +186,8 @@ let tasksTimer: NodeJS.Timeout | null = null
 let runs: RunStore | null = null
 /** Null until startup makes it, since session changes can arrive before then. */
 let teams: TeamStore | null = null
+/** Null until startup makes it, since PTY events can arrive before then. */
+let turns: Turns | null = null
 /** Run and team notifications, kept so a click still reaches them. */
 const runNotices = new Set<Notification>()
 const branches = new BranchTracker(branchDir, () => sessionsChanged())
@@ -363,6 +369,22 @@ function findPaneNode(id: string): PaneNode | null {
 /** The background run a pane is part of, or null when its tab is in the tab bar. */
 function backgroundRun(paneId: string): BackgroundRun | null {
   return allTabs().tabs.find((t) => paneIds(t.root).includes(paneId))?.background ?? null
+}
+
+/** What notifications and turns call a pane, or null when it's gone. */
+function describePane(paneId: string): PaneDescription | null {
+  const tab = allTabs().tabs.find((t) => paneIds(t.root).includes(paneId))
+  const pane = findPaneNode(paneId)
+  if (!pane) return null
+  const preset = config.get().presets.find((p) => p.id === pane.presetId)
+  const run = tab?.background ?? null
+  const trimmedTab = tab?.name?.trim()
+  const tabName = run ? null : trimmedTab && trimmedTab.length > 0 ? trimmedTab : null
+  return {
+    name: run?.label ?? preset?.name ?? pane.presetId,
+    place: run?.input ?? (basename(pane.cwd) || pane.cwd),
+    tabName
+  }
 }
 
 /** The window a pane is in. */
@@ -799,6 +821,23 @@ async function removeTask(taskPath: string): Promise<boolean> {
     })
   }
   return r.ok
+}
+
+/** Asks before a checkout's files are put back to how they were before a turn. */
+async function confirmRestore(q: RestoreQuestion): Promise<boolean> {
+  const { message, detail } = restoreQuestion({
+    ...q,
+    when: new Date(q.turn.startedAt).toLocaleString()
+  })
+  const { response } = await showDialog({
+    type: 'warning',
+    message,
+    detail,
+    buttons: ['Put Files Back', 'Cancel'],
+    defaultId: 1,
+    cancelId: 1
+  })
+  return response === 0
 }
 
 /** Removes, after one question, every task whose pull request merged with nothing newer in it. */
@@ -1741,25 +1780,62 @@ function registerIpc(): void {
   })
   ipcMain.handle(
     IPC.reviewDiff,
-    (e, dir: unknown): Promise<ReviewDiffResult> | ReviewDiffResult => {
+    async (e, dir: unknown, turnId: unknown): Promise<ReviewDiffResult> => {
       if (!trusted(e) || typeof dir !== 'string' || !dir.trim() || dir.length > 4096) {
         return { ok: false, error: 'Invalid directory' }
       }
-      return readReviewDiff(dir)
+      if (typeof turnId !== 'string') return readReviewDiff(dir)
+      const range = turns ? await turns.range(turnId) : { error: 'Cockpit is still starting' }
+      return 'error' in range ? { ok: false, error: range.error } : readTurnDiff(range)
     }
   )
+  ipcMain.handle(IPC.turnsList, (e): TurnInfo[] => {
+    if (!trusted(e)) throw new Error('untrusted sender')
+    return turns?.list() ?? []
+  })
+  ipcMain.handle(IPC.turnsRestore, async (e, id: unknown): Promise<RestoreResult> => {
+    if (!trusted(e) || !turns || typeof id !== 'string') {
+      return { ok: false, error: 'No such turn' }
+    }
+    if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+    const r = await turns
+      .restore(id, confirmRestore)
+      .catch((err: unknown): RestoreResult => ({ ok: false, error: String(err) }))
+    if (!r.ok && !r.cancelled) {
+      void showDialog({
+        type: 'warning',
+        message: 'The files were not put back',
+        detail: r.error,
+        buttons: ['OK']
+      })
+    } else if (r.ok && r.failed.length > 0) {
+      void showDialog({ type: 'warning', ...restoreLeftovers(r.failed, r.files), buttons: ['OK'] })
+    }
+    return r
+  })
+  ipcMain.handle(IPC.turnsReview, async (e, id: unknown): Promise<string | null> => {
+    if (!trusted(e) || !turns || typeof id !== 'string') return null
+    const turn = turns.get(id)
+    const range = await turns.range(id)
+    return turn && !('error' in range) ? readTurnReview(turn, range) : null
+  })
   // A window of panels opens diff review panes in the window with terminals.
   ipcMain.on(IPC.reviewPane, (e, req: unknown) => {
     const target = terminalWindow()
     if (!trusted(e) || !target || typeof req !== 'object' || req === null) return
-    const { review, title, focusFile, where } = req as Record<string, unknown>
+    const { review, title, focusFile, where, keepFocus } = req as Record<string, unknown>
     if (!isReviewRef(review)) return
     raise(target)
     send(target, IPC.reviewPane, {
-      review: review.branch ? { dir: review.dir, branch: review.branch } : { dir: review.dir },
+      review: {
+        dir: review.dir,
+        ...(review.branch ? { branch: review.branch } : {}),
+        ...(review.turn ? { turn: review.turn } : {})
+      },
       ...(typeof title === 'string' ? { title: title.slice(0, 200) } : {}),
       ...(typeof focusFile === 'string' && focusFile.length < 1024 ? { focusFile } : {}),
-      where: where === 'row' ? 'row' : 'tab'
+      where: where === 'row' ? 'row' : 'tab',
+      ...(keepFocus === true ? { keepFocus: true } : {})
     })
   })
   ipcMain.handle(IPC.tasksList, (e): TaskInfo[] => {
@@ -2431,8 +2507,27 @@ async function startup(): Promise<void> {
     if (anyVisible()) refreshBranches()
   }, BRANCHES_POLL_MS)
 
+  turns = new Turns({
+    dir: join(cockpitHome(), 'turns'),
+    enabled: () => config.get().turns,
+    // A pane that just opened isn't in the saved layout yet, which is where these look first.
+    cwd: async (paneId) => (await paneCwd(paneId)) ?? agents.localCwd(paneId),
+    name: (paneId) => {
+      const pane = describePane(paneId)
+      return pane && (pane.tabName ?? pane.name)
+    },
+    onChange: (turn) => broadcast(IPC.turnsChanged, turn)
+  })
+  void turns.cleanUp()
+
   agents = new AgentMonitor({
     home: cockpitHome(),
+    onStatus: (paneId, prev, next) => {
+      turns?.statusChanged(paneId, prev, next)
+    },
+    onPrompt: (paneId, text) => turns?.prompted(paneId, text),
+    onMaybeDone: (paneId) => turns?.maybeDone(paneId),
+    onWentOn: (paneId) => turns?.wentOn(paneId),
     onChange: (paneId) => {
       persistSessionId(paneId)
       sessionsChanged()
@@ -2450,20 +2545,7 @@ async function startup(): Promise<void> {
     // No notifications over kids mode; the tab badges have them afterwards.
     // A background run is out of sight even while Cockpit is focused.
     inView: (paneId) => kidsActive || (anyFocused() && !backgroundRun(paneId)),
-    describe: (paneId) => {
-      const tab = allTabs().tabs.find((t) => paneIds(t.root).includes(paneId))
-      const pane = findPaneNode(paneId)
-      if (!pane) return null
-      const preset = config.get().presets.find((p) => p.id === pane.presetId)
-      const run = tab?.background ?? null
-      const trimmedTab = tab?.name?.trim()
-      const tabName = run ? null : trimmedTab && trimmedTab.length > 0 ? trimmedTab : null
-      return {
-        name: run?.label ?? preset?.name ?? pane.presetId,
-        place: run?.input ?? (basename(pane.cwd) || pane.cwd),
-        tabName
-      }
-    },
+    describe: describePane,
     onClick: revealPane,
     onFailed: (error) => {
       // Without notifications, a bounce is the next best way to say so.

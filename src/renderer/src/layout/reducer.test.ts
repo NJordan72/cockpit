@@ -51,6 +51,15 @@ describe('layoutReducer', () => {
     expect(allPanes(tab?.root ?? pane('x')).map((p) => p.id)).toEqual(['left', 'right'])
   })
 
+  it('splits without moving the focus when asked', () => {
+    const l = run([
+      { type: 'newTab', pane: pane('a') },
+      { type: 'split', paneId: 'a', direction: 'row', pane: pane('b'), keepFocus: true }
+    ])
+    expect(l.tabs[0]?.activePaneId).toBe('a')
+    expect(allPanes(l.tabs[0]?.root ?? pane('x')).map((p) => p.id)).toEqual(['a', 'b'])
+  })
+
   it('closing the focused pane focuses its neighbour', () => {
     const l = run([
       { type: 'newTab', pane: pane('a') },
@@ -417,5 +426,29 @@ describe('background runs', () => {
     expect(l.tabs[0]?.color).toBe('cyan')
     l = layoutReducer(l, { type: 'setTeamBoardTitle', paneId: 'b1', title: 'Updated OAuth' })
     expect(findPane(l.tabs[0]?.root ?? board, 'b1')?.title).toBe('Updated OAuth')
+  })
+})
+
+describe('review panes', () => {
+  const review = { ...pane('r'), review: { dir: '~/dev/app', branch: 'main' } }
+  const shown = (l: Layout): unknown => findPane(l.tabs[0]?.root ?? pane('x'), 'r')?.review
+
+  it('switches between the whole branch and one turn, and keeps the turn when the branch is read', () => {
+    const one = run([
+      { type: 'newTab', pane: review },
+      { type: 'setReviewTurn', paneId: 'r', turn: 't1' }
+    ])
+    expect(shown(one)).toEqual({ dir: '~/dev/app', branch: 'main', turn: 't1' })
+    const read = layoutReducer(one, {
+      type: 'setReviewTitle',
+      paneId: 'r',
+      title: 'fix',
+      branch: 'fix'
+    })
+    expect(shown(read)).toEqual({ dir: '~/dev/app', branch: 'fix', turn: 't1' })
+    const back = layoutReducer(read, { type: 'setReviewTurn', paneId: 'r', turn: null })
+    expect(shown(back)).toEqual({ dir: '~/dev/app', branch: 'fix' })
+    // Nothing to change keeps the same layout, so nothing is saved or drawn again.
+    expect(layoutReducer(back, { type: 'setReviewTurn', paneId: 'r', turn: null })).toBe(back)
   })
 })

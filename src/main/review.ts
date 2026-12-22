@@ -9,8 +9,12 @@ import {
   type DiffFile,
   type ReviewDiffResult
 } from '@shared/review'
+import { turnReviewPrompt, type TurnInfo } from '@shared/turns'
+import { shQuote } from './agents/launch'
 import { runGit, type GitRun } from './git'
 import { abbreviateHome, expandHome } from './paths'
+import { currentBranch } from './snapshots'
+import type { TurnRange } from './turns'
 
 const GIT_MS = 15_000
 const MAX_DIFF_BUFFER = 16 * 1024 * 1024
@@ -266,4 +270,56 @@ export async function readReviewDiff(dir: string): Promise<ReviewDiffResult> {
       fetchedAt: Date.now()
     }
   }
+}
+
+const rangeDiff = (range: TurnRange): Promise<GitRun> =>
+  runGit(
+    range.repo.root,
+    [
+      '-c',
+      'core.quotePath=false',
+      'diff',
+      '--no-ext-diff',
+      '--no-color',
+      '-M',
+      '--unified=3',
+      range.from,
+      range.to
+    ],
+    { timeoutMs: GIT_MS, maxBuffer: MAX_DIFF_BUFFER, env: range.repo.env }
+  )
+
+/** The review diff for one agent turn: between the files as it started and as it ended. */
+export async function readTurnDiff(range: TurnRange): Promise<ReviewDiffResult> {
+  const [r, branch] = await Promise.all([rangeDiff(range), currentBranch(range.repo)])
+  if (r.code !== 0 && !r.stdout) {
+    const first = r.stderr.trim().split('\n')[0]
+    return { ok: false, error: first && first.length > 0 ? first : 'git diff failed' }
+  }
+  const { files, truncated } = parseUnifiedDiff(r.stdout)
+  files.sort((a, b) => a.path.localeCompare(b.path))
+  return {
+    ok: true,
+    diff: {
+      root: abbreviateHome(range.repo.root),
+      branch,
+      base: range.label,
+      mergeBase: null,
+      files,
+      totalAdded: files.reduce((n, f) => n + f.added, 0),
+      totalRemoved: files.reduce((n, f) => n + f.removed, 0),
+      truncated: truncated || r.code !== 0,
+      fetchedAt: Date.now()
+    }
+  }
+}
+
+/** A prompt that asks another agent to review a turn, or null when it changed nothing readable. */
+export async function readTurnReview(turn: TurnInfo, range: TurnRange): Promise<string | null> {
+  const r = await rangeDiff(range)
+  if (r.code !== 0 || !r.stdout.trim()) return null
+  const { root, env } = range.repo
+  // Any shell can read the snapshots with Cockpit's store beside the repository's objects.
+  const command = `GIT_ALTERNATE_OBJECT_DIRECTORIES=${shQuote(env.GIT_OBJECT_DIRECTORY ?? '')} git -C ${shQuote(root)} diff ${range.from} ${range.to}`
+  return turnReviewPrompt(turn, r.stdout, command)
 }

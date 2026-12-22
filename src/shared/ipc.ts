@@ -43,6 +43,7 @@ import type {
   TeamView
 } from './teams'
 import type { ThemeDefinition } from './theme'
+import type { RestoreResult, TurnInfo } from './turns'
 import type {
   PaneLabel,
   SecretPrompt,
@@ -112,6 +113,10 @@ export const IPC = {
   prsPane: 'prs:pane',
   reviewDiff: 'review:diff',
   reviewPane: 'review:pane',
+  turnsList: 'turns:list',
+  turnsChanged: 'turns:changed',
+  turnsRestore: 'turns:restore',
+  turnsReview: 'turns:review',
   tasksList: 'tasks:list',
   tasksChanged: 'tasks:changed',
   tasksRefresh: 'tasks:refresh',
@@ -250,6 +255,8 @@ export interface ReviewPaneRequest {
   focusFile?: string
   /** A new tab, or split beside the focused pane. */
   where: 'tab' | 'row'
+  /** Leave the focused pane as it is when the review shows beside it. */
+  keepFocus?: boolean
 }
 
 /** A local dev-server web pane to open beside a terminal pane. */
@@ -491,6 +498,16 @@ export interface CockpitApi {
     /** Inspect a repo for untracked .env* files and lockfiles to suggest worktree setup. */
     detectSetup(repo: string): Promise<RepoSetupSuggestion | null>
   }
+  turns: {
+    /** Every turn since Cockpit started, in any pane, oldest first. */
+    list(): Promise<TurnInfo[]>
+    /** A turn started, or something about it changed. */
+    onChange(cb: (turn: TurnInfo) => void): () => void
+    /** Puts the checkout's files back to how they were before a turn, after asking. */
+    restore(id: string): Promise<RestoreResult>
+    /** A prompt that asks another agent to review a turn's changes, or null when there are none. */
+    reviewPrompt(id: string): Promise<string | null>
+  }
   runs: {
     /** Every confirmed run, newest first, with its items' states. */
     list(): Promise<RunView[]>
@@ -547,8 +564,11 @@ export interface CockpitApi {
     onOpenPane(cb: (req: PrPaneRequest) => void): () => void
   }
   review: {
-    /** Unified diff of changes since merge-base with the remote default branch, plus uncommitted/untracked files. */
-    diff(dir: string): Promise<ReviewDiffResult>
+    /**
+     * Unified diff of changes since merge-base with the remote default branch, plus
+     * uncommitted/untracked files. With `turn`, only what that agent turn changed.
+     */
+    diff(dir: string, turn?: string): Promise<ReviewDiffResult>
     /** Opens a diff review pane in the window with terminals the user last worked in. */
     openPane(req: ReviewPaneRequest): void
     /** Another window asked this one to open a diff review pane. */

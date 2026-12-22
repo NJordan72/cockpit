@@ -106,6 +106,8 @@ import { useTasks } from './tasks/useTasks'
 import { TeamDialog } from './teams/TeamDialog'
 import { TeamsPanel } from './teams/TeamsPanel'
 import { useTeams } from './teams/useTeams'
+import type { TurnActions } from './turns/TurnsView'
+import { useTurns } from './turns/useTurns'
 import { setWidgetTheme, startWidgetHost } from './widgets/host'
 import { WidgetFrame } from './widgets/WidgetFrame'
 
@@ -212,6 +214,7 @@ export function App(): React.JSX.Element {
   const tasks = useTasks()
   const runs = useRuns()
   const teams = useTeams()
+  const turns = useTurns()
   /** Submitted runs waiting for the user, each with the repository the dialog suggests; the first is shown. */
   const [runDrafts, setRunDrafts] = useState<{ draft: RunDraft; repo: string }[]>([])
   const loaded = useRef(false)
@@ -1264,11 +1267,13 @@ export function App(): React.JSX.Element {
       }
       const open = findReviewPane(layoutRef.current.tabs, req.review.dir)
       if (open) {
+        dispatch({ type: 'setReviewTurn', paneId: open.paneId, turn: req.review.turn ?? null })
         const focusFile = req.focusFile
         if (focusFile) {
           setReviewFocusFiles((prev) => ({ ...prev, [open.paneId]: focusFile }))
         }
-        revealPane(open.paneId)
+        const showing = open.tabId === layoutRef.current.activeTabId
+        if (!req.keepFocus || !showing) revealPane(open.paneId)
         return
       }
       setPicker(null)
@@ -1280,7 +1285,13 @@ export function App(): React.JSX.Element {
       }
       const tab = activeTab(layoutRef.current)
       if (req.where === 'row' && tab) {
-        dispatch({ type: 'split', paneId: tab.activePaneId, direction: 'row', pane })
+        dispatch({
+          type: 'split',
+          paneId: tab.activePaneId,
+          direction: 'row',
+          pane,
+          keepFocus: req.keepFocus
+        })
       } else dispatch({ type: 'newTab', pane })
     },
     [api, terminals, revealPane]
@@ -1492,6 +1503,31 @@ export function App(): React.JSX.Element {
     },
     [api, terminals]
   )
+
+  const turnActions = useMemo<TurnActions>(
+    () => ({
+      onReview: (turn) =>
+        openReview({
+          review: {
+            dir: turn.root,
+            turn: turn.id,
+            ...(turn.branch ? { branch: turn.branch } : {})
+          },
+          ...(turn.branch ? { title: turn.branch } : {}),
+          where: 'row',
+          // The Turns list follows the focused pane, so moving the focus would take it away.
+          keepFocus: true
+        }),
+      onHandOff: handOffAgent
+    }),
+    [openReview, handOffAgent]
+  )
+
+  /** The turn a review pane on screen shows, which the Turns list marks. */
+  const shownTurn = useMemo(() => {
+    const tab = activeTab(layout)
+    return (tab && allPanes(tab.root).find((p) => p.review?.turn)?.review?.turn) ?? null
+  }, [layout])
 
   const agentHandoffEnv = useMemo<AgentHandoffEnv>(
     () => ({ presets: config?.presets ?? [], sessions, handOff: handOffAgent }),
@@ -1831,6 +1867,13 @@ export function App(): React.JSX.Element {
               openReview({ review: { dir }, ...(focusFile ? { focusFile } : {}), where: 'row' })
             }
             onPrompt={runItemPrompt}
+            turns={turns}
+            turnsEnabled={config.turns}
+            turnActions={turnActions}
+            shownTurn={shownTurn}
+            presets={config.presets}
+            sessions={sessions}
+            canSplit={terminals && layout.tabs.some((t) => findPane(t.root, focused.id) !== null)}
           />
         ) : null
       case 'prs':
@@ -1985,6 +2028,7 @@ export function App(): React.JSX.Element {
                             theme={terminalTheme}
                             labels={labels}
                             reviewFocusFiles={reviewFocusFiles}
+                            turns={turns}
                             teams={teams}
                             onRevealPane={revealPane}
                             onReopenTeamMember={reopenTeamMember}

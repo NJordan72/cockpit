@@ -4647,14 +4647,21 @@ img.kids-sprite {
 }
 
 .review-dir {
+  flex: 0 1 auto;
+  min-width: min(12em, 60%);
   font-family: var(--font-mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+/* In a narrow pane this gives way first. */
 .review-hint {
-  flex: none;
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .review-banner {
@@ -5924,4 +5931,75 @@ img.kids-sprite {
   max-height: 140px;
   resize: vertical;
   font-size: 13px;
+}
+
+/* ---- turns (the Activity panel's tab, and a review pane showing one) ---- */
+
+.turn-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  width: 100%;
+  border: 0;
+  background: none;
+  padding: 4px 10px;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+}
+
+.turn-row:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.turn-row.shown {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+
+.turn-row.unchanged,
+.turn-row:disabled {
+  color: var(--muted);
+}
+
+.turn-row .status-dot,
+.turn-mark {
+  flex: none;
+  align-self: baseline;
+}
+
+.turn-mark {
+  width: 8px;
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.turn-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.turn-prompt,
+.turn-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.turn-meta,
+.turn-files {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.review-pane .review-scope {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

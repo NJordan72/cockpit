@@ -490,6 +490,8 @@ export interface CockpitConfig {
   quickCommands: QuickCommand[]
   /** Setup for each repository's new task worktrees, by its main checkout ("~/dev/cockpit"). */
   tasks: TaskSettings
+  /** Keep a snapshot of a checkout's files before and after each agent turn (see turns.ts). */
+  turns: boolean
   /** The first one is the main window: it reopens when the Dock icon is clicked. */
   windows: WindowState[]
 }
@@ -614,6 +616,7 @@ export function defaultConfig(): CockpitConfig {
     itemActions: defaultItemActions(),
     quickCommands: [],
     tasks: {},
+    turns: true,
     windows: [defaultWindow()]
   }
 }
@@ -1066,6 +1069,7 @@ export function migrateConfig(raw: unknown): CockpitConfig {
     itemActions: readItemActions(raw.itemActions, raw.prActions),
     quickCommands: readQuickCommands(raw.quickCommands),
     tasks: readTaskSettings(raw.tasks),
+    turns: typeof raw.turns === 'boolean' ? raw.turns : def.turns,
     windows: readWindows(raw, appearance, new Set(presets.map((p) => p.id)))
   }
 }
@@ -1082,6 +1086,7 @@ export interface SettingsPatch {
   quickCommands?: QuickCommand[]
   itemActions?: ItemActions
   tasks?: TaskSettings
+  turns?: boolean
   keybindings?: Partial<Keybindings>
 }
 
@@ -1100,6 +1105,7 @@ export function applySettingsPatch(current: CockpitConfig, patch: unknown): Cock
   if ('quickCommands' in patch) next.quickCommands = patch.quickCommands
   if ('itemActions' in patch) next.itemActions = patch.itemActions
   if ('tasks' in patch) next.tasks = patch.tasks
+  if ('turns' in patch) next.turns = patch.turns
   if (isObj(patch.keybindings)) {
     next.keybindings = { ...current.keybindings, ...patch.keybindings }
   }

@@ -464,6 +464,11 @@ export class AgentMonitor {
     return this.watchers.get(paneId)?.terminal === 'busy' ? 'Waiting for the agent to finish' : null
   }
 
+  /** The directory a pane on this machine works in, as last reported; null for a remote pane. */
+  localCwd(paneId: string): string | null {
+    return this.remote.has(paneId) ? null : this.activity.cwd(paneId)
+  }
+
   /** Returns the live pane id that owns `token` (`COCKPIT_SESSION_ID`), or null. */
   paneForToken(token: string): string | null {
     return this.tracker.paneFor(token)

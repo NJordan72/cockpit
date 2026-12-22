@@ -137,6 +137,7 @@ export interface SettingsDraft {
   fontSize: string
   scrollback: string
   copyOnSelect: boolean
+  turns: boolean
   presets: PresetDraft[]
   quickCommands: QuickDraft[]
   itemActions: ItemActionsDraft
@@ -221,6 +222,7 @@ export function configToDraft(
     fontSize: String(config.terminal.fontSize),
     scrollback: String(config.terminal.scrollback),
     copyOnSelect: config.terminal.copyOnSelect,
+    turns: config.turns,
     presets: toPresetDrafts(config.presets, makeUid),
     quickCommands: toQuickDrafts(config.quickCommands, makeUid),
     itemActions: toItemActionsDraft(config.itemActions, makeUid),
@@ -252,6 +254,7 @@ export function draftToSettingsPatch(draft: SettingsDraft): SettingsPatch {
       scrollback: Number(draft.scrollback),
       copyOnSelect: draft.copyOnSelect
     },
+    turns: draft.turns,
     presets: draft.presets.map((p) => {
       const out: Preset = { id: p.id.trim(), name: p.name.trim(), cwd: p.cwd.trim() || '~' }
       if (p.command.trim()) out.command = p.command.trim()
@@ -340,6 +343,7 @@ export function serializeDraftForDirtyCheck(draft: SettingsDraft): string {
     fontSize: draft.fontSize.trim(),
     scrollback: draft.scrollback.trim(),
     copyOnSelect: draft.copyOnSelect,
+    turns: draft.turns,
     presets: draft.presets.map((p) => ({
       id: p.id.trim(),
       name: p.name.trim(),

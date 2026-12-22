@@ -8,13 +8,15 @@ import {
   type PaneActivity,
   type SubagentRun
 } from '@shared/activity'
-import { ACTIVITY_TABS, type ActivityTab } from '@shared/config'
+import { ACTIVITY_TABS, type ActivityTab, type Preset } from '@shared/config'
 import type { PaneSession } from '@shared/ipc'
 import { fileFields, type ItemAction } from '@shared/itemActions'
+import { turnsIn, type TurnInfo } from '@shared/turns'
 import { actionMenu, type ActionMenu, type PromptRequest } from '../itemActions'
 import { notifyReviewFocus } from '../review/model'
 import { formatAgo } from '../sessions'
 import { terminals } from '../terminal/registry'
+import { TurnsView, type TurnActions } from '../turns/TurnsView'
 import { webPanes } from '../web/registry'
 import {
   filterLog,
@@ -56,10 +58,22 @@ interface Props {
   /** Open the diff review pane for a directory, optionally scrolling to a file. */
   onReview: (dir: string, focusFile?: string) => void
   onPrompt: (req: PromptRequest) => void
+  /** Every agent turn, in any checkout. */
+  turns: readonly TurnInfo[]
+  /** config.json's `turns`. */
+  turnsEnabled: boolean
+  turnActions: TurnActions
+  /** The turn a review pane on screen shows. */
+  shownTurn: string | null
+  presets: readonly Preset[]
+  sessions: readonly PaneSession[]
+  /** The focused pane is in this window, so a split can open beside it. */
+  canSplit: boolean
 }
 
 const TAB_LABEL: Record<ActivityTab, string> = {
   log: 'Log',
+  turns: 'Turns',
   files: 'Files',
   agents: 'Agents',
   git: 'Git'
@@ -85,7 +99,14 @@ export function ActivityPanel({
   onShowPlan,
   fileActions,
   onReview,
-  onPrompt
+  onPrompt,
+  turns,
+  turnsEnabled,
+  turnActions,
+  shownTurn,
+  presets,
+  sessions,
+  canSplit
 }: Props): React.JSX.Element {
   const activity = usePaneActivity(session.id)
   const [logFilter, setLogFilter] = useState<LogFilter>({ events: true, tools: true })
@@ -94,6 +115,7 @@ export function ActivityPanel({
   const edits = activity?.files.reduce((n, f) => n + f.edits, 0) ?? 0
   const git = useGit(session.id, visible, `${String(loggedCount(activity))}:${String(edits)}`)
   const open = !settings.collapsed
+  const turnsHere = useMemo(() => turnsIn(turns, git?.root), [turns, git?.root])
   const running = activity?.agents.some((a) => a.status === 'running') ?? false
 
   const openReview = useCallback(
@@ -106,6 +128,7 @@ export function ActivityPanel({
 
   const counts: Record<ActivityTab, string> = {
     log: String(loggedCount(activity)),
+    turns: String(turnsHere.length),
     files: String(activity?.files.length ?? 0),
     agents: String(activity?.agents.length ?? 0),
     git: git === undefined ? '·' : git === null ? '–' : String(git.changed)
@@ -160,6 +183,18 @@ export function ActivityPanel({
             onSavePrompt={onSavePrompt}
             onRunCommand={onRunCommand}
             onShowPlan={onShowPlan}
+          />
+        ) : settings.tab === 'turns' ? (
+          <TurnsView
+            session={session}
+            git={git}
+            turns={turnsHere}
+            enabled={turnsEnabled}
+            shown={shownTurn}
+            presets={presets}
+            sessions={sessions}
+            canSplit={canSplit}
+            {...turnActions}
           />
         ) : settings.tab === 'files' ? (
           <FilesView

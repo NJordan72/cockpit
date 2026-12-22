@@ -632,6 +632,16 @@ describe('migrateConfig: tasks (version 5)', () => {
     expect(c.tasks).toEqual({ '~/dev/app': { setup: 'bun install', copy: ['.env'] } })
     expect(migrateConfig({}).tasks).toEqual({})
   })
+
+  it('keeps turns unless they were turned off', () => {
+    expect(migrateConfig({ version: 5 }).turns).toBe(true)
+    expect(migrateConfig({ version: 5, turns: false }).turns).toBe(false)
+    expect(migrateConfig({ version: 5, turns: 'no' }).turns).toBe(true)
+    expect(applySettingsPatch(defaultConfig(), { turns: false }).turns).toBe(false)
+    expect(applySettingsPatch({ ...defaultConfig(), turns: false }, { editor: 'zed' }).turns).toBe(
+      false
+    )
+  })
 })
 
 describe('readSidebar (version 2)', () => {

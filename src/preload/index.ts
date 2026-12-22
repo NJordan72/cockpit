@@ -22,6 +22,7 @@ import type { RunDraft, RunView } from '@shared/runs'
 import type { TaskDraft, TaskInfo } from '@shared/tasks'
 import type { TeamBoardPaneRequest, TeamView } from '@shared/teams'
 import type { ThemeDefinition } from '@shared/theme'
+import type { TurnInfo } from '@shared/turns'
 import type { SecretPrompt, WidgetEventTopic, WidgetInfo } from '@shared/widgets'
 
 // One IPC listener per channel, fanned out by PTY id, so panes don't each add
@@ -87,6 +88,7 @@ const onTeamOpenMember: Subscribe<[TeamOpenMemberRequest]> = channel(IPC.teamsOp
 const onPrPane: Subscribe<[PrPaneRequest]> = channel(IPC.prsPane)
 const onReviewPane: Subscribe<[ReviewPaneRequest]> = channel(IPC.reviewPane)
 const onWebOpenPane: Subscribe<[WebPaneRequest]> = channel(IPC.webOpenPane)
+const onTurnChanged: Subscribe<[TurnInfo]> = channel(IPC.turnsChanged)
 
 function subscribe<T>(map: Map<string, Set<T>>, id: string, cb: T): () => void {
   let set = map.get(id)
@@ -188,6 +190,12 @@ const api: CockpitApi = {
     onDraft: onTaskDraft,
     detectSetup: (repo) => ipcRenderer.invoke(IPC.tasksDetectSetup, repo)
   },
+  turns: {
+    list: () => ipcRenderer.invoke(IPC.turnsList),
+    onChange: onTurnChanged,
+    restore: (id) => ipcRenderer.invoke(IPC.turnsRestore, id),
+    reviewPrompt: (id) => ipcRenderer.invoke(IPC.turnsReview, id)
+  },
   runs: {
     list: () => ipcRenderer.invoke(IPC.runsList),
     onChange: onRunsChanged,
@@ -221,7 +229,7 @@ const api: CockpitApi = {
     onOpenPane: onPrPane
   },
   review: {
-    diff: (dir) => ipcRenderer.invoke(IPC.reviewDiff, dir),
+    diff: (dir, turn) => ipcRenderer.invoke(IPC.reviewDiff, dir, turn),
     openPane: (req) => ipcRenderer.send(IPC.reviewPane, req),
     onOpenPane: onReviewPane
   },

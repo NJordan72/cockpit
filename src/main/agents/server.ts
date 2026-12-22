@@ -60,7 +60,8 @@ export function socketPath(home: string, pid = process.pid): string {
   return Buffer.byteLength(preferred) <= MAX_SOCKET_PATH ? preferred : path.join(os.tmpdir(), name)
 }
 
-function alive(pid: number): boolean {
+/** Whether a process with this id is running. */
+export function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0)
     return true
@@ -80,7 +81,8 @@ function removeStale(dir: string): void {
   }
   for (const name of names) {
     const pid = Number(SOCKET_RE.exec(name)?.[1])
-    if (pid && pid !== process.pid && !alive(pid)) fs.rmSync(path.join(dir, name), { force: true })
+    if (pid && pid !== process.pid && !processAlive(pid))
+      fs.rmSync(path.join(dir, name), { force: true })
   }
 }
 

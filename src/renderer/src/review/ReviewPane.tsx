@@ -11,10 +11,12 @@ import {
   type ReviewDiff,
   type ReviewRef
 } from '@shared/review'
+import { turnLabel, type TurnInfo } from '@shared/turns'
 import { splitPath } from '../activity/model'
 import { PrPaneContext } from '../prs/context'
 import type { HandOffTarget } from '../prs/model'
 import { terminalFinders } from '../terminal/registry'
+import { reviewScopes, turnTime } from '../turns/model'
 import { webPanes } from '../web/registry'
 import {
   buildLineExcerpt,
@@ -51,6 +53,8 @@ const STATUS_LETTER: Record<DiffFileStatus, string> = {
 const NOT_SENT = "That pane isn't running an agent any more, so nothing was sent"
 
 interface LineSelection {
+  /** What the pane showed when the line was picked (see `scope`). */
+  scope: string
   file: string
   hunkIndex: number
   anchorIdx: number
@@ -70,9 +74,16 @@ interface Props {
   visible: boolean
   /** Optional repo-relative file path to scroll into view. */
   focusFile?: string | null
+  /** Agent turns, for showing one of this checkout's on its own. */
+  turns?: readonly TurnInfo[]
+  /** Show one turn, or the whole branch with null. */
+  onTurn?: (turn: string | null) => void
   onFocus: () => void
   onTitle: (title: string, branch?: string) => void
 }
+
+const NO_COMMENTS: ReviewComment[] = []
+const NO_TURNS: readonly TurnInfo[] = []
 
 const newCommentId = (): string => `rc-${crypto.randomUUID().slice(0, 8)}`
 
@@ -80,29 +91,37 @@ const inside = (cwd: string, dir: string): boolean => cwd === dir || cwd.startsW
 
 /**
  * Diff review pane: shows changes since merge-base with the remote's default
- * branch plus uncommitted/untracked files, lets the user click lines (or
- * Shift-click a range) to draft comments, and sends all comments to the task's
- * agent as one prompt.
+ * branch plus uncommitted/untracked files, or only what one agent turn
+ * changed. Clicking lines (or Shift-clicking a range) drafts comments, which
+ * go to the task's agent as one prompt. Line numbers mean something else in
+ * each view, so each keeps comments of its own.
  */
 export function ReviewPane({
   pane,
   focused,
   visible,
   focusFile,
+  turns = NO_TURNS,
+  onTurn,
   onFocus,
   onTitle
 }: Props): React.JSX.Element {
   const api = window.cockpit
   const env = useContext(PrPaneContext)
   const { id } = pane
-  const { dir } = pane.review
+  const { dir, turn: turnId } = pane.review
+  /** What the pane shows: a turn's id, or '' for the whole branch. */
+  const scope = turnId ?? ''
+  const turn = useMemo(() => turns.find((t) => t.id === turnId) ?? null, [turns, turnId])
   const rootRef = useRef<HTMLDivElement>(null)
   const fileRefs = useRef<Map<string, HTMLElement>>(new Map())
   const hunkRefs = useRef<Map<string, HTMLElement>>(new Map())
   const filterInputRef = useRef<HTMLInputElement>(null)
 
-  const [diff, setDiff] = useState<ReviewDiff | null>(null)
-  const [readError, setReadError] = useState<string | null>(null)
+  const [loaded, setLoaded] = useState<{ scope: string; diff: ReviewDiff } | null>(null)
+  const diff = loaded?.scope === scope ? loaded.diff : null
+  const [failed, setFailed] = useState<{ scope: string; error: string } | null>(null)
+  const readError = failed?.scope === scope ? failed.error : null
   const [loading, setLoading] = useState(false)
   const [paneWidth, setPaneWidth] = useState(0)
   /** Manual sidebar toggle override; null follows pane width automatically. */
@@ -114,10 +133,18 @@ export function ReviewPane({
   const [busFocusReq, setBusFocusReq] = useState<{ file: string; seq: number } | null>(null)
   /** User's explicit collapse overrides by file path. */
   const [collapsed, setCollapsed] = useState<ReadonlyMap<string, boolean>>(new Map())
-  /** Draft comments collected in this pane. */
-  const [comments, setComments] = useState<ReviewComment[]>([])
+  /** Draft comments collected in this pane, by what it showed at the time. */
+  const [drafts, setDrafts] = useState<ReadonlyMap<string, ReviewComment[]>>(new Map())
+  const comments = useMemo(() => drafts.get(scope) ?? NO_COMMENTS, [drafts, scope])
+  const setComments = useCallback(
+    (fn: (prev: ReviewComment[]) => ReviewComment[]) => {
+      setDrafts((prev) => new Map(prev).set(scope, fn(prev.get(scope) ?? [])))
+    },
+    [scope]
+  )
   /** Currently open inline comment composer selection. */
-  const [selection, setSelection] = useState<LineSelection | null>(null)
+  const [picked, setSelection] = useState<LineSelection | null>(null)
+  const selection = picked?.scope === scope ? picked : null
   const [draftBody, setDraftBody] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editBody, setEditBody] = useState('')
@@ -139,11 +166,11 @@ export function ReviewPane({
   useEffect(() => {
     lastDiffRef.current = null
     lastFingerprintRef.current = null
-  }, [dir])
+  }, [dir, scope])
 
   const load = useCallback(() => {
     const n = ++reads.current
-    return api.review.diff(dir).then((r) => {
+    return api.review.diff(dir, turnId).then((r) => {
       if (n !== reads.current) return
       if (r.ok) {
         const fp = reviewDiffFingerprint(r.diff)
@@ -152,16 +179,16 @@ export function ReviewPane({
         if (!unchanged) {
           lastFingerprintRef.current = fp
           lastDiffRef.current = r.diff
-          setDiff(r.diff)
+          setLoaded({ scope, diff: r.diff })
           const label = r.diff.branch ?? dir.split('/').filter(Boolean).pop() ?? dir
           titleRef.current(label, r.diff.branch ?? undefined)
         }
-        setReadError((prev) => (prev === null ? prev : null))
+        setFailed((prev) => (prev === null ? prev : null))
       } else {
-        setReadError(r.error)
+        setFailed({ scope, error: r.error })
       }
     })
-  }, [api, dir])
+  }, [api, dir, turnId, scope])
 
   const refresh = useCallback((): void => {
     setLoading(true)
@@ -170,17 +197,21 @@ export function ReviewPane({
     })
   }, [load])
 
+  // A turn that has ended doesn't change any more.
+  const settled = turn !== null && turn.endedAt !== null && turn.stat !== null
+
   // Refresh when visible and on a short interval while visible.
   useEffect(() => {
     if (!visible) return
     void load()
+    if (settled) return
     const timer = setInterval(() => {
       if (!document.hidden) void load()
     }, REFRESH_MS)
     return () => {
       clearInterval(timer)
     }
-  }, [visible, load])
+  }, [visible, load, settled])
 
   // Refresh when any session in this directory changes state (e.g. agent finishes editing).
   const dirSessionKey = useMemo(
@@ -327,7 +358,10 @@ export function ReviewPane({
         return
       }
       const sent = new Set(commentIds)
-      setComments((prev) => prev.filter((c) => !sent.has(c.id)))
+      // A queued send can go out after the pane has moved on to another view.
+      setDrafts(
+        (prev) => new Map([...prev].map(([k, list]) => [k, list.filter((c) => !sent.has(c.id))]))
+      )
       setPending(null)
       setNotice({
         kind: 'info',
@@ -441,7 +475,7 @@ export function ReviewPane({
       setSelection({ ...selection, endIdx: lineIdx })
       return
     }
-    setSelection({ file: filePath, hunkIndex, anchorIdx: lineIdx, endIdx: lineIdx })
+    setSelection({ scope, file: filePath, hunkIndex, anchorIdx: lineIdx, endIdx: lineIdx })
     setDraftBody('')
   }
 
@@ -512,6 +546,18 @@ export function ReviewPane({
   const openFileInEditor = (relPath: string): void => {
     const base = diff?.root ?? dir
     api.editor.openFile(`${base}/${relPath}`)
+  }
+
+  const chooseScope = async (): Promise<void> => {
+    const chosen = await api.menu(
+      reviewScopes(
+        turns,
+        diff?.root ?? turn?.root ?? null,
+        turnId,
+        turnId ? null : (diff?.base ?? null)
+      )
+    )
+    if (chosen !== null) onTurn?.(chosen === 'branch' ? null : chosen)
   }
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
@@ -589,13 +635,27 @@ export function ReviewPane({
           <span className="review-branch" title={diff?.root ?? dir}>
             {diff?.branch ?? pane.review.branch ?? 'Diff'}
           </span>
-          {diff?.base && (
-            <span
-              className="review-base"
-              title={diff.mergeBase ? `merge-base ${diff.mergeBase}` : undefined}
+          {onTurn ? (
+            <button
+              type="button"
+              tabIndex={-1}
+              className={`review-scope${turnId ? ' on' : ''}`}
+              title={
+                turnId
+                  ? 'Showing what one turn changed. Click to show another turn or the whole branch.'
+                  : `${diff?.mergeBase ? `Since merge-base ${diff.mergeBase}. ` : ''}Click to show what a single turn changed.`
+              }
+              onClick={() => void chooseScope()}
             >
-              vs {diff.base}
-            </span>
+              {turnId
+                ? turn
+                  ? `${turn.kind === 'restore' ? 'Restore' : 'Turn'} ${turnTime(turn.startedAt)}`
+                  : 'One turn'
+                : `vs ${diff?.base ?? '…'}`}{' '}
+              ▾
+            </button>
+          ) : (
+            diff?.base && <span className="review-base">vs {diff.base}</span>
           )}
           {diff && (
             <span className="review-stats">
@@ -675,7 +735,9 @@ export function ReviewPane({
           </div>
         </div>
         <div className="review-meta">
-          <span className="review-dir">{diff?.root ?? dir}</span>
+          <span className="review-dir" title={turn ? turnLabel(turn) : undefined}>
+            {turn ? turnLabel(turn) : (diff?.root ?? dir)}
+          </span>
           <span className="review-hint">
             Click line to comment · j/k files · n/p hunks · / filter
           </span>
@@ -784,7 +846,9 @@ export function ReviewPane({
       {!diff && !readError ? (
         <p className="review-empty">Reading diff…</p>
       ) : diff?.files.length === 0 ? (
-        <p className="review-empty">No changes on this branch.</p>
+        <p className="review-empty">
+          {turnId ? 'Nothing changed in this turn.' : 'No changes on this branch.'}
+        </p>
       ) : diff ? (
         <div className="review-body">
           {showFiles && (

@@ -3,6 +3,7 @@ import type { ITheme } from '@xterm/xterm'
 import { terminalFontStack, type Layout, type Preset, type TerminalSettings } from '@shared/config'
 import type { PaneLabel } from '@shared/widgets'
 import type { TeamMemberView, TeamView } from '@shared/teams'
+import type { TurnInfo } from '@shared/turns'
 import {
   allPanes,
   arrange,
@@ -31,6 +32,8 @@ interface Props {
   labels: ReadonlyMap<string, PaneLabel[]>
   /** Optional file path to scroll to in a review pane, by pane id. */
   reviewFocusFiles?: Readonly<Record<string, string>>
+  /** Agent turns a review pane can show on their own. */
+  turns?: readonly TurnInfo[]
   /** Active cross-harness teams, for rendering team board panes. */
   teams?: readonly TeamView[]
   /** Focus an existing terminal pane from inside a team board pane. */
@@ -71,6 +74,7 @@ export function Workspace({
   theme,
   labels,
   reviewFocusFiles,
+  turns = [],
   teams = [],
   onRevealPane,
   onReopenTeamMember,
@@ -228,6 +232,8 @@ export function Workspace({
                 focused={tab.activePaneId === pane.id && (multi || visible)}
                 visible={visible}
                 focusFile={reviewFocusFiles?.[pane.id] ?? null}
+                turns={turns}
+                onTurn={(turn) => dispatch({ type: 'setReviewTurn', paneId: pane.id, turn })}
                 onFocus={() => dispatch({ type: 'focusPane', paneId: pane.id })}
                 onTitle={(title, branch) =>
                   dispatch({ type: 'setReviewTitle', paneId: pane.id, title, branch })

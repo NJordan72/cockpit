@@ -24,6 +24,8 @@ export interface GitOptions {
   timeoutMs?: number
   maxBuffer?: number
   env?: Record<string, string>
+  /** Written to git's stdin, for commands that read a list of paths. */
+  input?: string
 }
 
 /**
@@ -64,7 +66,9 @@ export function runGit(cwd: string, args: string[], opts: GitOptions = {}): Prom
       }
     )
 
-    child.stdin?.end()
+    // Git can exit before it has read everything; its exit code says why.
+    child.stdin?.on('error', () => undefined)
+    child.stdin?.end(opts.input)
     child.once('exit', () => {
       if (killTimer) {
         clearTimeout(killTimer)
