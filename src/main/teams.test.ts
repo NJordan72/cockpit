@@ -41,6 +41,8 @@ function runCli(
       const code = err && typeof err.code === 'number' ? err.code : err ? 1 : 0
       resolve({ code, stdout, stderr })
     })
+    // The script can exit before it has read everything.
+    child.stdin?.on('error', () => undefined)
     if (stdin !== undefined) child.stdin?.end(stdin)
     else child.stdin?.end()
   })

@@ -151,17 +151,23 @@ afterEach(() => {
 })
 
 describe('Turns', () => {
-  it('begins one only when the agent says so, not when it looks busy starting up', async () => {
-    const guess = { ...status('working'), reported: false }
-    turns.statusChanged('p', { ...status('idle'), reported: false }, guess)
-    turns.statusChanged('p', guess, status('idle'))
-    await turns.idle()
-    expect(turns.list()).toEqual([])
-    // Launched with a prompt, its first report can come while it looks busy already.
-    turns.statusChanged('p', guess, status('working'))
-    await turns.idle()
-    expect(turns.list()).toHaveLength(1)
-  })
+  // bun test 1.4.5 sometimes never reports that a process exited, mostly the
+  // first ones a test file starts, and runGit then times out (#124).
+  it(
+    'begins one only when the agent says so, not when it looks busy starting up',
+    async () => {
+      const guess = { ...status('working'), reported: false }
+      turns.statusChanged('p', { ...status('idle'), reported: false }, guess)
+      turns.statusChanged('p', guess, status('idle'))
+      await turns.idle()
+      expect(turns.list()).toEqual([])
+      // Launched with a prompt, its first report can come while it looks busy already.
+      turns.statusChanged('p', guess, status('working'))
+      await turns.idle()
+      expect(turns.list()).toHaveLength(1)
+    },
+    { timeout: 30_000, retry: 2 }
+  )
 
   it("counts what a turn changed, whatever git thinks of it, and leaves the repository's .git alone", async () => {
     write('mine.txt', 'here before the turn\n')
