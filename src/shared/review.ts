@@ -6,11 +6,13 @@ export interface ReviewRef {
   dir: string
   /** Last known branch name, used as a tab label before the first diff loads. */
   branch?: string
+  /** Show only what one agent turn changed, by its id. Not kept across a relaunch, as turns aren't. */
+  turn?: string
 }
 
 export function isReviewRef(v: unknown): v is ReviewRef {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return false
-  const { dir, branch } = v as Record<string, unknown>
+  const { dir, branch, turn } = v as Record<string, unknown>
   if (typeof dir !== 'string' || dir.length === 0 || dir.length > 4096) return false
   if (
     branch !== undefined &&
@@ -18,7 +20,7 @@ export function isReviewRef(v: unknown): v is ReviewRef {
   ) {
     return false
   }
-  return true
+  return turn === undefined || (typeof turn === 'string' && turn.length > 0 && turn.length <= 64)
 }
 
 export type DiffFileStatus = 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked'

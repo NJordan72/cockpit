@@ -7,9 +7,10 @@ export type AgentSignal =
    * A session started, was cleared, or ended. `keepDone`: the agent went back
    * to its prompt, which doesn't mean a finished turn has been seen. `fresh`:
    * a new conversation replaced the old one (/clear), so the old title and
-   * token count no longer apply.
+   * token count no longer apply. `finished`: a turn of its own ended here (a
+   * /compact the user ran), rather than being stopped.
    */
-  | { kind: 'idle'; keepDone?: boolean; fresh?: boolean }
+  | { kind: 'idle'; keepDone?: boolean; fresh?: boolean; finished?: boolean }
   /**
    * The agent is on a turn. `starts` and `ends` are a tool call beginning and
    * finishing. `resolves` names a pending request this event settles (the
@@ -35,8 +36,12 @@ export type AgentSignal =
       reminder?: boolean
       ask?: 'permission' | 'question' | 'auth'
     }
-  /** The agent finished its turn; `failed` when the turn ended on an error. */
-  | { kind: 'done'; message: string | null; failed?: boolean }
+  /**
+   * The agent finished its turn; `failed` when the turn ended on an error.
+   * `stopped`: the user pressed a key that stops it, and the agent reports
+   * that the same way as finishing (Codex).
+   */
+  | { kind: 'done'; message: string | null; failed?: boolean; stopped?: boolean }
   | { kind: 'none' }
 
 export interface AgentReport {
@@ -190,11 +195,15 @@ export function parseClaudeHook(event: string, payload: unknown): AgentReport {
       return report({ kind: 'working' })
     case 'PostCompact':
       // A /compact the user ran is its own turn; an automatic one is part of a turn.
-      return report(p.trigger === 'manual' ? { kind: 'idle' } : { kind: 'none' })
+      return report(p.trigger === 'manual' ? { kind: 'idle', finished: true } : { kind: 'none' })
     case 'Stop':
       return report({ kind: 'done', message: str(p.last_assistant_message) })
     case 'StopFailure':
-      return report({ kind: 'done', message: str(p.error) ?? 'The turn ended with an error' })
+      return report({
+        kind: 'done',
+        message: str(p.error) ?? 'The turn ended with an error',
+        failed: true
+      })
     default:
       return report({ kind: 'none' })
   }

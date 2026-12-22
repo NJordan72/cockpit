@@ -4,9 +4,9 @@
 // offers and the plan dialog shows. Only the chrome gets this. Widgets don't, since the
 // log quotes commands and prompts.
 
-export type ActivityTab = 'log' | 'files' | 'agents' | 'git'
+export type ActivityTab = 'log' | 'turns' | 'files' | 'agents' | 'git'
 
-export const ACTIVITY_TABS: readonly ActivityTab[] = ['log', 'files', 'agents', 'git']
+export const ACTIVITY_TABS: readonly ActivityTab[] = ['log', 'turns', 'files', 'agents', 'git']
 
 /**
  * session: started, resumed, cleared, ended. prompt: the user sent one.

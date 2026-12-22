@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { ActivityUpdate } from '@shared/activity'
 import type { Action, AppearanceSettings, CockpitConfig } from '@shared/config'
+import type { ConversationUpdate } from '@shared/conversations'
+import type { FollowUpQueue } from '@shared/followUps'
 import {
   IPC,
   type AppearanceCommand,
@@ -22,6 +24,7 @@ import type { RunDraft, RunView } from '@shared/runs'
 import type { TaskDraft, TaskInfo } from '@shared/tasks'
 import type { TeamBoardPaneRequest, TeamView } from '@shared/teams'
 import type { ThemeDefinition } from '@shared/theme'
+import type { TurnInfo } from '@shared/turns'
 import type { SecretPrompt, WidgetEventTopic, WidgetInfo } from '@shared/widgets'
 
 // One IPC listener per channel, fanned out by PTY id, so panes don't each add
@@ -87,6 +90,9 @@ const onTeamOpenMember: Subscribe<[TeamOpenMemberRequest]> = channel(IPC.teamsOp
 const onPrPane: Subscribe<[PrPaneRequest]> = channel(IPC.prsPane)
 const onReviewPane: Subscribe<[ReviewPaneRequest]> = channel(IPC.reviewPane)
 const onWebOpenPane: Subscribe<[WebPaneRequest]> = channel(IPC.webOpenPane)
+const onTurnChanged: Subscribe<[TurnInfo]> = channel(IPC.turnsChanged)
+const onFollowUpsChanged: Subscribe<[FollowUpQueue]> = channel(IPC.followUpsChanged)
+const onConversationsFound: Subscribe<[ConversationUpdate]> = channel(IPC.conversationsFound)
 
 function subscribe<T>(map: Map<string, Set<T>>, id: string, cb: T): () => void {
   let set = map.get(id)
@@ -186,7 +192,27 @@ const api: CockpitApi = {
     open: (req) => ipcRenderer.send(IPC.tasksOpen, req),
     onOpen: onTaskOpen,
     onDraft: onTaskDraft,
-    detectSetup: (repo) => ipcRenderer.invoke(IPC.tasksDetectSetup, repo)
+    detectSetup: (repo) => ipcRenderer.invoke(IPC.tasksDetectSetup, repo),
+    compare: (req) => ipcRenderer.invoke(IPC.tasksCompare, req),
+    keep: (path) => ipcRenderer.invoke(IPC.tasksKeep, path)
+  },
+  turns: {
+    list: () => ipcRenderer.invoke(IPC.turnsList),
+    onChange: onTurnChanged,
+    restore: (id) => ipcRenderer.invoke(IPC.turnsRestore, id),
+    reviewPrompt: (id) => ipcRenderer.invoke(IPC.turnsReview, id)
+  },
+  followUps: {
+    get: (paneId) => ipcRenderer.invoke(IPC.followUpsGet, paneId),
+    onChange: onFollowUpsChanged,
+    add: (paneId, text) => ipcRenderer.invoke(IPC.followUpsAdd, paneId, text),
+    act: (paneId, action, id) => ipcRenderer.send(IPC.followUpsAct, paneId, action, id)
+  },
+  conversations: {
+    search: (searchId, query) => ipcRenderer.send(IPC.conversationsSearch, searchId, query),
+    onFound: onConversationsFound,
+    part: (key, index) => ipcRenderer.invoke(IPC.conversationsPart, key, index),
+    release: () => ipcRenderer.send(IPC.conversationsRelease)
   },
   runs: {
     list: () => ipcRenderer.invoke(IPC.runsList),
@@ -221,7 +247,7 @@ const api: CockpitApi = {
     onOpenPane: onPrPane
   },
   review: {
-    diff: (dir) => ipcRenderer.invoke(IPC.reviewDiff, dir),
+    diff: (dir, turn) => ipcRenderer.invoke(IPC.reviewDiff, dir, turn),
     openPane: (req) => ipcRenderer.send(IPC.reviewPane, req),
     onOpenPane: onReviewPane
   },

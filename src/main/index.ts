@@ -55,6 +55,14 @@ import {
   type WindowInfo
 } from '@shared/ipc'
 import type { SaveResult } from '@shared/commands'
+import { discardLine, MAX_COMPARE, type CompareResult } from '@shared/compare'
+import { MAX_QUERY, type ConversationPart, type ConversationQuery } from '@shared/conversations'
+import {
+  FOLLOW_UP_ACTIONS,
+  type FollowUpAction,
+  type FollowUpQueue,
+  type FollowUpResult
+} from '@shared/followUps'
 import {
   isPrRef,
   MERGE_LABEL,
@@ -103,14 +111,19 @@ import {
   type RunView
 } from '@shared/runs'
 import { resolveTheme, type ResolvedTheme } from '@shared/theme'
+import { restoreLeftovers, restoreQuestion, type RestoreResult, type TurnInfo } from '@shared/turns'
+import type { AgentKind } from '@shared/widgets'
 import { canOpenExternally, isWebUrl, WEB_PARTITION } from '@shared/web'
 import { hasAgentSession } from './agents/history'
 import { detectAgent } from './agents/launch'
 import { AgentMonitor } from './agents/monitor'
+import type { PaneDescription } from './agents/notifier'
 import { copyCommand, listSshHosts, remoteTarget } from './agents/remote'
 import { serveAssets } from './assets'
 import { BranchTracker } from './branches'
+import { keepOne, startComparison } from './compare'
 import { ConfigStore } from './config'
+import { Conversations } from './conversations'
 import { listDirs, processCwd, processCwdsSync, resolveCwd } from './dirs'
 import {
   arrange,
@@ -123,13 +136,14 @@ import {
 } from './displays'
 import { deleteCommand, listCommands, saveCommand } from './commands'
 import { existingPaths, resolveIn } from './files'
+import { FollowUps } from './followUps'
 import { editorCommand, openInEditor } from './editor'
 import { gitRoot, gitStatus } from './git'
 import { kidsCoverHtml, listCharacters } from './kids'
 import { buildKidsMenu, buildMenu, menuTemplate } from './menu'
 import { abbreviateHome, agyHome, claudeHome, cockpitHome, codexHome, expandHome } from './paths'
 import { actOnPr, checkLog, listPrs, readPr, readPrAct } from './prs'
-import { readReviewDiff } from './review'
+import { readReviewDiff, readTurnDiff, readTurnReview } from './review'
 import { PortTracker } from './ports'
 import { PtyManager } from './pty'
 import { runRequests, RunStore } from './runs'
@@ -138,6 +152,7 @@ import { SystemMonitor } from './system'
 import { defaultBranch, detectRepoSetup, mainCheckout, TaskStore, withSetup } from './tasks'
 import { isTeamAction, teamRequests, TeamStore } from './teams'
 import { ThemeStore } from './themes'
+import { Turns, type RestoreQuestion } from './turns'
 import { restartPrompt, signedWithDeveloperId, Updates } from './updater'
 import { TreeWatcher } from './watch'
 import { WidgetHost } from './widgets/host'
@@ -152,7 +167,11 @@ const ptys = new PtyManager({
     agents.output(id, data)
     ports.output(id, data)
   },
-  input: (id, data) => agents.input(id, data),
+  input: (id, data) => {
+    // First, while a dialog this may answer still counts as open.
+    if (!typing) followUps.input(id, data)
+    agents.input(id, data)
+  },
   resized: (id) => agents.resized(id),
   exited: (id) => {
     cancelPromptQueue(id)
@@ -165,8 +184,32 @@ const ptys = new PtyManager({
     ports.clear(id)
     agents.killed(id)
     teams?.paneClosed(id)
+    followUps.removed(id)
+    turns?.removed(id)
   }
 })
+/** True while Cockpit itself types a prompt, which isn't the user's doing. */
+let typing = false
+const followUps = new FollowUps({
+  status: (id) => agents.status(id),
+  started: (id) => agents.started(id),
+  asking: (id) => agents.asking(id),
+  holding: (id) =>
+    agents.activity.hasBackgroundRuns(id) ? 'Waiting for background subagents' : agents.holding(id),
+  canSend: () => !kidsActive,
+  // Queued with nobody watching, so its Enter mustn't land in a dialog that opens meanwhile.
+  send: (id, text) => enqueuePrompt(id, text, { afterDialog: true }),
+  onChange: (id) => {
+    broadcast(IPC.followUpsChanged, followUps.get(id))
+    if (windows.length > 0) sessionsChanged()
+  }
+})
+const conversations = new Conversations({
+  homes: () => ({ claude: claudeHome(), codex: codexHome(), agy: agyHome() }),
+  paneOf: (agent, id) => agents.conversationPane(agent, id)
+})
+/** The search each window has going, by its WebContents id. */
+const searches = new Map<number, AbortController>()
 let config: ConfigStore
 let themes: ThemeStore
 let images: TreeWatcher
@@ -182,6 +225,8 @@ let tasksTimer: NodeJS.Timeout | null = null
 let runs: RunStore | null = null
 /** Null until startup makes it, since session changes can arrive before then. */
 let teams: TeamStore | null = null
+/** Null until startup makes it, since PTY events can arrive before then. */
+let turns: Turns | null = null
 /** Run and team notifications, kept so a click still reaches them. */
 const runNotices = new Set<Notification>()
 const branches = new BranchTracker(branchDir, () => sessionsChanged())
@@ -314,7 +359,8 @@ function sessions(): PaneSession[] {
       branch: (id) => branches.get(id),
       labels: (id) => widgets.labels.of(id),
       ports: (id) => ports.get(id),
-      team: (id) => teams?.paneTeamInfo(id) ?? null
+      team: (id) => teams?.paneTeamInfo(id) ?? null,
+      followUps: (id) => followUps.summary(id)
     },
     focusedPaneId()
   )
@@ -363,6 +409,22 @@ function findPaneNode(id: string): PaneNode | null {
 /** The background run a pane is part of, or null when its tab is in the tab bar. */
 function backgroundRun(paneId: string): BackgroundRun | null {
   return allTabs().tabs.find((t) => paneIds(t.root).includes(paneId))?.background ?? null
+}
+
+/** What notifications and turns call a pane, or null when it's gone. */
+function describePane(paneId: string): PaneDescription | null {
+  const tab = allTabs().tabs.find((t) => paneIds(t.root).includes(paneId))
+  const pane = findPaneNode(paneId)
+  if (!pane) return null
+  const preset = config.get().presets.find((p) => p.id === pane.presetId)
+  const run = tab?.background ?? null
+  const trimmedTab = tab?.name?.trim()
+  const tabName = run ? null : trimmedTab && trimmedTab.length > 0 ? trimmedTab : null
+  return {
+    name: run?.label ?? preset?.name ?? pane.presetId,
+    place: run?.input ?? (basename(pane.cwd) || pane.cwd),
+    tabName
+  }
 }
 
 /** The window a pane is in. */
@@ -518,10 +580,17 @@ const MAX_PROMPT = 20_000
 /** Delay between bracketed paste and pressing Enter so agents accept the paste first. */
 const PROMPT_SUBMIT_MS = 150
 
+interface PromptOptions {
+  /** Also for a pane whose program Cockpit doesn't know as an agent. */
+  allowCustom?: boolean
+  /** Never answer a dialog that opens meanwhile. Without it, a prompt can be the answer to one. */
+  afterDialog?: boolean
+}
+
 interface PromptQueue {
   pid: number
   allowCustom: boolean
-  pending: string[]
+  pending: { text: string; afterDialog: boolean }[]
   timer: NodeJS.Timeout | null
 }
 
@@ -550,14 +619,26 @@ function flushNextPrompt(paneId: string): void {
     cancelPromptQueue(paneId)
     return
   }
-  const next = q.pending.shift()
+  const [next] = q.pending
   if (next === undefined) {
     promptQueues.delete(paneId)
     return
   }
+  // Claude Code takes text with a dialog open, and sends it before it goes on
+  // with that. In other agents the paste would be lost, and the Enter an answer.
+  const inTheWay = (): boolean =>
+    next.afterDialog && agents.status(paneId)?.agent !== 'claude' && agents.asking(paneId)
+  if (inTheWay()) {
+    q.timer = setTimeout(() => {
+      q.timer = null
+      flushNextPrompt(paneId)
+    }, PROMPT_SUBMIT_MS)
+    return
+  }
+  q.pending.shift()
   // An ESC in the text could end the paste early, so none go through.
-  ptys.write(paneId, `\x1b[200~${next.replaceAll('\x1b', '')}\x1b[201~`)
-  q.timer = setTimeout(() => {
+  typeInto(paneId, `\x1b[200~${next.text.replaceAll('\x1b', '')}\x1b[201~`)
+  const submit = (): void => {
     q.timer = null
     if (kidsActive || ptys.pid(paneId) !== q.pid) {
       cancelPromptQueue(paneId)
@@ -568,7 +649,11 @@ function flushNextPrompt(paneId: string): void {
       cancelPromptQueue(paneId)
       return
     }
-    ptys.write(paneId, '\r')
+    if (inTheWay()) {
+      q.timer = setTimeout(submit, PROMPT_SUBMIT_MS)
+      return
+    }
+    typeInto(paneId, '\r')
     if (q.pending.length > 0) {
       q.timer = setTimeout(() => {
         q.timer = null
@@ -577,10 +662,24 @@ function flushNextPrompt(paneId: string): void {
     } else {
       promptQueues.delete(paneId)
     }
-  }, PROMPT_SUBMIT_MS)
+  }
+  q.timer = setTimeout(submit, PROMPT_SUBMIT_MS)
 }
 
-function enqueuePrompt(paneId: string, prompt: string, allowCustom: boolean): boolean {
+function typeInto(paneId: string, data: string): void {
+  typing = true
+  try {
+    ptys.write(paneId, data)
+  } finally {
+    typing = false
+  }
+}
+
+function enqueuePrompt(
+  paneId: string,
+  prompt: string,
+  { allowCustom = false, afterDialog = false }: PromptOptions = {}
+): boolean {
   if (kidsActive) return false
   const status = agents.status(paneId)
   const pid = ptys.pid(paneId)
@@ -606,7 +705,7 @@ function enqueuePrompt(paneId: string, prompt: string, allowCustom: boolean): bo
   } else if (allowCustom) {
     q.allowCustom = true
   }
-  q.pending.push(text)
+  q.pending.push({ text, afterDialog })
   flushNextPrompt(paneId)
   return true
 }
@@ -618,12 +717,12 @@ function enqueuePrompt(paneId: string, prompt: string, allowCustom: boolean): bo
  * abort if the pane exits, restarts, or enters kids mode.
  */
 function sendPrompt(paneId: string, prompt: string): boolean {
-  return enqueuePrompt(paneId, prompt, false)
+  return enqueuePrompt(paneId, prompt)
 }
 
 /** Delivers a team board update or steering directive to a bound team pane (including custom CLIs). */
 function deliverTeamPrompt(paneId: string, prompt: string): boolean {
-  return enqueuePrompt(paneId, prompt, true)
+  return enqueuePrompt(paneId, prompt, { allowCustom: true })
 }
 
 /** Asks the chrome of the terminal window to open a new agent session that starts with `prompt`. */
@@ -799,6 +898,65 @@ async function removeTask(taskPath: string): Promise<boolean> {
     })
   }
   return r.ok
+}
+
+/** Keeps one task of a comparison and discards the others. Always asks, naming what's lost. */
+async function keepTask(taskPath: string): Promise<boolean> {
+  const failed = await keepOne(taskPath, {
+    tasks,
+    terminals: (path) => panesIn(path).filter((id) => ptys.pid(id) !== null).length,
+    ask: async ({ keep, others, terminals, again }) => {
+      const { response } = await showDialog({
+        type: 'warning',
+        message: `Keep ${taskName(keep)} and discard ${others.length === 1 ? 'the other one' : `the other ${String(others.length)}`}?`,
+        detail: [
+          ...(again ? ['Something changed while you were asked. This is how it is now:'] : []),
+          ...others.map(discardLine),
+          '',
+          "Their worktrees and local branches are deleted. This can't be undone.",
+          ...(terminals > 0
+            ? [
+                `${String(terminals)} ${terminals === 1 ? 'terminal' : 'terminals'} in them will close.`
+              ]
+            : [])
+        ].join('\n'),
+        buttons: [others.length === 1 ? 'Discard It' : 'Discard Them', 'Cancel'],
+        defaultId: 1,
+        cancelId: 1
+      })
+      return response === 0
+    },
+    close: (path) => {
+      closePanes(panesIn(path))
+      pendingSetups.delete(expandHome(path))
+    }
+  })
+  if (failed && failed.length > 0) {
+    void showDialog({
+      type: 'warning',
+      message: 'Not everything was discarded',
+      detail: failed.join('\n'),
+      buttons: ['OK']
+    })
+  }
+  return failed?.length === 0
+}
+
+/** Asks before a checkout's files are put back to how they were before a turn. */
+async function confirmRestore(q: RestoreQuestion): Promise<boolean> {
+  const { message, detail } = restoreQuestion({
+    ...q,
+    when: new Date(q.turn.startedAt).toLocaleString()
+  })
+  const { response } = await showDialog({
+    type: 'warning',
+    message,
+    detail,
+    buttons: ['Put Files Back', 'Cancel'],
+    defaultId: 1,
+    cancelId: 1
+  })
+  return response === 0
 }
 
 /** Removes, after one question, every task whose pull request merged with nothing newer in it. */
@@ -1136,6 +1294,7 @@ function setKids(active: boolean, from: CockpitWindow | null = null): void {
   updateFocus()
   // Run items, team deliveries, and deferred update offers wait while kids mode is on.
   if (!active) {
+    followUps.poke()
     runs?.poke()
     teams?.onPaneStatusChanged()
     if (!quitting) updates?.nudge()
@@ -1388,8 +1547,10 @@ function createWindow(state: WindowState): void {
   const wc = win.webContents
   widgets.attach(wc)
   // A reload starts the renderer over; its old PTYs have no view any more.
+  const { id: wcId } = wc
   wc.on('did-start-navigation', (details) => {
     if (details.isMainFrame && !details.isSameDocument) {
+      endSearch(wcId)
       ptys.killAllFor(wc)
       // Prompts nobody else can answer end; the new page takes widgets again.
       widgets.detach(wc)
@@ -1415,6 +1576,7 @@ function createWindow(state: WindowState): void {
   win.on('closed', () => {
     const i = windows.indexOf(w)
     if (i >= 0) windows.splice(i, 1)
+    endSearch(wcId)
     ptys.killAllFor(wc)
     widgets.detach(wc)
     updateSystem()
@@ -1446,6 +1608,27 @@ function trusted(e: IpcMainEvent | IpcMainInvokeEvent): boolean {
 }
 
 const trimSlash = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, '') : p)
+
+/** Stops a window's search. Once no window has one, what was read is let go of. */
+function endSearch(wcId: number): void {
+  searches.get(wcId)?.abort()
+  if (searches.delete(wcId) && searches.size === 0) conversations.release()
+}
+
+const AGENT_KINDS: readonly AgentKind[] = ['claude', 'codex', 'agy']
+
+function readConversationQuery(raw: unknown): ConversationQuery | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const { text, agent, dirs } = raw as Record<string, unknown>
+  if (typeof text !== 'string') return null
+  return {
+    text: text.slice(0, MAX_QUERY),
+    agent: AGENT_KINDS.find((a) => a === agent) ?? null,
+    dirs: Array.isArray(dirs)
+      ? dirs.filter((d): d is string => typeof d === 'string' && d.length > 0 && d.length <= 1024)
+      : null
+  }
+}
 
 function registerIpc(): void {
   ipcMain.handle(IPC.ptyCreate, async (e, opts: PtyCreateOptions): Promise<PtyCreated> => {
@@ -1483,7 +1666,7 @@ function registerIpc(): void {
           detected,
           cwd,
           { claude: claudeHome(), codex: codexHome(), agy: agyHome() },
-          detected === 'claude' ? sessionId : undefined
+          sessionId
         )
         if (!exists) {
           resume = false
@@ -1741,25 +1924,116 @@ function registerIpc(): void {
   })
   ipcMain.handle(
     IPC.reviewDiff,
-    (e, dir: unknown): Promise<ReviewDiffResult> | ReviewDiffResult => {
+    async (e, dir: unknown, turnId: unknown): Promise<ReviewDiffResult> => {
       if (!trusted(e) || typeof dir !== 'string' || !dir.trim() || dir.length > 4096) {
         return { ok: false, error: 'Invalid directory' }
       }
-      return readReviewDiff(dir)
+      if (typeof turnId !== 'string') return readReviewDiff(dir)
+      const range = turns ? await turns.range(turnId) : { error: 'Cockpit is still starting' }
+      return 'error' in range ? { ok: false, error: range.error } : readTurnDiff(range)
     }
   )
+  ipcMain.handle(IPC.turnsList, (e): TurnInfo[] => {
+    if (!trusted(e)) throw new Error('untrusted sender')
+    return turns?.list() ?? []
+  })
+  ipcMain.handle(IPC.turnsRestore, async (e, id: unknown): Promise<RestoreResult> => {
+    if (!trusted(e) || !turns || typeof id !== 'string') {
+      return { ok: false, error: 'No such turn' }
+    }
+    if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+    const r = await turns
+      .restore(id, confirmRestore)
+      .catch((err: unknown): RestoreResult => ({ ok: false, error: String(err) }))
+    if (!r.ok && !r.cancelled) {
+      void showDialog({
+        type: 'warning',
+        message: 'The files were not put back',
+        detail: r.error,
+        buttons: ['OK']
+      })
+    } else if (r.ok && r.failed.length > 0) {
+      void showDialog({ type: 'warning', ...restoreLeftovers(r.failed, r.files), buttons: ['OK'] })
+    }
+    return r
+  })
+  ipcMain.handle(IPC.turnsReview, async (e, id: unknown): Promise<string | null> => {
+    if (!trusted(e) || !turns || typeof id !== 'string') return null
+    const turn = turns.get(id)
+    const range = await turns.range(id)
+    return turn && !('error' in range) ? readTurnReview(turn, range) : null
+  })
+  ipcMain.handle(IPC.followUpsGet, (e, paneId: unknown): FollowUpQueue => {
+    if (!trusted(e) || typeof paneId !== 'string') throw new Error('untrusted sender')
+    return followUps.get(paneId)
+  })
+  ipcMain.handle(IPC.followUpsAdd, (e, paneId: unknown, text: unknown): FollowUpResult => {
+    if (!trusted(e) || typeof paneId !== 'string' || typeof text !== 'string') {
+      return { ok: false, error: 'untrusted sender' }
+    }
+    if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+    return followUps.add(paneId, text)
+  })
+  ipcMain.on(IPC.followUpsAct, (e, paneId: unknown, action: unknown, id: unknown) => {
+    if (!trusted(e) || kidsActive || typeof paneId !== 'string') return
+    if (!FOLLOW_UP_ACTIONS.includes(action as FollowUpAction)) return
+    switch (action as FollowUpAction) {
+      case 'remove':
+        if (typeof id === 'string') followUps.remove(paneId, id)
+        return
+      case 'sendNow':
+        if (typeof id === 'string') followUps.sendNow(paneId, id)
+        return
+      case 'resume':
+        followUps.resume(paneId)
+        return
+      case 'clear':
+        followUps.clear(paneId)
+    }
+  })
+  ipcMain.on(IPC.conversationsSearch, (e, searchId: unknown, raw: unknown) => {
+    const w = windowFor(e.sender)
+    const query = readConversationQuery(raw)
+    if (!trusted(e) || !w || !query || typeof searchId !== 'number') return
+    searches.get(e.sender.id)?.abort()
+    const search = new AbortController()
+    searches.set(e.sender.id, search)
+    conversations
+      .search(query, (u) => send(w, IPC.conversationsFound, { searchId, ...u }), search.signal)
+      .catch((err: unknown) => {
+        console.warn('conversation search failed:', err)
+        if (!search.signal.aborted) {
+          send(w, IPC.conversationsFound, { searchId, hits: [], read: 0, total: 0, done: true })
+        }
+      })
+  })
+  ipcMain.handle(
+    IPC.conversationsPart,
+    async (e, key: unknown, index: unknown): Promise<ConversationPart | null> => {
+      if (!trusted(e) || typeof key !== 'string' || typeof index !== 'number') return null
+      return Number.isFinite(index) ? conversations.part(key, index) : null
+    }
+  )
+  ipcMain.on(IPC.conversationsRelease, (e) => {
+    if (trusted(e)) endSearch(e.sender.id)
+  })
   // A window of panels opens diff review panes in the window with terminals.
   ipcMain.on(IPC.reviewPane, (e, req: unknown) => {
     const target = terminalWindow()
     if (!trusted(e) || !target || typeof req !== 'object' || req === null) return
-    const { review, title, focusFile, where } = req as Record<string, unknown>
+    const { review, title, focusFile, where, keepFocus } = req as Record<string, unknown>
     if (!isReviewRef(review)) return
     raise(target)
     send(target, IPC.reviewPane, {
-      review: review.branch ? { dir: review.dir, branch: review.branch } : { dir: review.dir },
+      review: {
+        dir: review.dir,
+        ...(review.branch ? { branch: review.branch } : {}),
+        ...(review.turn ? { turn: review.turn } : {})
+      },
       ...(typeof title === 'string' ? { title: title.slice(0, 200) } : {}),
       ...(typeof focusFile === 'string' && focusFile.length < 1024 ? { focusFile } : {}),
-      where: where === 'row' ? 'row' : 'tab'
+      where: where === 'row' ? 'row' : 'tab',
+      ...(keepFocus === true ? { keepFocus: true } : {})
     })
   })
   ipcMain.handle(IPC.tasksList, (e): TaskInfo[] => {
@@ -1820,6 +2094,35 @@ function registerIpc(): void {
       return res
     }
   )
+  ipcMain.handle(IPC.tasksCompare, async (e, req: unknown): Promise<CompareResult> => {
+    if (!trusted(e) || typeof req !== 'object' || req === null) {
+      return { ok: false, error: 'untrusted sender' }
+    }
+    if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+    const { repo, name, presetIds } = req as Record<string, unknown>
+    if (typeof repo !== 'string' || !repo.trim() || repo.length > 1024) {
+      return { ok: false, error: 'A comparison needs a repository' }
+    }
+    // Worktrees are on this machine, so a preset that runs on another can't use one.
+    const { presets } = config.get()
+    const known = Array.isArray(presetIds)
+      ? presetIds
+          .slice(0, MAX_COMPARE + 1)
+          .filter((id): id is string => presets.some((p) => p.id === id && !p.host))
+      : []
+    if (
+      typeof name !== 'string' ||
+      !Array.isArray(presetIds) ||
+      known.length !== presetIds.length
+    ) {
+      return { ok: false, error: "Cockpit can't compare those agents" }
+    }
+    return startComparison({ repo, name, presetIds: known }, tasks)
+  })
+  ipcMain.handle(IPC.tasksKeep, (e, path: unknown) => {
+    if (!trusted(e) || typeof path !== 'string' || kidsActive) return false
+    return keepTask(path)
+  })
   ipcMain.handle(IPC.tasksDetectSetup, async (e, repo: unknown) => {
     if (!trusted(e) || typeof repo !== 'string' || !repo.trim() || repo.length > 1024) return null
     return detectRepoSetup(repo)
@@ -2431,15 +2734,40 @@ async function startup(): Promise<void> {
     if (anyVisible()) refreshBranches()
   }, BRANCHES_POLL_MS)
 
+  turns = new Turns({
+    dir: join(cockpitHome(), 'turns'),
+    enabled: () => config.get().turns,
+    // A pane that just opened isn't in the saved layout yet, which is where these look first.
+    cwd: async (paneId) => (await paneCwd(paneId)) ?? agents.localCwd(paneId),
+    name: (paneId) => {
+      const pane = describePane(paneId)
+      return pane && (pane.tabName ?? pane.name)
+    },
+    onChange: (turn) => broadcast(IPC.turnsChanged, turn)
+  })
+  void turns.cleanUp()
+
   agents = new AgentMonitor({
     home: cockpitHome(),
+    onStatus: (paneId, prev, next) => {
+      turns?.statusChanged(paneId, prev, next)
+      followUps.statusChanged(paneId, prev, next)
+    },
+    onPrompt: (paneId, text) => turns?.prompted(paneId, text),
+    onFree: (paneId) => followUps.poke(paneId),
+    onMaybeDone: (paneId) => turns?.maybeDone(paneId),
+    onWentOn: (paneId) => turns?.wentOn(paneId),
     onChange: (paneId) => {
       persistSessionId(paneId)
       sessionsChanged()
       teams?.onPaneStatusChanged(paneId)
       void branches.refresh([paneId])
     },
-    onActivity: (update) => broadcast(IPC.activityUpdate, update),
+    onActivity: (update) => {
+      broadcast(IPC.activityUpdate, update)
+      // A follow-up may be waiting for its background subagents.
+      if (update.agents) followUps.poke(update.paneId)
+    },
     runRequests: runRequests(runs),
     teamRequests: teamRequests(teams, (token) => agents.paneForToken(token)),
     reply: (paneId, data) => ptys.reply(paneId, data),
@@ -2450,20 +2778,7 @@ async function startup(): Promise<void> {
     // No notifications over kids mode; the tab badges have them afterwards.
     // A background run is out of sight even while Cockpit is focused.
     inView: (paneId) => kidsActive || (anyFocused() && !backgroundRun(paneId)),
-    describe: (paneId) => {
-      const tab = allTabs().tabs.find((t) => paneIds(t.root).includes(paneId))
-      const pane = findPaneNode(paneId)
-      if (!pane) return null
-      const preset = config.get().presets.find((p) => p.id === pane.presetId)
-      const run = tab?.background ?? null
-      const trimmedTab = tab?.name?.trim()
-      const tabName = run ? null : trimmedTab && trimmedTab.length > 0 ? trimmedTab : null
-      return {
-        name: run?.label ?? preset?.name ?? pane.presetId,
-        place: run?.input ?? (basename(pane.cwd) || pane.cwd),
-        tabName
-      }
-    },
+    describe: describePane,
     onClick: revealPane,
     onFailed: (error) => {
       // Without notifications, a bounce is the next best way to say so.
@@ -2554,8 +2869,17 @@ app.on('will-quit', () => {
   if (branchesTimer) clearInterval(branchesTimer)
   if (awakeBlocker !== null) powerSaveBlocker.stop(awakeBlocker)
   // A startup that failed partway leaves some of these unset.
-  const parts = [config, themes, images, system, widgets, agents, teams, updates] as (
-    { close: () => void } | undefined
-  )[]
+  const parts = [
+    config,
+    themes,
+    images,
+    system,
+    widgets,
+    agents,
+    teams,
+    updates,
+    followUps,
+    conversations
+  ] as ({ close: () => void } | undefined)[]
   for (const part of parts) part?.close()
 })

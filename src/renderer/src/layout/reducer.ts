@@ -30,7 +30,6 @@ import {
 export type LayoutAction =
   | { type: 'replace'; layout: Layout }
   | { type: 'newTab'; pane: PaneNode; background?: boolean; name?: string; color?: TabColor }
-  | { type: 'newSplitTab'; left: PaneNode; right: PaneNode; direction?: 'row' | 'column' }
   | {
       type: 'newTeamTab'
       root: LayoutNode
@@ -48,6 +47,8 @@ export type LayoutAction =
       pane: PaneNode
       /** Open as a new tab if `paneId` is no longer in this window. */
       fallbackNewTab?: boolean
+      /** The focused pane keeps the focus. */
+      keepFocus?: boolean
     }
   | { type: 'closePane'; paneId: string; shown?: readonly string[] }
   | { type: 'clearPane'; paneId: string; resume?: boolean }
@@ -66,6 +67,7 @@ export type LayoutAction =
   | { type: 'setPage'; paneId: string; url: string; title?: string }
   | { type: 'setPrTitle'; paneId: string; title: string }
   | { type: 'setReviewTitle'; paneId: string; title: string; branch?: string }
+  | { type: 'setReviewTurn'; paneId: string; turn: string | null }
   | { type: 'setTeamBoardTitle'; paneId: string; title: string }
 
 export function activeTab(layout: Layout): Tab | null {
@@ -134,25 +136,6 @@ export function layoutReducer(layout: Layout, action: LayoutAction): Layout {
       return { ...layout, tabs, activeTabId: keep ? layout.activeTabId : tab.id }
     }
 
-    case 'newSplitTab': {
-      // Two panes side by side in a new tab, placed after the active tab.
-      const tab: Tab = {
-        id: newId('tab'),
-        root: {
-          type: 'split',
-          id: newId('split'),
-          direction: action.direction ?? 'row',
-          children: [action.left, action.right],
-          sizes: [0.5, 0.5]
-        },
-        activePaneId: action.left.id
-      }
-      const idx = layout.tabs.findIndex((t) => t.id === layout.activeTabId && !t.pinned)
-      const tabs = [...layout.tabs]
-      tabs.splice(idx === -1 ? unpinnedCount(tabs) : idx + 1, 0, tab)
-      return { ...layout, tabs, activeTabId: tab.id }
-    }
-
     case 'newRun': {
       // Out of sight: never selected, and kept before the pinned tabs.
       const tab: Tab = {
@@ -196,7 +179,7 @@ export function layoutReducer(layout: Layout, action: LayoutAction): Layout {
       return mapTab(layout, tab.id, (t) => ({
         ...t,
         root: splitPane(t.root, action.paneId, action.direction, action.pane),
-        activePaneId: action.pane.id
+        activePaneId: action.keepFocus ? t.activePaneId : action.pane.id
       }))
     }
 
@@ -395,13 +378,33 @@ export function layoutReducer(layout: Layout, action: LayoutAction): Layout {
       const tab = tabOfPane(layout, action.paneId)
       const pane = tab && findPane(tab.root, action.paneId)
       if (!tab || !pane?.review) return layout
-      const nextReview = action.branch
-        ? { dir: pane.review.dir, branch: action.branch }
-        : { dir: pane.review.dir }
+      const { dir, turn } = pane.review
+      const nextReview = {
+        dir,
+        ...(action.branch ? { branch: action.branch } : {}),
+        ...(turn ? { turn } : {})
+      }
       if (pane.title === action.title && pane.review.branch === nextReview.branch) return layout
       return mapTab(layout, tab.id, (t) => ({
         ...t,
         root: updatePane(t.root, action.paneId, { title: action.title, review: nextReview })
+      }))
+    }
+
+    case 'setReviewTurn': {
+      // Null shows the whole branch again.
+      const tab = tabOfPane(layout, action.paneId)
+      const pane = tab && findPane(tab.root, action.paneId)
+      if (!tab || !pane?.review || (pane.review.turn ?? null) === action.turn) return layout
+      const { dir, branch } = pane.review
+      const review = {
+        dir,
+        ...(branch ? { branch } : {}),
+        ...(action.turn ? { turn: action.turn } : {})
+      }
+      return mapTab(layout, tab.id, (t) => ({
+        ...t,
+        root: updatePane(t.root, action.paneId, { review })
       }))
     }
 

@@ -123,8 +123,10 @@ describe('parseClaudeHook', () => {
     expect(parseClaudeHook('SessionStart', { ...base, source: 'compact' }).signal).toEqual({
       kind: 'none'
     })
+    // A /compact the user ran is a turn of its own, and it finished.
     expect(parseClaudeHook('PostCompact', { ...base, trigger: 'manual' }).signal).toEqual({
-      kind: 'idle'
+      kind: 'idle',
+      finished: true
     })
     expect(parseClaudeHook('PostCompact', { ...base, trigger: 'auto' }).signal).toEqual({
       kind: 'none'

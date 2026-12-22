@@ -283,6 +283,8 @@ describe('stable row UIDs, dirty-state tracking, and validation', () => {
     // Real edit marks dirty
     const edited = { ...draft, editor: 'zed' }
     expect(isSettingsDraftDirty(cfg, edited)).toBe(true)
+    expect(isSettingsDraftDirty(cfg, { ...draft, turns: false })).toBe(true)
+    expect(draftToSettingsPatch({ ...draft, turns: false }).turns).toBe(false)
 
     // Reverting restores clean state
     expect(isSettingsDraftDirty(cfg, { ...edited, editor: '' })).toBe(false)

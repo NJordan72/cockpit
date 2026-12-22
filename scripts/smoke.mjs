@@ -1,5 +1,5 @@
-// Launches the built app, opens a shell from the start screen, and checks that
-// a command's output reaches the terminal. Then makes a task in a scratch git
+// Launches the built app, finds a past conversation from the start screen, opens
+// a shell, and checks that a command's output reaches the terminal. Then makes a task in a scratch git
 // repository, checks its worktree, its setup, and the label a widget puts on
 // its pane, and removes it. Then submits a two-item run with cockpit-run and
 // checks that the second item waits for the first. Exits non-zero on a
@@ -57,6 +57,20 @@ fs.writeFileSync(
   })
 )
 const TASK_BRANCH = 'smoke/task'
+
+// A past Claude Code conversation in the project, for the search to find.
+const SAID = 'send up a smoke signal'
+const transcripts = path.join(home, '.claude', 'projects', repo.replace(/[^A-Za-z0-9]/g, '-'))
+fs.mkdirSync(transcripts, { recursive: true })
+fs.writeFileSync(
+  path.join(transcripts, '00000000-0000-4000-8000-000000000001.jsonl'),
+  JSON.stringify({
+    type: 'user',
+    cwd: repo,
+    timestamp: new Date().toISOString(),
+    message: { role: 'user', content: SAID }
+  }) + '\n'
+)
 
 // A widget that labels every pane on a branch with the branch's name.
 const labeler = path.join(home, '.cockpit', 'widgets', 'smoke-labels')
@@ -204,6 +218,18 @@ try {
     { timeout: 30_000 }
   )
   step('start screen is up')
+
+  await page.keyboard.press('Meta+Shift+F')
+  await page.waitForSelector('.conv-dialog', { timeout: 10_000 })
+  await page.keyboard.type('signal smoke', { delay: 10 })
+  await page.waitForFunction(
+    (said) => document.querySelector('.conv-message.match')?.textContent?.includes(said) ?? false,
+    SAID,
+    { timeout: 10_000 }
+  )
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('.conv-dialog', { state: 'detached', timeout: 10_000 })
+  step('the conversation search found a past conversation and showed it')
 
   // Cmd+Shift+T opens a shell tab in one step. Cmd+T would also need an Enter
   // in the picker.

@@ -7,8 +7,9 @@ its own terminal with its usual interface, and Cockpit adds what goes around
 them: tabs, splits, and presets; a status for every pane (working, needs
 input, done) with notifications; tasks, which give each agent a branch and a
 git worktree of its own; an Activity panel that shows what each agent
-read, changed, and ran; and a sidebar of sandboxed widgets that can call out
-to services like Shortcut. Layouts arrange the window, and themes style it.
+read, changed, and ran, turn by turn; search over every past conversation with
+any of them; and a sidebar of sandboxed widgets that can call out to services
+like Shortcut. Layouts arrange the window, and themes style it.
 
 It's a personal project, built around one person's setup. It runs on Apple
 silicon Macs. It was built with Claude Code. Planned work and known gaps are
@@ -103,6 +104,34 @@ fresh session if a conversation no longer exists). Launching a project starts
 fresh, and the old layout is gone. Closing the last tab returns to the start
 screen.
 
+## Past conversations
+
+Press Cmd+Shift+F, or click **Search conversations…** on the start screen, to
+search what you and your agents have said in any project: your prompts, the
+agents' replies, conversation titles, and folder names. Every word has to
+appear somewhere in the conversation, in any order and in any case. Put words
+in "quotes" to keep them together. With nothing typed, the dialog lists your
+latest conversations.
+
+The arrow keys go through the results, and the preview shows the conversation
+around the match. `Enter` resumes it in a new tab, with the same agent and in
+the folder it ran in; `Shift+Enter` opens it in a split. A conversation that's
+marked **open** is in a pane already, and `Enter` goes there. `Tab` switches
+between agents, and **Only _project_** keeps to the focused pane's repository
+and its tasks.
+
+Cockpit reads the agents' own files when you search: `~/.claude/projects/`,
+`~/.codex/sessions/`, and `~/.gemini/antigravity-cli/history.jsonl`. It writes
+no index. What it read stays in memory until a minute after the dialog closes.
+Some things aren't searched:
+
+- Tool calls and their output, subagents' own transcripts, and text that Claude
+  Code adds to a conversation itself, such as skills and reminders.
+- Antigravity CLI's replies. Its log has only what you typed.
+- Conversations on remote machines.
+
+You can read a conversation whose folder is gone, but not resume it.
+
 ## Tabs, splits, presets
 
 `Cmd+T` opens a picker: choose a preset with `Tab` (Shell, Claude Code, Codex,
@@ -172,7 +201,9 @@ diff content. Click any line (or `Shift+click` a range) to add a draft comment,
 then click **Send to agent** (or **▾** to choose another agent pane) to format
 all draft comments with their file, line range, and code excerpt into one
 prompt. If the target agent is working, the prompt queues and sends
-automatically once it becomes idle.
+automatically once it becomes idle. The **vs origin/main ▾** button in the
+header switches from the whole branch to what a single agent turn changed (see
+[Turns](#turns)). Draft comments stay with the view they were made in.
 
 When a terminal pane prints a local dev-server URL (`http(s)://localhost:<port>`,
 `127.0.0.1:<port>`, or `[::1]:<port>`), Cockpit shows a clickable `:port` pill in
@@ -182,30 +213,32 @@ When two different panes or worktrees advertise the same port, the pill highligh
 in yellow with a warning tooltip naming the other pane. Detected ports clear when
 the pane exits or is cleared.
 
-| Key (default)       | Action                                     |
-| ------------------- | ------------------------------------------ |
-| Cmd+T               | New tab (picker)                           |
-| Cmd+Shift+T         | New shell tab, no agent, in the same dir   |
-| Cmd+Shift+N         | New task (see [Tasks](#tasks))             |
-| Cmd+Shift+M         | New agent team (see [Teams](#teams))       |
-| Cmd+Shift+J         | Run a [quick command](#quick-commands)     |
-| Cmd+P               | Open the command palette                   |
-| Cmd+Shift+U         | Jump to next waiting or done agent         |
-| Cmd+L               | Open a web page (new tab, or ⇧⏎ to split)  |
-| Cmd+R               | Reload the focused web page                |
-| Cmd+D / Cmd+Shift+D | Split right / down (picker)                |
-| Cmd+W               | Close pane (last pane: tab)                |
-| Cmd+Shift+Backspace | Clear pane: restart its preset fresh       |
-| Cmd+Shift+R         | Resume: pick an old session for the pane   |
-| Cmd+Shift+E         | Open the pane's project in your editor     |
-| Cmd+Shift+G         | Open a diff review pane for the branch     |
-| Cmd+Shift+P         | Read the pane's plan (see [Plans](#plans)) |
-| Cmd+F               | Find in the focused terminal pane          |
-| Cmd+Alt+Arrow       | Move focus between panes                   |
-| Cmd+Shift+] / [     | Next / previous tab                        |
-| Cmd+1 … Cmd+9       | Go to tab                                  |
-| Cmd+B               | Hide or show every panel but the terminals |
-| Cmd+,               | Open Settings                              |
+| Key (default)       | Action                                      |
+| ------------------- | ------------------------------------------- |
+| Cmd+T               | New tab (picker)                            |
+| Cmd+Shift+T         | New shell tab, no agent, in the same dir    |
+| Cmd+Shift+N         | New task (see [Tasks](#tasks))              |
+| Cmd+Shift+M         | New agent team (see [Teams](#teams))        |
+| Cmd+Shift+J         | Run a [quick command](#quick-commands)      |
+| Cmd+Shift+Enter     | Queue a [follow-up](#follow-ups)            |
+| Cmd+Shift+F         | Search [conversations](#past-conversations) |
+| Cmd+P               | Open the command palette                    |
+| Cmd+Shift+U         | Jump to next waiting or done agent          |
+| Cmd+L               | Open a web page (new tab, or ⇧⏎ to split)   |
+| Cmd+R               | Reload the focused web page                 |
+| Cmd+D / Cmd+Shift+D | Split right / down (picker)                 |
+| Cmd+W               | Close pane (last pane: tab)                 |
+| Cmd+Shift+Backspace | Clear pane: restart its preset fresh        |
+| Cmd+Shift+R         | Resume: pick an old session for the pane    |
+| Cmd+Shift+E         | Open the pane's project in your editor      |
+| Cmd+Shift+G         | Open a diff review pane for the branch      |
+| Cmd+Shift+P         | Read the pane's plan (see [Plans](#plans))  |
+| Cmd+F               | Find in the focused terminal pane           |
+| Cmd+Alt+Arrow       | Move focus between panes                    |
+| Cmd+Shift+] / [     | Next / previous tab                         |
+| Cmd+1 … Cmd+9       | Go to tab                                   |
+| Cmd+B               | Hide or show every panel but the terminals  |
+| Cmd+,               | Open Settings                               |
 
 The toolbar along the bottom of the window shows the focused pane: its status,
 preset (or renamed tab or Claude Code conversation title), directory, git
@@ -218,10 +251,11 @@ the focused pane's directory, a new [task](#tasks), a new [agent team](#teams),
 a [quick command](#quick-commands), the command palette (`Cmd+P`, which
 fuzzy-searches open sessions, tasks, runs, teams, quick commands, slash
 commands, layouts, themes, and app actions including **Open settings**,
-**New agent team**, **Review diff**, **Find in pane**, **Next attention**,
-**Reload page**, and **Compare agents**, with optional `>` commands and `@`
-sessions prefixes), split right or down, clear the pane, settings (`Cmd+,`),
-and hide or show the panels, and its menu switches layouts.
+**New agent team**, **Search conversations**, **Follow up**, **Review diff**,
+**Find in pane**, **Next attention**, **Reload page**, and **Compare agents**,
+with optional `>` commands and `@` sessions prefixes), split right or down,
+clear the pane, settings (`Cmd+,`), and hide or show the panels, and its menu
+switches layouts.
 When the window narrows, secondary toolbar buttons collapse into a **⋯**
 overflow menu. Clear ends the pane's process and starts its preset again in
 the same directory, with a new terminal and an empty status, activity log, and
@@ -384,10 +418,38 @@ Set `COCKPIT_AGENT_LOG=/path/to/file` to log every agent event and what it
 did to the pane's status (event names and statuses only; no payloads or
 message text).
 
+## Follow-ups
+
+What you type into a working agent becomes part of the turn it's on. A
+follow-up waits until that turn is over. Press Cmd+Shift+Enter, or right-click
+a session and choose **Follow up…**, and write the next prompt. Follow-ups go
+out one per finished turn, so a chain like "fix the bug", `/code-review`, "open
+a pull request" runs without you watching. Pick several agents in the dialog to
+send them all the same prompt, each when its own turn finishes. An agent that's
+at its prompt gets it right away.
+
+A turn that fails, on a usage limit for example, or that you stop holds the
+rest back until you click **Carry on** in the dialog, since they were written
+for work that didn't happen. Nothing is sent while an agent is asking for
+something, while subagents it started in the background are still running, while
+there's text in its prompt that you haven't sent, or during kids mode.
+
+Cockpit sees the keys you press, not what's in the agent's prompt, so sometimes
+it can't tell whether the prompt is empty: after the Up arrow brings back an
+earlier prompt, after you stop Claude Code before it answered (it puts your
+prompt back), or after a command such as `/model` that may still have a menu
+open. The follow-up waits then, and the dialog says why. Look at the agent, and
+click **Send now** if its prompt is empty.
+
+The number waiting shows on the session's row and in the toolbar (⇥, or ⏸ when
+held back). Click the toolbar's to see them, remove one, or send one now. They
+live in memory, so closing the pane or quitting Cockpit drops them. Widgets
+never see them.
+
 ## Activity
 
 The **Activity** panel under the Sessions list shows what the focused pane's
-agent has been doing. Click a session to switch to it. The panel has four
+agent has been doing. Click a session to switch to it. The panel has five
 tabs, each with a count:
 
 - **Log**: one line per event, newest at the bottom. It lists sessions
@@ -397,6 +459,7 @@ tabs, each with a count:
   ↳. Click a line to read all of it, such as a multi-line command or Claude's
   whole reply. **Events** and **Tools** filter the list, and the filter box
   narrows entries by tool name, command, file path, or text.
+- **Turns**: what each prompt changed in the checkout. See [Turns](#turns).
 - **Files**: the files the agent read or changed, most recent first, with lines
   added and removed. `A` marks a new file, `M` an edited one, and `R` one that
   was only read. Click a changed file in the repository to open its diff, or a
@@ -417,7 +480,8 @@ hand-started in a Shell pane) combine OSC 7501 status with
 edits, writes, deletes, and failed commands) and **Files** (with added and
 removed line counts from patches), leaving only **Agents** empty. Antigravity
 CLI panes log turn starts, turn ends, and waiting prompts from OSC 7501, so
-their **Files** and **Agents** tabs stay empty. Shell panes only have Git until
+their **Files** and **Agents** tabs stay empty. **Turns** works for all three.
+Shell panes only have Git, and other panes' turns in the same checkout, until
 an agent starts in them. The log is kept in memory, never written to disk, and
 never shown to widgets. Each pane keeps its newest 1,000 entries until the pane
 closes or Cockpit quits.
@@ -439,6 +503,49 @@ Right-click a line in the Log for what you can do with it:
 - An ExitPlanMode call: **Show plan** opens that plan (see [Plans](#plans)),
   and **Open in editor** and **Copy path** act on the plan file.
 - One of your prompts: save it as a slash command (see below), or copy it.
+
+### Turns
+
+The **Turns** tab has a row for each prompt an agent worked on in the focused
+pane's checkout, newest first, with how long it took and the files and lines
+that changed meanwhile. Cockpit compares the files on disk instead of reading
+the agent's tool calls, so it works the same for Claude Code, Codex, and
+Antigravity CLI, and changes made by shell commands count too. So does
+anything you or another agent changed in that checkout during the turn.
+Antigravity CLI doesn't say what the prompt was, so its turns are listed under
+the pane's name.
+
+Click a turn to see its diff in a review pane beside the terminal, where you can
+comment on lines and send them to an agent as usual. The focus stays on the
+terminal, so you can click through one turn after another. Right-click a turn
+to:
+
+- **Ask another agent to review** it, in a running pane or a new split.
+- **Copy prompt**.
+- **Put files back to before this turn…** Cockpit asks first, listing the files
+  it will write and delete, and asks again if there's more of that by the time
+  you answer. It undoes later turns in the checkout too, and anything you
+  changed since. Only files change: commits, branches, and what's staged stay
+  as they are. The files as they were are kept first and get a row of their own
+  (↺), so you can undo it the same way until Cockpit quits. Nothing is put back
+  while an agent is working in that checkout, or while a merge, rebase,
+  cherry-pick, or revert there is unfinished.
+
+Cockpit leaves a file alone when it can't be sure what was in it before the
+turn, or whether it was there at all, and the question names it. That's the case
+for files that git ignores, files too large to keep, and files that go through a
+git filter other than Git LFS, unless they had changes that weren't committed.
+
+To do this, Cockpit saves the checkout's files before and after each turn in
+`~/.cockpit/turns`. It writes nothing to your repository. Files over 50 MB are
+left out, and so are untracked files that git ignores, that are over 5 MB, or
+past the first 2,000 or 200 MB of them. The row's tooltip says how many were
+left out. When one checkout's copies take up more than 500 MB, its oldest turns
+lose theirs, and can't be shown or put back any more. The list lasts until
+Cockpit quits, and the saved files are deleted the next time it starts. Folders
+outside a git repository have no turns, and neither do remote panes. To turn
+this off, clear **Keep track of what each agent turn changes** in Settings, or
+set `turns` to `false` in `config.json`.
 
 ### Plans
 
@@ -466,9 +573,18 @@ another.
 - **Send terminal selection to an agent**: select text in any terminal pane and
   right-click to **Copy** or **Send selection to agent…** (targeting another
   running agent pane or a new split in the same directory).
-- **Compare agents side by side**: click **⇄ Compare** in the toolbar to pick
-  two agent presets, a directory, and a prompt, opening both agents side by side
-  in a new split tab with the same initial prompt.
+- **Compare agents side by side**: click **⇄ Compare** in the toolbar to give
+  two to four agents the same prompt, side by side in a new tab. Each gets a
+  [task](#tasks) of its own, on a branch named `compare/<name>/<agent>` that
+  starts from the remote's default branch, so they don't edit the same files.
+  The name comes from the prompt unless you type one. When you have a favorite,
+  right-click it in the Tasks panel and choose **Keep this one, discard the
+  other…**. Cockpit says what each of the others has that isn't saved anywhere
+  else, then deletes their worktrees and local branches. One that changes after
+  you answered is left alone. Clear **Give each
+  agent a worktree of its own** to run them all in one directory instead,
+  which suits questions better than edits and is the only way to include an
+  agent on another machine.
 
 Plans stay through `/clear`, so a plan is still there while Claude carries it
 out in a fresh conversation. Toolbar Clear and closing the pane drop them, as
@@ -597,7 +713,9 @@ with `gh pr list --head <branch>` about once a minute while a window is on
 screen, and stops asking about a pull request once it has merged. Click a task to show
 its pane, or to open its agent when no pane is open there. Right-click a task
 to open another preset in it, open its pull request, open its folder in your
-editor, copy its path or branch, or remove it. The prompts in
+editor, copy its path or branch, or remove it. For a task from **⇄ Compare**,
+you can also keep it and discard the ones it was compared with (see
+[comparison](#cross-agent-handoff-and-comparison)). The prompts in
 `itemActions.task` go in the same menu (see [Right-click
 prompts](#right-click-prompts)).
 
@@ -1019,8 +1137,8 @@ The `kidsMode` keybinding changes the shortcut.
 
 Press `Cmd+,` (or choose **Cockpit > Settings…**, or click the toolbar gear
 icon) to open the tabbed Settings dialog: **General** (editor, projects
-directory, terminal font, size, scrollback, copy on select), **Appearance**
-(live theme cards, layout switcher and reset, corner radius, panel spacing,
+directory, terminal font, size, scrollback, copy on select, turns),
+**Appearance** (live theme cards, layout switcher and reset, corner radius, panel spacing,
 scanlines, glow, and vignette overrides, a live terminal preview, and Option as
 Meta), **Presets**, **Quick Commands**, **Item Actions**, **Tasks**,
 **Widgets** (installed widgets, manifest errors, permission badges, **Reload
@@ -1065,7 +1183,8 @@ to `config.json.broken-<time>` before being replaced.
   "quickCommands": [
     { "id": "standup", "label": "Standup", "preset": "claude", "prompt": "/standup" }
   ],
-  "tasks": { "~/dev/cockpit": { "setup": "bun install", "copy": [".env"] } }
+  "tasks": { "~/dev/cockpit": { "setup": "bun install", "copy": [".env"] } },
+  "turns": true
 }
 ```
 
@@ -1096,6 +1215,7 @@ agent; see [Right-click prompts](#right-click-prompts).
 `quickCommands` holds prompts to run from a shortcut, in the background or in
 a tab; see [Quick commands](#quick-commands).
 `tasks` sets up each repository's new task worktrees; see [Tasks](#tasks).
+`turns` keeps track of what each agent turn changes; see [Turns](#turns).
 Set `COCKPIT_HOME` to use a different directory than `~/.cockpit`.
 
 ### Right-click prompts

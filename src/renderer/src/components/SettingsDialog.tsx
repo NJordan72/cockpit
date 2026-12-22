@@ -111,6 +111,7 @@ export function SettingsDialog({
   const [fontSize, setFontSize] = useState(String(config.terminal.fontSize))
   const [scrollback, setScrollback] = useState(String(config.terminal.scrollback))
   const [copyOnSelect, setCopyOnSelect] = useState(config.terminal.copyOnSelect)
+  const [turns, setTurns] = useState(config.turns)
 
   // Presets (keyed by stable unique uid)
   const [presets, setPresets] = useState<PresetDraft[]>(() => toPresetDrafts(config.presets))
@@ -141,6 +142,7 @@ export function SettingsDialog({
       fontSize,
       scrollback,
       copyOnSelect,
+      turns,
       presets,
       quickCommands,
       itemActions,
@@ -154,6 +156,7 @@ export function SettingsDialog({
       fontSize,
       scrollback,
       copyOnSelect,
+      turns,
       presets,
       quickCommands,
       itemActions,
@@ -511,6 +514,22 @@ export function SettingsDialog({
                 />
                 <span>Copy text to clipboard on mouse selection</span>
               </label>
+
+              <div className="settings-divider" />
+
+              <label className="settings-check">
+                <input
+                  type="checkbox"
+                  checked={turns}
+                  onChange={(e) => setTurns(e.target.checked)}
+                />
+                <span>Keep track of what each agent turn changes</span>
+              </label>
+              <span className="settings-help">
+                Copies changed files to ~/.cockpit/turns before and after each turn, for the
+                Activity panel&apos;s Turns tab. Your repositories aren&apos;t written to, and the
+                copies are deleted the next time Cockpit starts.
+              </span>
             </div>
           )}
 

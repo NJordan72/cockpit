@@ -23,6 +23,7 @@ import { clip, displayPath } from './activity'
 import type { AgentReport, AgentSignal } from './events'
 import { parseCodexCwd } from './history'
 import { shQuote } from './launch'
+import { codexMessage } from './messages'
 import type { ProgramStatus } from './osc'
 import { programSignal, ProgramStatusReader } from './programStatus'
 
@@ -47,6 +48,8 @@ export class CodexWatcher {
   private turn = false
   /** Codex is working on something that isn't a turn, like loading at startup. */
   private loading = false
+  /** The user pressed Esc or Ctrl+C during the turn, which may have stopped it. */
+  private stopping = false
 
   /** `prompted`: the command line gives Codex its first prompt. */
   constructor(prompted = false, reply?: (data: string) => void, onCwd?: (cwd: string) => void) {
@@ -56,7 +59,9 @@ export class CodexWatcher {
 
   /** What the user typed into the pane. */
   input(data: string): void {
-    if (sendsPrompt(data)) this.sent = true
+    // Tab sends too, or queues during a turn.
+    if (sendsPrompt(data) || (data === '\t' && !this.loading)) this.sent = true
+    if (this.turn && (data === '\x1b' || data === '\x03')) this.stopping = true
   }
 
   /** Turns one parsed ProgramStatus report into zero or more AgentReports. */
@@ -72,6 +77,7 @@ export class CodexWatcher {
           this.loading = true
           return reports
         }
+        if (!wasTurn) this.stopping = false
         this.turn = true
         this.queued = false
         // Carrying on after a request is part of the same turn.
@@ -92,7 +98,7 @@ export class CodexWatcher {
         if (report.state === 'done' || report.state === 'error') {
           add(programSignal('codex', report, null))
         } else if (wasTurn && report.state === 'idle') {
-          add({ kind: 'done', message: null })
+          add({ kind: 'done', message: null, ...(this.stopping ? { stopped: true } : {}) })
         } else if (!loaded) {
           add({ kind: 'idle', keepDone: true })
         }
@@ -165,6 +171,8 @@ export interface CodexToolOutput {
 
 export type CodexRecord =
   | { kind: 'cwd'; cwd: string; timestampMs: number | null }
+  /** What the user typed. */
+  | { kind: 'prompt'; text: string; timestampMs: number | null }
   | { kind: 'call'; callId: string | null; calls: CodexToolCall[]; timestampMs: number | null }
   | { kind: 'output'; output: CodexToolOutput; timestampMs: number | null }
 
@@ -837,6 +845,11 @@ export function parseCodexLine(
   if (type !== 'response_item') return null
   const itemType = str(payload.type)
 
+  if (itemType === 'message') {
+    const said = codexMessage(parsed)
+    return said?.role === 'user' ? { kind: 'prompt', text: said.text, timestampMs } : null
+  }
+
   if (itemType === 'function_call' || itemType === 'custom_tool_call') {
     const calls = parseFunctionOrCustomCall(payload, itemType === 'custom_tool_call', cwd, home)
     if (calls.length === 0) return null
@@ -971,6 +984,8 @@ export interface CodexTailerOptions {
   onTool: (paneId: string, call: CodexToolCall) => void
   onToolFailed: (paneId: string, label: string, error: string) => void
   onFiles: (paneId: string, files: readonly CodexFileOp[], cwd: string | null) => void
+  /** The user sent Codex a prompt. */
+  onPrompt?: (paneId: string, text: string) => void
 }
 
 /**
@@ -1049,6 +1064,14 @@ export class CodexSessionTailer {
       clearInterval(this.timer)
       this.timer = null
     }
+  }
+
+  /** The pane reading a session's rollout file, if one is. */
+  paneOf(sessionId: string): string | null {
+    for (const [file, paneId] of this.claimed) {
+      if (file.endsWith(`-${sessionId}.jsonl`)) return paneId
+    }
+    return null
   }
 
   /** The rollout file currently claimed by `paneId`, if any. */
@@ -1280,6 +1303,10 @@ export class CodexSessionTailer {
         record.timestampMs !== null &&
         record.timestampMs < pane.minTimestampMs
       ) {
+        continue
+      }
+      if (record.kind === 'prompt') {
+        this.opts.onPrompt?.(pane.paneId, record.text)
         continue
       }
       if (record.kind === 'call') {

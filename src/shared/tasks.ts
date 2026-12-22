@@ -55,6 +55,8 @@ export interface NewTask {
    * that exists already ignores it.
    */
   base?: string
+  /** Refuse a branch that exists already, here or on the remote, instead of checking it out. */
+  fresh?: true
 }
 
 export type NewTaskResult =
@@ -184,6 +186,16 @@ export function taskAt<T extends Pick<TaskInfo, 'path'>>(
  */
 export function mergedAndClean(t: TaskInfo): boolean {
   return t.pr?.state === 'merged' && t.changed === 0 && t.inPr
+}
+
+/** Nothing was committed, checked out, or left uncommitted in a task since `before` was read. */
+export function sameWork(now: TaskInfo, before: TaskInfo): boolean {
+  return (
+    now.branch === before.branch &&
+    now.head === before.head &&
+    now.changed === before.changed &&
+    now.unpushed === before.unpushed
+  )
 }
 
 /** The local branch goes too only when its work is merged on GitHub. */

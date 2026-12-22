@@ -1,22 +1,35 @@
 import { useEffect, useRef, useState } from 'react'
+import { compareName, MAX_COMPARE, MIN_COMPARE } from '@shared/compare'
 import type { Preset } from '@shared/config'
+import { validBranch } from '@shared/tasks'
 import { agentPresets } from '../agentSessions'
 import { defaultComparePresets } from '../handoff/model'
 import { RepoField } from '../tasks/RepoField'
 
+export interface CompareChoice {
+  /** One preset per agent, in the order they're laid out. */
+  presetIds: string[]
+  cwd: string
+  prompt: string
+  /** Names each agent's branch and worktree; null runs them all in `cwd` itself. */
+  name: string | null
+}
+
 interface Props {
   presets: Preset[]
-  /** Preset of the focused pane, used to pick the default left agent. */
+  /** Preset of the focused pane, used to pick the first agent. */
   focusedPresetId: string | null
   /** Directory suggested by default (usually the focused pane's cwd). */
   initialDir: string
-  onCompare: (leftPresetId: string, rightPresetId: string, cwd: string, prompt: string) => void
+  /** Starts them. What comes back is why it couldn't, which keeps the dialog up. */
+  onCompare: (choice: CompareChoice) => Promise<string | null>
   onCancel: () => void
 }
 
 /**
- * Opens two chosen agent presets side by side in a new split tab with the
- * same initial prompt.
+ * Gives one prompt to two to four agents, side by side in a new tab. Each
+ * works in a worktree of its own unless that's turned off, so they don't
+ * edit the same files.
  */
 export function CompareAgentsDialog({
   presets,
@@ -25,30 +38,62 @@ export function CompareAgentsDialog({
   onCompare,
   onCancel
 }: Props): React.JSX.Element {
+  const [worktrees, setWorktrees] = useState(true)
   const agents = agentPresets(presets)
-  const pool = agents.length > 0 ? agents : presets
-  const defaults = defaultComparePresets(presets, focusedPresetId)
-  const [leftId, setLeftId] = useState(defaults?.[0] ?? pool[0]?.id ?? '')
-  const [rightId, setRightId] = useState(defaults?.[1] ?? pool[0]?.id ?? '')
+  const all = agents.length > 0 ? agents : presets
+  // Worktrees are on this machine, so an agent on another can't have one.
+  const pool = worktrees ? all.filter((p) => !p.host) : all
+  const [chosen, setChosen] = useState<string[]>(
+    () => defaultComparePresets(presets, focusedPresetId) ?? []
+  )
+  const presetIds = chosen.map((id) => (pool.some((p) => p.id === id) ? id : (pool[0]?.id ?? '')))
   const [cwd, setCwd] = useState(initialDir)
   const [prompt, setPrompt] = useState('')
+  /** Null follows the prompt. */
+  const [typedName, setTypedName] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const promptRef = useRef<HTMLTextAreaElement>(null)
 
+  // Once it opens, and when starting them failed: a disabled field loses the focus.
   useEffect(() => {
-    promptRef.current?.focus()
-  }, [])
+    if (!busy) promptRef.current?.focus()
+  }, [busy])
 
-  const trimmedPrompt = prompt.trim()
-  const trimmedCwd = cwd.trim()
-  const canSubmit = Boolean(leftId && rightId && trimmedCwd && trimmedPrompt)
+  const name = (typedName ?? compareName(prompt)).trim()
+  const nameOk = !worktrees || (!name.includes('/') && validBranch(`compare/${name}/agent`))
+  const canSubmit =
+    !busy && presetIds.every(Boolean) && cwd.trim() !== '' && prompt.trim() !== '' && nameOk
 
-  const submit = (): void => {
+  const submit = async (): Promise<void> => {
     if (!canSubmit) return
-    onCompare(leftId, rightId, trimmedCwd, trimmedPrompt)
+    setBusy(true)
+    setError(null)
+    const failed = await onCompare({
+      presetIds,
+      cwd: cwd.trim(),
+      prompt: prompt.trim(),
+      name: worktrees ? name : null
+    })
+    // Started, so the dialog is gone.
+    if (failed === null) return
+    setBusy(false)
+    setError(failed)
+  }
+
+  const change = (fn: () => void): void => {
+    fn()
+    setError(null)
+  }
+
+  /** For buttons that can go with what they did. Esc only works with the focus in here. */
+  const changeAgents = (next: string[]): void => {
+    change(() => setChosen(next))
+    promptRef.current?.focus()
   }
 
   return (
-    <div className="picker-backdrop" onMouseDown={onCancel}>
+    <div className="picker-backdrop" onMouseDown={busy ? undefined : onCancel}>
       <form
         className="secret-prompt task-dialog compare-dialog"
         role="dialog"
@@ -56,10 +101,10 @@ export function CompareAgentsDialog({
         onMouseDown={(e) => e.stopPropagation()}
         onSubmit={(e) => {
           e.preventDefault()
-          submit()
+          void submit()
         }}
         onKeyDown={(e) => {
-          if (e.key === 'Escape') {
+          if (e.key === 'Escape' && !busy) {
             e.preventDefault()
             onCancel()
           }
@@ -67,48 +112,65 @@ export function CompareAgentsDialog({
       >
         <div className="task-dialog-head">
           <span className="secret-title">Compare agents</span>
+          {chosen.length < MAX_COMPARE && (
+            <button
+              type="button"
+              className="compare-add"
+              disabled={busy}
+              onClick={() => {
+                const unused = pool.find((p) => !presetIds.includes(p.id)) ?? pool[0]
+                if (unused) changeAgents([...chosen, unused.id])
+              }}
+            >
+              + Add agent
+            </button>
+          )}
         </div>
 
-        <div className="compare-row">
-          <span className="secret-label compare-side">Left</span>
-          <div className="picker-presets" role="radiogroup" aria-label="Left agent">
-            {pool.map((p) => (
+        {presetIds.map((id, i) => (
+          <div className="compare-row" key={i}>
+            <span className="secret-label compare-side">{i + 1}</span>
+            <div className="picker-presets" role="radiogroup" aria-label={`Agent ${String(i + 1)}`}>
+              {pool.map((p) => (
+                <button
+                  type="button"
+                  key={p.id}
+                  role="radio"
+                  aria-checked={p.id === id}
+                  className={p.id === id ? 'on' : ''}
+                  disabled={busy}
+                  onClick={() =>
+                    change(() => setChosen(chosen.map((c, j) => (j === i ? p.id : c))))
+                  }
+                >
+                  {p.name}
+                </button>
+              ))}
+            </div>
+            {chosen.length > MIN_COMPARE && (
               <button
                 type="button"
-                key={p.id}
-                role="radio"
-                aria-checked={p.id === leftId}
-                className={p.id === leftId ? 'on' : ''}
-                onClick={() => setLeftId(p.id)}
+                className="compare-remove"
+                aria-label={`Remove agent ${String(i + 1)}`}
+                title="Remove"
+                disabled={busy}
+                onClick={() => changeAgents(chosen.filter((_, j) => j !== i))}
               >
-                {p.name}
+                ×
               </button>
-            ))}
+            )}
           </div>
-        </div>
-
-        <div className="compare-row">
-          <span className="secret-label compare-side">Right</span>
-          <div className="picker-presets" role="radiogroup" aria-label="Right agent">
-            {pool.map((p) => (
-              <button
-                type="button"
-                key={p.id}
-                role="radio"
-                aria-checked={p.id === rightId}
-                className={p.id === rightId ? 'on' : ''}
-                onClick={() => setRightId(p.id)}
-              >
-                {p.name}
-              </button>
-            ))}
-          </div>
-        </div>
+        ))}
 
         <label className="secret-label" htmlFor="compare-cwd">
-          Directory
+          {worktrees ? 'Repository' : 'Directory'}
         </label>
-        <RepoField id="compare-cwd" value={cwd} disabled={false} onChange={setCwd} />
+        <RepoField
+          id="compare-cwd"
+          value={cwd}
+          disabled={busy}
+          onChange={(dir) => change(() => setCwd(dir))}
+        />
 
         <label className="secret-label" htmlFor="compare-prompt">
           Prompt
@@ -119,23 +181,63 @@ export function CompareAgentsDialog({
           className="picker-input task-prompt"
           rows={4}
           spellCheck={false}
-          placeholder="Prompt sent to both agents side by side"
+          placeholder="Prompt sent to every agent"
           value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
+          disabled={busy}
+          onChange={(e) => change(() => setPrompt(e.target.value))}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault()
-              submit()
+              void submit()
             }
           }}
         />
 
+        <label className="settings-check compare-worktrees">
+          <input
+            type="checkbox"
+            checked={worktrees}
+            disabled={busy}
+            onChange={(e) => change(() => setWorktrees(e.target.checked))}
+          />
+          <span>Give each agent a worktree of its own</span>
+        </label>
+        {worktrees && (
+          <>
+            <label className="secret-label" htmlFor="compare-name">
+              Name
+            </label>
+            <input
+              id="compare-name"
+              className={`picker-input${name && !nameOk ? ' invalid' : ''}`}
+              spellCheck={false}
+              autoComplete="off"
+              placeholder="from the prompt"
+              value={typedName ?? name}
+              disabled={busy}
+              onChange={(e) => change(() => setTypedName(e.target.value))}
+            />
+          </>
+        )}
+
         <p className="secret-hint">
-          Opens both agents side by side in a new tab with the same initial prompt.
+          {error ? (
+            <span className="task-error">{error}</span>
+          ) : busy ? (
+            'Fetching and making the worktrees…'
+          ) : worktrees ? (
+            <>
+              Each starts from the remote&apos;s default branch, on{' '}
+              <code>compare/{name || '<name>'}/&lt;agent&gt;</code>. Right-click the one you like in
+              the Tasks panel to keep it and discard the others.
+            </>
+          ) : (
+            'They all work in this directory, so use it for questions rather than edits.'
+          )}
         </p>
 
         <div className="secret-actions">
-          <button type="button" onClick={onCancel}>
+          <button type="button" disabled={busy} onClick={onCancel}>
             Cancel
           </button>
           <button type="submit" className="primary" disabled={!canSubmit}>

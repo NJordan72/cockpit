@@ -41,6 +41,8 @@ interface Props {
   inputRef: React.RefObject<HTMLInputElement | null>
   onLaunch: (presetId: string, cwd: string) => void
   onRestore: (resume: boolean) => void
+  /** Search past conversations, to pick one up again. */
+  onSearch: () => void
   /** Discovered SSH hosts from ~/.ssh/config (optional; also loaded from window.cockpit.ssh.list if wired). */
   sshHosts?: readonly SshHostEntry[]
 }
@@ -58,6 +60,7 @@ export function Launcher({
   inputRef,
   onLaunch,
   onRestore,
+  onSearch,
   sshHosts
 }: Props): React.JSX.Element {
   // Presets that run a command are the agents; a plain shell is a Cmd+T away.
@@ -307,6 +310,15 @@ export function Launcher({
             </span>
           )}
           <span className="launcher-spacer" />
+          <button
+            type="button"
+            tabIndex={-1}
+            className="launcher-restore"
+            title="Find a past conversation with any agent by what was said, and pick it up again"
+            onClick={onSearch}
+          >
+            Search conversations…
+          </button>
           {restoreTabs > 0 && (
             <div className="launcher-restore-group">
               {canResume && (

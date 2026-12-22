@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, setSystemTime } from 'bun:test'
 import type { AgentReport, AgentSignal } from './events'
-import { DEFAULT_TIMINGS, StatusTracker, type PaneStatus } from './tracker'
+import { DEFAULT_TIMINGS, onTurn, StatusTracker, type PaneStatus } from './tracker'
 
 const report = (
   signal: AgentSignal,
@@ -107,7 +107,9 @@ describe('with hooks', () => {
     expect(state()).toMatchObject({ status: 'working', message: null })
     tracker.report('t1', report({ kind: 'done', message: 'All set' }))
     expect(state()).toMatchObject({ status: 'done', doneMessage: 'All set' })
-    expect(changes.map((c) => c[2])).toEqual(['idle', 'working', 'needs-input', 'working', 'done'])
+    // The second is the first report: until then, idle was a guess.
+    const seen = ['idle', 'idle', 'working', 'needs-input', 'working', 'done']
+    expect(changes.map((c) => c[2])).toEqual(seen)
   })
 
   it('keeps needs-input while another tool finishes during the dialog', () => {
@@ -486,5 +488,88 @@ describe('with hooks', () => {
     expect(status('sh1')).toBe('working')
     vi.advanceTimersByTime(DEFAULT_TIMINGS.quietMs + 50)
     expect(status('sh1')).toBe('idle')
+  })
+})
+
+describe('how a turn ended', () => {
+  const last = (): [number, string | null] => [state().turns, state().lastTurn]
+
+  beforeEach(() => {
+    tracker.spawn('p1', 't1', 'claude')
+  })
+
+  it('counts turns the agent finished, failed, or was stopped in', () => {
+    expect(last()).toEqual([0, null])
+    tracker.report('t1', report({ kind: 'working', clears: true }))
+    expect(last()).toEqual([0, null])
+    tracker.report('t1', report({ kind: 'done', message: null }))
+    expect(last()).toEqual([1, 'done'])
+    // Looking at the pane isn't another turn.
+    tracker.seen('p1')
+    expect(last()).toEqual([1, 'done'])
+
+    tracker.report('t1', report({ kind: 'working', clears: true }))
+    tracker.report('t1', report({ kind: 'done', message: 'rate_limit', failed: true }))
+    expect(last()).toEqual([2, 'failed'])
+
+    tracker.report('t1', report({ kind: 'working', clears: true }))
+    tracker.report('t1', report({ kind: 'waiting', key: 'k', message: 'May I?' }))
+    expect(last()).toEqual([2, 'failed'])
+    tracker.report('t1', report({ kind: 'idle' }))
+    expect(last()).toEqual([3, 'stopped'])
+  })
+
+  it('takes a turn that goes quiet for stopped, and corrects that if it finishes', () => {
+    tracker.report('t1', report({ kind: 'working', clears: true }))
+    vi.advanceTimersByTime(DEFAULT_TIMINGS.hookedQuietMs + 1)
+    expect(last()).toEqual([1, 'stopped'])
+    tracker.report('t1', report({ kind: 'done', message: null }))
+    expect(last()).toEqual([2, 'done'])
+  })
+
+  it("doesn't take an agent that's drawing its first screen for one on a turn", () => {
+    stream(1200)
+    expect(status()).toBe('working')
+    expect(onTurn(state())).toBe(false)
+    // It never said a thing, and went quiet.
+    vi.advanceTimersByTime(DEFAULT_TIMINGS.quietMs + 50)
+    expect(status()).toBe('idle')
+    expect(last()).toEqual([0, null])
+    // Or it says that it's ready.
+    stream(1200)
+    tracker.report('t1', report({ kind: 'idle' }))
+    expect(status()).toBe('idle')
+    expect(last()).toEqual([0, null])
+    tracker.report('t1', report({ kind: 'working', clears: true }))
+    expect(onTurn(state())).toBe(true)
+  })
+
+  it('has a turn begin with the first report when output already looked like one', () => {
+    stream(1200)
+    expect(onTurn(state())).toBe(false)
+    tracker.report('t1', report({ kind: 'working', clears: true }))
+    expect(onTurn(state())).toBe(true)
+    tracker.report('t1', report({ kind: 'done', message: null }))
+    expect(last()).toEqual([1, 'done'])
+  })
+
+  it('counts a /compact the user ran as finished', () => {
+    tracker.report('t1', report({ kind: 'working' }))
+    tracker.report('t1', report({ kind: 'idle', finished: true }))
+    expect(last()).toEqual([1, 'done'])
+  })
+
+  it('says so for a turn that ends while the user is looking', () => {
+    tracker.close()
+    tracker = new StatusTracker(
+      () => undefined,
+      undefined,
+      () => true
+    )
+    tracker.spawn('p1', 't1', 'codex')
+    tracker.reportPane('p1', report({ kind: 'working', clears: true }))
+    tracker.reportPane('p1', report({ kind: 'done', message: null, stopped: true }))
+    expect(status()).toBe('idle')
+    expect(last()).toEqual([1, 'stopped'])
   })
 })

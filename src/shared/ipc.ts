@@ -1,6 +1,7 @@
 // IPC channel names and payload types shared by main, preload, and renderer.
 import type { ActivityUpdate, GitStatus, PaneActivity } from './activity'
 import type { CommandList, CommandScope, SaveCommand, SaveResult } from './commands'
+import type { CompareRequest, CompareResult } from './compare'
 import type {
   Action,
   AppearanceSettings,
@@ -13,6 +14,8 @@ import type {
   SshHostEntry,
   WindowView
 } from './config'
+import type { ConversationPart, ConversationQuery, ConversationUpdate } from './conversations'
+import type { FollowUpAction, FollowUpQueue, FollowUpResult, FollowUpSummary } from './followUps'
 import type { LocalServer } from './ports'
 import type { PrAct, PrActResult, PrDetailResult, PrList, PrLogResult, PrRef } from './prs'
 import type { ReviewDiffResult, ReviewRef } from './review'
@@ -43,6 +46,7 @@ import type {
   TeamView
 } from './teams'
 import type { ThemeDefinition } from './theme'
+import type { RestoreResult, TurnInfo } from './turns'
 import type {
   PaneLabel,
   SecretPrompt,
@@ -112,6 +116,18 @@ export const IPC = {
   prsPane: 'prs:pane',
   reviewDiff: 'review:diff',
   reviewPane: 'review:pane',
+  turnsList: 'turns:list',
+  turnsChanged: 'turns:changed',
+  turnsRestore: 'turns:restore',
+  turnsReview: 'turns:review',
+  followUpsGet: 'follow-ups:get',
+  followUpsChanged: 'follow-ups:changed',
+  followUpsAdd: 'follow-ups:add',
+  followUpsAct: 'follow-ups:act',
+  conversationsSearch: 'conversations:search',
+  conversationsFound: 'conversations:found',
+  conversationsPart: 'conversations:part',
+  conversationsRelease: 'conversations:release',
   tasksList: 'tasks:list',
   tasksChanged: 'tasks:changed',
   tasksRefresh: 'tasks:refresh',
@@ -123,6 +139,8 @@ export const IPC = {
   tasksOpen: 'tasks:open',
   tasksDraft: 'tasks:draft',
   tasksDetectSetup: 'tasks:detect-setup',
+  tasksCompare: 'tasks:compare',
+  tasksKeep: 'tasks:keep',
   runsList: 'runs:list',
   runsChanged: 'runs:changed',
   runsDraft: 'runs:draft',
@@ -184,6 +202,8 @@ export interface PaneSession extends SessionInfo {
   ports: LocalServer[]
   /** Team membership metadata when this pane belongs to a cross-harness team. */
   team?: PaneTeamInfo | null
+  /** Prompts waiting for the agent's turn to finish, or null with none. */
+  followUps?: FollowUpSummary | null
 }
 
 export interface PtyCreateOptions {
@@ -201,7 +221,7 @@ export interface PtyCreateOptions {
    * session picker; `'last'` resumes `sessionId` or the directory's latest.
    */
   resume?: boolean | 'last'
-  /** Specific agent session to resume (Claude Code), used with `resume: 'last'`. */
+  /** Specific agent session to resume, used with `resume: 'last'`. */
   sessionId?: string
   /** The agent's first prompt, for a new session. */
   prompt?: string
@@ -250,6 +270,8 @@ export interface ReviewPaneRequest {
   focusFile?: string
   /** A new tab, or split beside the focused pane. */
   where: 'tab' | 'row'
+  /** Leave the focused pane as it is when the review shows beside it. */
+  keepFocus?: boolean
 }
 
 /** A local dev-server web pane to open beside a terminal pane. */
@@ -490,6 +512,37 @@ export interface CockpitApi {
     onDraft(cb: (draft: TaskDraft) => void): () => void
     /** Inspect a repo for untracked .env* files and lockfiles to suggest worktree setup. */
     detectSetup(repo: string): Promise<RepoSetupSuggestion | null>
+    /** Makes a task for each agent being compared, all or none. */
+    compare(req: CompareRequest): Promise<CompareResult>
+    /** Keeps this task of a comparison and discards the others, after asking. True once they're gone. */
+    keep(path: string): Promise<boolean>
+  }
+  turns: {
+    /** Every turn since Cockpit started, in any pane, oldest first. */
+    list(): Promise<TurnInfo[]>
+    /** A turn started, or something about it changed. */
+    onChange(cb: (turn: TurnInfo) => void): () => void
+    /** Puts the checkout's files back to how they were before a turn, after asking. */
+    restore(id: string): Promise<RestoreResult>
+    /** A prompt that asks another agent to review a turn's changes, or null when there are none. */
+    reviewPrompt(id: string): Promise<string | null>
+  }
+  followUps: {
+    get(paneId: string): Promise<FollowUpQueue>
+    onChange(cb: (queue: FollowUpQueue) => void): () => void
+    /** Queues a prompt for when the agent's turn finishes, or sends it now if it's at its prompt. */
+    add(paneId: string, text: string): Promise<FollowUpResult>
+    /** `id` names the prompt to remove or to send now. */
+    act(paneId: string, action: FollowUpAction, id?: string): void
+  }
+  conversations: {
+    /** Starts a search, in place of this window's last one. Results come through onFound. */
+    search(searchId: number, query: ConversationQuery): void
+    onFound(cb: (update: ConversationUpdate) => void): () => void
+    /** The messages around one of a conversation's, for the preview. */
+    part(key: string, index: number): Promise<ConversationPart | null>
+    /** The dialog closed: stop searching, and let go of what was read. */
+    release(): void
   }
   runs: {
     /** Every confirmed run, newest first, with its items' states. */
@@ -547,8 +600,11 @@ export interface CockpitApi {
     onOpenPane(cb: (req: PrPaneRequest) => void): () => void
   }
   review: {
-    /** Unified diff of changes since merge-base with the remote default branch, plus uncommitted/untracked files. */
-    diff(dir: string): Promise<ReviewDiffResult>
+    /**
+     * Unified diff of changes since merge-base with the remote default branch, plus
+     * uncommitted/untracked files. With `turn`, only what that agent turn changed.
+     */
+    diff(dir: string, turn?: string): Promise<ReviewDiffResult>
     /** Opens a diff review pane in the window with terminals the user last worked in. */
     openPane(req: ReviewPaneRequest): void
     /** Another window asked this one to open a diff review pane. */

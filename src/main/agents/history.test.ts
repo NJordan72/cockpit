@@ -192,6 +192,12 @@ describe('usage history', () => {
     expect(await hasAgentSession('codex', '/dev/b', homes)).toBe(false)
     expect(await hasAgentSession('agy', '/dev/a', homes)).toBe(true)
     expect(await hasAgentSession('agy', '/dev/b', homes)).toBe(false)
+    // A session named by its id is looked for by that, not by what else ran there.
+    expect(await hasAgentSession('codex', '/dev/a', homes, 'a')).toBe(true)
+    expect(await hasAgentSession('codex', '/dev/a', homes, 'missing')).toBe(false)
+    expect(await hasAgentSession('agy', '/dev/b', homes, 'conv-a')).toBe(true)
+    expect(await hasAgentSession('agy', '/dev/a', homes, 'missing')).toBe(false)
+    expect(await hasAgentSession('agy', '/dev/a', homes, '../escape')).toBe(false)
   })
 
   it('finds Claude sessions through a symlinked working directory', async () => {

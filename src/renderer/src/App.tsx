@@ -24,6 +24,7 @@ import {
 import { builtInLayout, layoutChoices } from '@shared/layouts'
 import { resolveTheme, themeVars, type ResolvedTheme, type ThemeDefinition } from '@shared/theme'
 import type { BashCommand } from '@shared/activity'
+import type { ConversationHit } from '@shared/conversations'
 import type {
   AppearanceCommand,
   PaneSession,
@@ -49,7 +50,7 @@ import { newSessionTarget, presetAgent } from './agentSessions'
 import { CommandPalette } from './components/CommandPalette'
 import type { PaletteEffect } from './components/commandPaletteModel'
 import { Launcher } from './components/Launcher'
-import { CompareAgentsDialog } from './components/CompareAgentsDialog'
+import { CompareAgentsDialog, type CompareChoice } from './components/CompareAgentsDialog'
 import { Picker } from './components/Picker'
 import { QuickCommandDialog } from './components/QuickCommandDialog'
 import { SaveCommandDialog } from './components/SaveCommandDialog'
@@ -59,6 +60,9 @@ import { SettingsDialog } from './components/SettingsDialog'
 import { TabBar } from './components/TabBar'
 import { Toolbar } from './components/Toolbar'
 import { Workspace } from './components/Workspace'
+import { ConversationDialog, type ConversationScope } from './conversations/ConversationDialog'
+import { resumePreset } from './conversations/model'
+import { FollowUpDialog } from './followUps/FollowUpDialog'
 import { AgentHandoffContext, type AgentHandoffEnv } from './handoff/context'
 import type { AgentHandoffTarget } from './handoff/model'
 import { Clock } from './frame/Clock'
@@ -106,6 +110,8 @@ import { useTasks } from './tasks/useTasks'
 import { TeamDialog } from './teams/TeamDialog'
 import { TeamsPanel } from './teams/TeamsPanel'
 import { useTeams } from './teams/useTeams'
+import type { TurnActions } from './turns/TurnsView'
+import { useTurns } from './turns/useTurns'
 import { setWidgetTheme, startWidgetHost } from './widgets/host'
 import { WidgetFrame } from './widgets/WidgetFrame'
 
@@ -141,7 +147,8 @@ const OWN_ACTIONS: readonly Action[] = [
   'showPlan',
   'nextAttention',
   'commandPalette',
-  'openSettings'
+  'openSettings',
+  'followUp'
 ]
 
 /** Give a pane the keyboard, whether it's a terminal or a web page. */
@@ -202,6 +209,10 @@ export function App(): React.JSX.Element {
   const [compareOpen, setCompareOpen] = useState(false)
   /** The New agent team dialog is up. */
   const [teamDialogOpen, setTeamDialogOpen] = useState(false)
+  /** The Follow up dialog is up, and the pane it was opened for. */
+  const [followUp, setFollowUp] = useState<{ paneId: string | null } | null>(null)
+  /** The conversation search is up, and the project it can be kept to. */
+  const [searching, setSearching] = useState<{ here: ConversationScope | null } | null>(null)
   /** The New task dialog: what it starts with, and the repository it suggests. */
   const [taskDialog, setTaskDialog] = useState<{
     key: number
@@ -212,6 +223,7 @@ export function App(): React.JSX.Element {
   const tasks = useTasks()
   const runs = useRuns()
   const teams = useTeams()
+  const turns = useTurns()
   /** Submitted runs waiting for the user, each with the repository the dialog suggests; the first is shown. */
   const [runDrafts, setRunDrafts] = useState<{ draft: RunDraft; repo: string }[]>([])
   const loaded = useRef(false)
@@ -350,6 +362,8 @@ export function App(): React.JSX.Element {
   const paletteOpenRef = useRef(paletteOpen)
   const compareOpenRef = useRef(compareOpen)
   const teamDialogOpenRef = useRef(teamDialogOpen)
+  const followUpRef = useRef(followUp)
+  const searchingRef = useRef(searching)
   const runDraftsRef = useRef(runDrafts)
   const tasksRef = useRef(tasks)
   const teamsRef = useRef(teams)
@@ -371,6 +385,8 @@ export function App(): React.JSX.Element {
     paletteOpenRef.current = paletteOpen
     compareOpenRef.current = compareOpen
     teamDialogOpenRef.current = teamDialogOpen
+    followUpRef.current = followUp
+    searchingRef.current = searching
     runDraftsRef.current = runDrafts
     tasksRef.current = tasks
     teamsRef.current = teams
@@ -741,6 +757,37 @@ export function App(): React.JSX.Element {
     [api]
   )
 
+  /** The conversation search, which can be kept to the focused pane's repository and its tasks. */
+  const openSearch = useCallback(async () => {
+    if (kidsRef.current) return
+    const focusedNow = sessionsRef.current.find((s) => s.focused) ?? null
+    const inTask = focusedNow ? taskAt(tasksRef.current, focusedNow.cwd) : null
+    const scopeOf = (root: string | null | undefined): ConversationScope | null =>
+      root
+        ? {
+            label: root.split('/').filter(Boolean).pop() ?? root,
+            dirs: [root, ...tasksRef.current.filter((t) => t.repo === root).map((t) => t.path)]
+          }
+        : null
+    setPicker(null)
+    setPaletteOpen(false)
+    setOpeningUrl(false)
+    const opened = { here: scopeOf(inTask?.repo) }
+    setSearching(opened)
+    if (inTask || !focusedNow) return
+    // Git can take a while in a large repository, so the dialog doesn't wait for it.
+    const git = await api.activity.git(focusedNow.id)
+    setSearching((s) => (s === opened ? { here: scopeOf(git?.root) } : s))
+  }, [api])
+
+  const openFollowUp = useCallback((paneId: string | null) => {
+    if (kidsRef.current) return
+    setPicker(null)
+    setPaletteOpen(false)
+    setOpeningUrl(false)
+    setFollowUp({ paneId })
+  }, [])
+
   /** The dialog for a submitted run, suggesting the focused pane's repository like the New task dialog. */
   const openRunDialog = useCallback(
     async (draft: RunDraft) => {
@@ -913,6 +960,12 @@ export function App(): React.JSX.Element {
         case 'findInPane':
           if (tab) terminalFinders.get(tab.activePaneId)?.()
           return
+        case 'searchConversations':
+          void openSearch()
+          return
+        case 'followUp':
+          openFollowUp(sessionsRef.current.find((s) => s.focused)?.id ?? null)
+          return
         default: {
           const n = /^goToTab(\d)$/.exec(action)?.[1]
           if (n)
@@ -924,7 +977,18 @@ export function App(): React.JSX.Element {
         }
       }
     },
-    [api, terminals, openPicker, openShell, openTaskDialog, runAppearance, showPlan, revealPane]
+    [
+      api,
+      terminals,
+      openPicker,
+      openShell,
+      openTaskDialog,
+      openSearch,
+      openFollowUp,
+      runAppearance,
+      showPlan,
+      revealPane
+    ]
   )
 
   // A window without terminals passed this one an action.
@@ -945,6 +1009,8 @@ export function App(): React.JSX.Element {
       paletteOpenRef.current ||
       compareOpenRef.current ||
       teamDialogOpenRef.current ||
+      followUpRef.current !== null ||
+      searchingRef.current !== null ||
       runDraftsRef.current.length > 0,
     []
   )
@@ -1030,6 +1096,8 @@ export function App(): React.JSX.Element {
         setCompareOpen(false)
         setTeamDialogOpen(false)
         setSettingsOpen(false)
+        setFollowUp(null)
+        setSearching(null)
       } else requestAnimationFrame(focusWorkspace)
     })
     void api.kids.active().then((active) => {
@@ -1264,11 +1332,13 @@ export function App(): React.JSX.Element {
       }
       const open = findReviewPane(layoutRef.current.tabs, req.review.dir)
       if (open) {
+        dispatch({ type: 'setReviewTurn', paneId: open.paneId, turn: req.review.turn ?? null })
         const focusFile = req.focusFile
         if (focusFile) {
           setReviewFocusFiles((prev) => ({ ...prev, [open.paneId]: focusFile }))
         }
-        revealPane(open.paneId)
+        const showing = open.tabId === layoutRef.current.activeTabId
+        if (!req.keepFocus || !showing) revealPane(open.paneId)
         return
       }
       setPicker(null)
@@ -1280,7 +1350,13 @@ export function App(): React.JSX.Element {
       }
       const tab = activeTab(layoutRef.current)
       if (req.where === 'row' && tab) {
-        dispatch({ type: 'split', paneId: tab.activePaneId, direction: 'row', pane })
+        dispatch({
+          type: 'split',
+          paneId: tab.activePaneId,
+          direction: 'row',
+          pane,
+          keepFocus: req.keepFocus
+        })
       } else dispatch({ type: 'newTab', pane })
     },
     [api, terminals, revealPane]
@@ -1493,22 +1569,80 @@ export function App(): React.JSX.Element {
     [api, terminals]
   )
 
+  const turnActions = useMemo<TurnActions>(
+    () => ({
+      onReview: (turn) =>
+        openReview({
+          review: {
+            dir: turn.root,
+            turn: turn.id,
+            ...(turn.branch ? { branch: turn.branch } : {})
+          },
+          ...(turn.branch ? { title: turn.branch } : {}),
+          where: 'row',
+          // The Turns list follows the focused pane, so moving the focus would take it away.
+          keepFocus: true
+        }),
+      onHandOff: handOffAgent
+    }),
+    [openReview, handOffAgent]
+  )
+
+  /** The turn a review pane on screen shows, which the Turns list marks. */
+  const shownTurn = useMemo(() => {
+    const tab = activeTab(layout)
+    return (tab && allPanes(tab.root).find((p) => p.review?.turn)?.review?.turn) ?? null
+  }, [layout])
+
+  /** Picks a past conversation up again where it ran, or shows the pane it's open in. */
+  const openConversation = useCallback(
+    (hit: ConversationHit, where: 'tab' | 'row') => {
+      const c = configRef.current
+      setSearching(null)
+      if (hit.paneId) {
+        revealPane(hit.paneId)
+        return
+      }
+      const preset = c && resumePreset(c.presets, hit.agent, c.launcher.presetId)
+      if (!preset) return
+      setRestorable(null)
+      const pane: PaneNode = {
+        ...makePane(preset.id, hit.cwd),
+        resume: 'last',
+        sessionId: hit.id
+      }
+      const tab = activeTab(layoutRef.current)
+      if (where === 'row' && tab) {
+        dispatch({ type: 'split', paneId: tab.activePaneId, direction: 'row', pane })
+      } else dispatch({ type: 'newTab', pane })
+    },
+    [revealPane]
+  )
+
   const agentHandoffEnv = useMemo<AgentHandoffEnv>(
     () => ({ presets: config?.presets ?? [], sessions, handOff: handOffAgent }),
     [config?.presets, sessions, handOffAgent]
   )
 
+  /** Starts a comparison: its agents side by side in a new tab, each in its own worktree if asked. */
   const openCompare = useCallback(
-    (leftPresetId: string, rightPresetId: string, cwd: string, prompt: string) => {
+    async ({ presetIds, cwd, prompt, name }: CompareChoice): Promise<string | null> => {
+      let at = presetIds.map((presetId) => ({ presetId, path: cwd }))
+      if (name !== null) {
+        const r = await api.tasks.compare({ repo: cwd, name, presetIds })
+        if (!r.ok) return r.error
+        at = r.contenders
+      }
+      const panes = at.map((a) => ({ ...makePane(a.presetId, a.path), prompt }))
+      const first = panes[0]
+      if (!first) return 'There are no agents to compare'
       setCompareOpen(false)
       setRestorable(null)
-      dispatch({
-        type: 'newSplitTab',
-        left: { ...makePane(leftPresetId, cwd), prompt },
-        right: { ...makePane(rightPresetId, cwd), prompt }
-      })
+      // The tab gets no name of its own: it would go in front of each agent's in Sessions.
+      dispatch({ type: 'newTeamTab', root: buildTeamSplitTree(panes), activePaneId: first.id })
+      return null
     },
-    []
+    [api]
   )
 
   const closeCompare = useCallback(() => {
@@ -1783,6 +1917,7 @@ export function App(): React.JSX.Element {
             onSelect={revealPane}
             onCompact={(paneId) => sendPrompt(paneId, '/compact')}
             onFreshPane={(s) => openInTask(s.cwd, s.presetId)}
+            onFollowUp={openFollowUp}
             onOpenPort={openPort}
             onDismiss={
               terminals
@@ -1831,6 +1966,13 @@ export function App(): React.JSX.Element {
               openReview({ review: { dir }, ...(focusFile ? { focusFile } : {}), where: 'row' })
             }
             onPrompt={runItemPrompt}
+            turns={turns}
+            turnsEnabled={config.turns}
+            turnActions={turnActions}
+            shownTurn={shownTurn}
+            presets={config.presets}
+            sessions={sessions}
+            canSplit={terminals && layout.tabs.some((t) => findPane(t.root, focused.id) !== null)}
           />
         ) : null
       case 'prs':
@@ -1985,6 +2127,7 @@ export function App(): React.JSX.Element {
                             theme={terminalTheme}
                             labels={labels}
                             reviewFocusFiles={reviewFocusFiles}
+                            turns={turns}
                             teams={teams}
                             onRevealPane={revealPane}
                             onReopenTeamMember={reopenTeamMember}
@@ -2017,6 +2160,7 @@ export function App(): React.JSX.Element {
                       inputRef={launcherInput}
                       onLaunch={launch}
                       onRestore={restore}
+                      onSearch={() => void openSearch()}
                     />
                   )}
                 </div>
@@ -2062,6 +2206,7 @@ export function App(): React.JSX.Element {
             }}
             onCompact={(paneId) => sendPrompt(paneId, '/compact')}
             onFreshPane={(s) => openInTask(s.cwd, s.presetId)}
+            onFollowUp={openFollowUp}
             onCompare={
               terminals
                 ? () => {
@@ -2149,6 +2294,28 @@ export function App(): React.JSX.Element {
             initialDir={toolbarPane?.cwd ?? config.projectsDir}
             onCompare={openCompare}
             onCancel={closeCompare}
+          />
+        )}
+        {followUp && (
+          <FollowUpDialog
+            sessions={sessions}
+            paneId={followUp.paneId}
+            onClose={() => {
+              setFollowUp(null)
+              requestAnimationFrame(focusWorkspace)
+            }}
+          />
+        )}
+        {searching && (
+          <ConversationDialog
+            here={searching.here}
+            presets={config.presets}
+            canSplit={onScreen}
+            onOpen={openConversation}
+            onCancel={() => {
+              setSearching(null)
+              requestAnimationFrame(focusWorkspace)
+            }}
           />
         )}
         {teamDialogOpen && (

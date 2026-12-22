@@ -58,11 +58,11 @@ export interface LaunchOptions {
   /**
    * Resume a past session instead of starting fresh:
    * - `true` / `'picker'`: open the agent's own picker of past sessions in the directory.
-   * - `'last'`: resume `sessionId` when given (Claude Code), or the directory's latest
-   *   conversation (`claude --continue`, `codex resume --last`, `agy --continue`).
+   * - `'last'`: resume `sessionId` when given, or the directory's latest conversation
+   *   (`claude --continue`, `codex resume --last`, `agy --continue`).
    */
   resume?: boolean | 'picker' | 'last'
-  /** Resume a specific Claude Code session (`claude --resume <id>`). */
+  /** Resume a specific session: `claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>`. */
   sessionId?: string
   /** The first prompt of a new session. */
   prompt?: string
@@ -116,9 +116,10 @@ function resumeFlags(
       if (mode === 'last') return validId ? ['--resume', validId] : ['--continue']
       return ['--resume']
     case 'codex':
-      return mode === 'last' ? ['resume', '--last'] : ['resume']
+      if (mode === 'last') return ['resume', validId ?? '--last']
+      return ['resume']
     case 'agy':
-      return ['--continue']
+      return mode === 'last' && validId ? ['--conversation', validId] : ['--continue']
   }
 }
 
@@ -129,9 +130,9 @@ function resumeFlags(
  * sessions wouldn't show in `codex agents`. With `resume: true` (or `'picker'`),
  * the agent opens its own picker of past sessions in the directory: `claude --resume`
  * (first, so its optional value can't take the next word) or `codex resume`.
- * With `resume: 'last'`, Claude Code resumes `sessionId` (`claude --resume <id>`)
- * or continues the directory's latest (`claude --continue`), Codex runs
- * `codex resume --last`, and agy runs `agy --continue`. `model` and `effort`
+ * With `resume: 'last'`, each agent resumes `sessionId` when it's given, or
+ * else the directory's latest: `claude --continue`, `codex resume --last`,
+ * `agy --continue`. `model` and `effort`
  * come after (see modelFlags). A `prompt` goes last, as the agent's first
  * message (`--prompt-interactive` for agy, whose `--prompt` runs headless).
  * Other commands run as they are.
