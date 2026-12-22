@@ -10,6 +10,15 @@ describe('stripAnsi', () => {
     const osc = '\x1b]8;;http://localhost:3000/\x07http://localhost:3000/\x1b]8;;\x07'
     expect(stripAnsi(osc)).toBe('http://localhost:3000/')
   })
+
+  it('removes 2-byte escapes but keeps the introducers of longer sequences', () => {
+    for (const c of '@ABCDEFGHIJKLMNOQRSTUVWYZ\\') {
+      expect(stripAnsi(`a\x1b${c}b`)).toBe('ab')
+    }
+    for (const c of 'PX[]^_') {
+      expect(stripAnsi(`\x1b${c}`)).toBe(`\x1b${c}`)
+    }
+  })
 })
 
 describe('extractLocalServers', () => {

@@ -284,9 +284,30 @@ describe('computeBackoffMs', () => {
 })
 
 describe('runSshCommand', () => {
+  let dir: string
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync('/tmp/ckr-ssh-')
+  })
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  /**
+   * Writes an executable that stands in for `ssh`. Passing `/bin/sh -c` to
+   * runSshCommand instead makes CodeQL report its real ssh arguments as
+   * shell-interpreted.
+   */
+  function stubSsh(script: string): string {
+    const file = path.join(dir, 'ssh')
+    fs.writeFileSync(file, `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+    return file
+  }
+
   it('captures stdout with stdin closed immediately (never blocks on password prompts)', async () => {
-    const res = await runSshCommand(['-c', 'cat; printf "done\\n"'], {
-      command: '/bin/sh',
+    const res = await runSshCommand([], {
+      command: stubSsh('cat; printf "done\\n"'),
       timeoutMs: 2000,
       maxStdoutBytes: 4096
     })
@@ -294,50 +315,40 @@ describe('runSshCommand', () => {
   })
 
   it('enforces timeout with SIGTERM -> SIGKILL when the child ignores SIGTERM', async () => {
-    const pidFile = path.join(
-      os.tmpdir(),
-      `ck-sigkill-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`
-    )
-    try {
-      const start = Date.now()
-      const res = await runSshCommand(
-        ['-c', `trap '' TERM; printf '%s' "$$" > "${pidFile}"; exec sleep 30`],
-        {
-          command: '/bin/sh',
-          timeoutMs: 120,
-          killGraceMs: 80,
-          maxStdoutBytes: 4096
-        }
-      )
-      const elapsed = Date.now() - start
-      expect(res.ok).toBe(false)
-      expect(res.timedOut).toBe(true)
-      expect(res.code).toBe(-1)
-      expect(elapsed).toBeLessThan(1500)
+    const pidFile = path.join(dir, 'pid')
+    const start = Date.now()
+    const res = await runSshCommand([], {
+      command: stubSsh(`trap '' TERM; printf '%s' "$$" > "${pidFile}"; exec sleep 30`),
+      timeoutMs: 120,
+      killGraceMs: 80,
+      maxStdoutBytes: 4096
+    })
+    const elapsed = Date.now() - start
+    expect(res.ok).toBe(false)
+    expect(res.timedOut).toBe(true)
+    expect(res.code).toBe(-1)
+    expect(elapsed).toBeLessThan(1500)
 
-      // Wait briefly past killGraceMs and confirm SIGKILL actually reaped the stubborn process.
-      await new Promise((r) => setTimeout(r, 200))
-      if (fs.existsSync(pidFile)) {
-        const pid = Number(fs.readFileSync(pidFile, 'utf8').trim())
-        if (pid > 0) {
-          let alive = true
-          try {
-            process.kill(pid, 0)
-          } catch {
-            alive = false
-          }
-          expect(alive).toBe(false)
+    // Wait briefly past killGraceMs and confirm SIGKILL actually reaped the stubborn process.
+    await new Promise((r) => setTimeout(r, 200))
+    if (fs.existsSync(pidFile)) {
+      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim())
+      if (pid > 0) {
+        let alive = true
+        try {
+          process.kill(pid, 0)
+        } catch {
+          alive = false
         }
+        expect(alive).toBe(false)
       }
-    } finally {
-      fs.rmSync(pidFile, { force: true })
     }
   })
 
   it('aborts cleanly on AbortSignal and enforces maxStdoutBytes', async () => {
     const ac = new AbortController()
-    const running = runSshCommand(['-c', 'sleep 10'], {
-      command: '/bin/sh',
+    const running = runSshCommand([], {
+      command: stubSsh('exec sleep 10'),
       timeoutMs: 5000,
       killGraceMs: 50,
       maxStdoutBytes: 4096,
@@ -347,8 +358,8 @@ describe('runSshCommand', () => {
     const aborted = await running
     expect(aborted).toMatchObject({ ok: false, aborted: true, code: -1 })
 
-    const oversized = await runSshCommand(['-c', 'dd if=/dev/zero bs=1024 count=8 2>/dev/null'], {
-      command: '/bin/sh',
+    const oversized = await runSshCommand([], {
+      command: stubSsh('dd if=/dev/zero bs=1024 count=8 2>/dev/null'),
       timeoutMs: 2000,
       killGraceMs: 50,
       maxStdoutBytes: 2048
@@ -359,8 +370,8 @@ describe('runSshCommand', () => {
 
   it('settles cleanly after exit even if a background descendant holds stderr open', async () => {
     const start = Date.now()
-    const res = await runSshCommand(['-c', 'printf "ok\\n"; (sleep 5 >&2) & exit 0'], {
-      command: '/bin/sh',
+    const res = await runSshCommand([], {
+      command: stubSsh('printf "ok\\n"; (sleep 5 >&2) & exit 0'),
       timeoutMs: 3000,
       maxStdoutBytes: 4096
     })
