@@ -118,6 +118,9 @@ beforeEach(() => {
   repo = path.join(base, 'repo')
   fs.mkdirSync(repo)
   git('init', '-q', '-b', 'main')
+  // A commit starts maintenance in the background, whose lock file would come
+  // and go in .git while a test compares it.
+  git('config', 'maintenance.auto', 'false')
   write('a.txt', 'one\ntwo\n')
   write('src/b.txt', 'b\n')
   write('.gitignore', 'ignored/\n*.log\n')
