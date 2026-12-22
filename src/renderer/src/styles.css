@@ -6141,3 +6141,190 @@ img.kids-sprite {
 .follow-up-state button {
   color: var(--accent);
 }
+
+/* ---- conversation search ---- */
+
+.conv-backdrop {
+  padding-top: 7vh;
+}
+
+.conv-dialog {
+  width: min(1180px, 94vw);
+  height: 80vh;
+  max-height: 80vh;
+}
+
+.conv-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  border-top: 1px solid var(--border);
+}
+
+.conv-side {
+  flex: 0 0 42%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-right: 1px solid var(--border);
+}
+
+.picker-list.conv-list {
+  flex: 1;
+  padding-top: 6px;
+}
+
+.picker-list.conv-list li {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+}
+
+.conv-line {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+}
+
+.conv-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conv-agent {
+  flex: none;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+}
+
+.conv-agent.claude {
+  color: var(--yellow);
+}
+
+.conv-agent.codex {
+  color: var(--green);
+}
+
+.conv-agent.agy {
+  color: var(--blue);
+}
+
+.conv-ago,
+.conv-where {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.conv-snippet {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.conv-dir {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conv-gone {
+  color: var(--danger);
+}
+
+.conv-progress {
+  flex: none;
+  border-top: 1px solid var(--border);
+  padding: 4px 12px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.conv-preview {
+  flex: 1;
+  min-width: 0;
+  padding: 0 14px 14px;
+  overflow-y: auto;
+  user-select: text;
+  cursor: auto;
+}
+
+.conv-preview-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 -14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-raised);
+  padding: 6px 14px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.conv-preview-head button {
+  flex: none;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--accent);
+  padding: 2px 10px;
+  color: var(--accent-fg);
+}
+
+.conv-preview-head button:disabled {
+  opacity: 0.45;
+}
+
+.conv-note {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.conv-message {
+  margin-top: 10px;
+  border-left: 2px solid var(--border);
+  padding-left: 10px;
+}
+
+.conv-message.user {
+  border-left-color: var(--accent);
+}
+
+.conv-message.match {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.conv-who {
+  display: flex;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.conv-text {
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.conv-dialog mark {
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--yellow) 35%, transparent);
+  color: inherit;
+}

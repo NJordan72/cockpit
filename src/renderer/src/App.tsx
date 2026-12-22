@@ -24,6 +24,7 @@ import {
 import { builtInLayout, layoutChoices } from '@shared/layouts'
 import { resolveTheme, themeVars, type ResolvedTheme, type ThemeDefinition } from '@shared/theme'
 import type { BashCommand } from '@shared/activity'
+import type { ConversationHit } from '@shared/conversations'
 import type {
   AppearanceCommand,
   PaneSession,
@@ -59,6 +60,8 @@ import { SettingsDialog } from './components/SettingsDialog'
 import { TabBar } from './components/TabBar'
 import { Toolbar } from './components/Toolbar'
 import { Workspace } from './components/Workspace'
+import { ConversationDialog, type ConversationScope } from './conversations/ConversationDialog'
+import { resumePreset } from './conversations/model'
 import { FollowUpDialog } from './followUps/FollowUpDialog'
 import { AgentHandoffContext, type AgentHandoffEnv } from './handoff/context'
 import type { AgentHandoffTarget } from './handoff/model'
@@ -208,6 +211,8 @@ export function App(): React.JSX.Element {
   const [teamDialogOpen, setTeamDialogOpen] = useState(false)
   /** The Follow up dialog is up, and the pane it was opened for. */
   const [followUp, setFollowUp] = useState<{ paneId: string | null } | null>(null)
+  /** The conversation search is up, and the project it can be kept to. */
+  const [searching, setSearching] = useState<{ here: ConversationScope | null } | null>(null)
   /** The New task dialog: what it starts with, and the repository it suggests. */
   const [taskDialog, setTaskDialog] = useState<{
     key: number
@@ -358,6 +363,7 @@ export function App(): React.JSX.Element {
   const compareOpenRef = useRef(compareOpen)
   const teamDialogOpenRef = useRef(teamDialogOpen)
   const followUpRef = useRef(followUp)
+  const searchingRef = useRef(searching)
   const runDraftsRef = useRef(runDrafts)
   const tasksRef = useRef(tasks)
   const teamsRef = useRef(teams)
@@ -380,6 +386,7 @@ export function App(): React.JSX.Element {
     compareOpenRef.current = compareOpen
     teamDialogOpenRef.current = teamDialogOpen
     followUpRef.current = followUp
+    searchingRef.current = searching
     runDraftsRef.current = runDrafts
     tasksRef.current = tasks
     teamsRef.current = teams
@@ -750,6 +757,29 @@ export function App(): React.JSX.Element {
     [api]
   )
 
+  /** The conversation search, which can be kept to the focused pane's repository and its tasks. */
+  const openSearch = useCallback(async () => {
+    if (kidsRef.current) return
+    const focusedNow = sessionsRef.current.find((s) => s.focused) ?? null
+    const inTask = focusedNow ? taskAt(tasksRef.current, focusedNow.cwd) : null
+    const scopeOf = (root: string | null | undefined): ConversationScope | null =>
+      root
+        ? {
+            label: root.split('/').filter(Boolean).pop() ?? root,
+            dirs: [root, ...tasksRef.current.filter((t) => t.repo === root).map((t) => t.path)]
+          }
+        : null
+    setPicker(null)
+    setPaletteOpen(false)
+    setOpeningUrl(false)
+    const opened = { here: scopeOf(inTask?.repo) }
+    setSearching(opened)
+    if (inTask || !focusedNow) return
+    // Git can take a while in a large repository, so the dialog doesn't wait for it.
+    const git = await api.activity.git(focusedNow.id)
+    setSearching((s) => (s === opened ? { here: scopeOf(git?.root) } : s))
+  }, [api])
+
   const openFollowUp = useCallback((paneId: string | null) => {
     if (kidsRef.current) return
     setPicker(null)
@@ -930,6 +960,9 @@ export function App(): React.JSX.Element {
         case 'findInPane':
           if (tab) terminalFinders.get(tab.activePaneId)?.()
           return
+        case 'searchConversations':
+          void openSearch()
+          return
         case 'followUp':
           openFollowUp(sessionsRef.current.find((s) => s.focused)?.id ?? null)
           return
@@ -950,6 +983,7 @@ export function App(): React.JSX.Element {
       openPicker,
       openShell,
       openTaskDialog,
+      openSearch,
       openFollowUp,
       runAppearance,
       showPlan,
@@ -976,6 +1010,7 @@ export function App(): React.JSX.Element {
       compareOpenRef.current ||
       teamDialogOpenRef.current ||
       followUpRef.current !== null ||
+      searchingRef.current !== null ||
       runDraftsRef.current.length > 0,
     []
   )
@@ -1062,6 +1097,7 @@ export function App(): React.JSX.Element {
         setTeamDialogOpen(false)
         setSettingsOpen(false)
         setFollowUp(null)
+        setSearching(null)
       } else requestAnimationFrame(focusWorkspace)
     })
     void api.kids.active().then((active) => {
@@ -1557,6 +1593,31 @@ export function App(): React.JSX.Element {
     const tab = activeTab(layout)
     return (tab && allPanes(tab.root).find((p) => p.review?.turn)?.review?.turn) ?? null
   }, [layout])
+
+  /** Picks a past conversation up again where it ran, or shows the pane it's open in. */
+  const openConversation = useCallback(
+    (hit: ConversationHit, where: 'tab' | 'row') => {
+      const c = configRef.current
+      setSearching(null)
+      if (hit.paneId) {
+        revealPane(hit.paneId)
+        return
+      }
+      const preset = c && resumePreset(c.presets, hit.agent, c.launcher.presetId)
+      if (!preset) return
+      setRestorable(null)
+      const pane: PaneNode = {
+        ...makePane(preset.id, hit.cwd),
+        resume: 'last',
+        sessionId: hit.id
+      }
+      const tab = activeTab(layoutRef.current)
+      if (where === 'row' && tab) {
+        dispatch({ type: 'split', paneId: tab.activePaneId, direction: 'row', pane })
+      } else dispatch({ type: 'newTab', pane })
+    },
+    [revealPane]
+  )
 
   const agentHandoffEnv = useMemo<AgentHandoffEnv>(
     () => ({ presets: config?.presets ?? [], sessions, handOff: handOffAgent }),
@@ -2091,6 +2152,7 @@ export function App(): React.JSX.Element {
                       inputRef={launcherInput}
                       onLaunch={launch}
                       onRestore={restore}
+                      onSearch={() => void openSearch()}
                     />
                   )}
                 </div>
@@ -2232,6 +2294,18 @@ export function App(): React.JSX.Element {
             paneId={followUp.paneId}
             onClose={() => {
               setFollowUp(null)
+              requestAnimationFrame(focusWorkspace)
+            }}
+          />
+        )}
+        {searching && (
+          <ConversationDialog
+            here={searching.here}
+            presets={config.presets}
+            canSplit={onScreen}
+            onOpen={openConversation}
+            onCancel={() => {
+              setSearching(null)
               requestAnimationFrame(focusWorkspace)
             }}
           />

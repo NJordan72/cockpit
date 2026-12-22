@@ -511,6 +511,14 @@ export function buildPaletteItems(source: PaletteSource): PaletteItem[] {
       effect: { type: 'cleanUpMerged' }
     },
     {
+      id: 'action:searchConversations',
+      label: 'Search conversations',
+      detail: 'Find a past conversation with any agent and pick it up again',
+      keywords: ['history', 'search', 'find', 'resume', 'past', 'transcript', 'session'],
+      shortcut: key('searchConversations'),
+      effect: { type: 'action', action: 'searchConversations' }
+    },
+    {
       id: 'action:followUp',
       label: 'Follow up',
       detail: 'Queue a prompt for when an agent finishes its turn',

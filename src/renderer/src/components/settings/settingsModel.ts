@@ -62,6 +62,7 @@ export const ACTION_LABELS: Record<Action, string> = {
   commandPalette: 'Command palette',
   openSettings: 'Open Settings',
   reviewDiff: 'Review branch diff',
+  searchConversations: 'Search past conversations',
   followUp: 'Queue a follow-up'
 }
 

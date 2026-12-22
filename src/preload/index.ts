@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { ActivityUpdate } from '@shared/activity'
 import type { Action, AppearanceSettings, CockpitConfig } from '@shared/config'
+import type { ConversationUpdate } from '@shared/conversations'
 import type { FollowUpQueue } from '@shared/followUps'
 import {
   IPC,
@@ -91,6 +92,7 @@ const onReviewPane: Subscribe<[ReviewPaneRequest]> = channel(IPC.reviewPane)
 const onWebOpenPane: Subscribe<[WebPaneRequest]> = channel(IPC.webOpenPane)
 const onTurnChanged: Subscribe<[TurnInfo]> = channel(IPC.turnsChanged)
 const onFollowUpsChanged: Subscribe<[FollowUpQueue]> = channel(IPC.followUpsChanged)
+const onConversationsFound: Subscribe<[ConversationUpdate]> = channel(IPC.conversationsFound)
 
 function subscribe<T>(map: Map<string, Set<T>>, id: string, cb: T): () => void {
   let set = map.get(id)
@@ -203,6 +205,12 @@ const api: CockpitApi = {
     onChange: onFollowUpsChanged,
     add: (paneId, text) => ipcRenderer.invoke(IPC.followUpsAdd, paneId, text),
     act: (paneId, action, id) => ipcRenderer.send(IPC.followUpsAct, paneId, action, id)
+  },
+  conversations: {
+    search: (searchId, query) => ipcRenderer.send(IPC.conversationsSearch, searchId, query),
+    onFound: onConversationsFound,
+    part: (key, index) => ipcRenderer.invoke(IPC.conversationsPart, key, index),
+    release: () => ipcRenderer.send(IPC.conversationsRelease)
   },
   runs: {
     list: () => ipcRenderer.invoke(IPC.runsList),

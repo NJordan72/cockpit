@@ -210,6 +210,14 @@ const BUTTONS: readonly ToolbarButton[] = [
     title: 'Queue a prompt for when the turn finishes',
     needsPane: true,
     minTier: 'menu'
+  },
+  {
+    action: 'searchConversations',
+    label: '⌕ Conversations',
+    menuLabel: 'Search conversations…',
+    title: 'Search past conversations with any agent',
+    needsPane: false,
+    minTier: 'menu'
   }
 ]
 

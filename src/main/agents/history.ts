@@ -35,7 +35,8 @@ export function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number):
   }
 }
 
-function encodeClaudeDir(cwd: string): string {
+/** The folder name Claude Code makes of a path, symlinks as given. */
+export function encodeClaudeDir(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/g, '-')
 }
 
@@ -133,7 +134,7 @@ async function codexCwd(file: string): Promise<string | null> {
 }
 
 /** Up to `limit` session files, newest first by the date in their path and name. */
-async function newestCodexFiles(sessions: string, limit: number): Promise<string[]> {
+export async function newestCodexFiles(sessions: string, limit: number): Promise<string[]> {
   const files: string[] = []
   const walk = async (dir: string, depth: number): Promise<void> => {
     let names: string[]
@@ -251,9 +252,8 @@ export interface AgentHomes {
 }
 
 /**
- * Whether `agent` has a resumable conversation on disk for `cwd`.
- * When `sessionId` is given for Claude Code, checks that specific transcript;
- * otherwise checks whether any session exists for `cwd`.
+ * Whether `agent` has a resumable conversation on disk for `cwd`: the one
+ * `sessionId` names when it's given, otherwise any.
  */
 export async function hasAgentSession(
   agent: AgentKind,
@@ -284,10 +284,22 @@ export async function hasAgentSession(
       return false
     }
     case 'codex': {
+      if (sessionId) {
+        if (!validSessionId(sessionId)) return false
+        const files = await newestCodexFiles(path.join(homes.codex, 'sessions'), Infinity)
+        return files.some((f) => f.endsWith(`-${sessionId}.jsonl`))
+      }
       const used = await codexLastUsed(homes.codex)
       return used.has(cwd) || used.has(realpathOrRaw(cwd))
     }
     case 'agy': {
+      if (sessionId) {
+        if (!validSessionId(sessionId)) return false
+        return fs.stat(path.join(homes.agy, 'conversations', `${sessionId}.db`)).then(
+          (st) => st.isFile(),
+          () => false
+        )
+      }
       const used = await agyLastUsed(homes.agy)
       return used.has(cwd) || used.has(realpathOrRaw(cwd))
     }

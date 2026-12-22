@@ -215,7 +215,12 @@ describe('AgentMonitor', () => {
     })
     expect(prompts[1]).toEqual(['pane-a', 'A background task finished'])
 
+    expect(monitor.conversationPane('claude', 'sess-1')).toBe('pane-a')
+    expect(monitor.conversationPane('claude', 'sess-2')).toBeNull()
+    expect(monitor.conversationPane('codex', 'sess-1')).toBeNull()
+    expect(monitor.conversationPane('agy', 'sess-1')).toBeNull()
     monitor.exited('pane-a')
+    expect(monitor.conversationPane('claude', 'sess-1')).toBeNull()
   })
 
   // The orders of events below were recorded from Claude Code 2.1.355.
@@ -619,6 +624,7 @@ describe('AgentMonitor', () => {
     monitor.spawn('cx-preset', 'codex', false, false, repo)
     await monitor.pollCodex('cx-preset')
     expect(prompts).toEqual([['cx-preset', 'what does the README say?']])
+    expect(monitor.conversationPane('codex', 'cx')).toBe('cx-preset')
     expect(monitor.status('cx-preset')?.toolCalls).toBe(1)
     const snap = monitor.activity.snapshot('cx-preset')
     expect(snap.entries.map((e) => [e.kind, e.label, e.text])).toEqual([

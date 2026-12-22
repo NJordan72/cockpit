@@ -397,6 +397,14 @@ export class StatusTracker {
     this.update(pane, extra)
   }
 
+  /** The pane whose agent is in the conversation `sessionId`, or null. */
+  paneInSession(sessionId: string): string | null {
+    for (const { id, state } of this.panes.values()) {
+      if (state.sessionId === sessionId && state.status !== 'exited') return id
+    }
+    return null
+  }
+
   /** The pane a token belongs to. */
   paneFor(token: string): string | null {
     return this.byToken.get(token)?.id ?? null

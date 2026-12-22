@@ -13,6 +13,7 @@ import type {
   SshHostEntry,
   WindowView
 } from './config'
+import type { ConversationPart, ConversationQuery, ConversationUpdate } from './conversations'
 import type { FollowUpAction, FollowUpQueue, FollowUpResult, FollowUpSummary } from './followUps'
 import type { LocalServer } from './ports'
 import type { PrAct, PrActResult, PrDetailResult, PrList, PrLogResult, PrRef } from './prs'
@@ -122,6 +123,10 @@ export const IPC = {
   followUpsChanged: 'follow-ups:changed',
   followUpsAdd: 'follow-ups:add',
   followUpsAct: 'follow-ups:act',
+  conversationsSearch: 'conversations:search',
+  conversationsFound: 'conversations:found',
+  conversationsPart: 'conversations:part',
+  conversationsRelease: 'conversations:release',
   tasksList: 'tasks:list',
   tasksChanged: 'tasks:changed',
   tasksRefresh: 'tasks:refresh',
@@ -213,7 +218,7 @@ export interface PtyCreateOptions {
    * session picker; `'last'` resumes `sessionId` or the directory's latest.
    */
   resume?: boolean | 'last'
-  /** Specific agent session to resume (Claude Code), used with `resume: 'last'`. */
+  /** Specific agent session to resume, used with `resume: 'last'`. */
   sessionId?: string
   /** The agent's first prompt, for a new session. */
   prompt?: string
@@ -522,6 +527,15 @@ export interface CockpitApi {
     add(paneId: string, text: string): Promise<FollowUpResult>
     /** `id` names the prompt to remove or to send now. */
     act(paneId: string, action: FollowUpAction, id?: string): void
+  }
+  conversations: {
+    /** Starts a search, in place of this window's last one. Results come through onFound. */
+    search(searchId: number, query: ConversationQuery): void
+    onFound(cb: (update: ConversationUpdate) => void): () => void
+    /** The messages around one of a conversation's, for the preview. */
+    part(key: string, index: number): Promise<ConversationPart | null>
+    /** The dialog closed: stop searching, and let go of what was read. */
+    release(): void
   }
   runs: {
     /** Every confirmed run, newest first, with its items' states. */

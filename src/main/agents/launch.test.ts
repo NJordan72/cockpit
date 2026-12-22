@@ -100,6 +100,16 @@ describe('agentLaunch', () => {
       'agy --continue --model x'
     )
     expect(
+      agentLaunch('codex --search', files, { resume: 'last', sessionId: '019a-7c' }).command
+    ).toBe('codex resume 019a-7c --search')
+    expect(
+      agentLaunch('agy --model x', files, { resume: 'last', sessionId: '4f-2e' }).command
+    ).toBe('agy --conversation 4f-2e --model x')
+    // An id that isn't one can't add a flag or a command.
+    expect(agentLaunch('codex', files, { resume: 'last', sessionId: 'x; rm -rf ~' }).command).toBe(
+      'codex resume --last'
+    )
+    expect(
       agentLaunch('claude', files, { resume: 'last', sessionId: 'sess-123', prompt: 'hi' }).prompted
     ).toBeUndefined()
   })

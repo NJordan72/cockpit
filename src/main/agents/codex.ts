@@ -1066,6 +1066,14 @@ export class CodexSessionTailer {
     }
   }
 
+  /** The pane reading a session's rollout file, if one is. */
+  paneOf(sessionId: string): string | null {
+    for (const [file, paneId] of this.claimed) {
+      if (file.endsWith(`-${sessionId}.jsonl`)) return paneId
+    }
+    return null
+  }
+
   /** The rollout file currently claimed by `paneId`, if any. */
   claimedFile(paneId: string): string | null {
     return this.panes.get(paneId)?.file ?? null

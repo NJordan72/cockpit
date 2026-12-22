@@ -469,6 +469,12 @@ export class AgentMonitor {
     return this.remote.has(paneId) ? null : this.activity.cwd(paneId)
   }
 
+  /** The pane an agent's conversation is open in, or null. Antigravity CLI doesn't say. */
+  conversationPane(agent: AgentKind, sessionId: string): string | null {
+    if (agent === 'codex') return this.codexTailer.paneOf(sessionId)
+    return agent === 'claude' ? this.tracker.paneInSession(sessionId) : null
+  }
+
   /** Returns the live pane id that owns `token` (`COCKPIT_SESSION_ID`), or null. */
   paneForToken(token: string): string | null {
     return this.tracker.paneFor(token)

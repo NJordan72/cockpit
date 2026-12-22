@@ -55,6 +55,7 @@ import {
   type WindowInfo
 } from '@shared/ipc'
 import type { SaveResult } from '@shared/commands'
+import { MAX_QUERY, type ConversationPart, type ConversationQuery } from '@shared/conversations'
 import {
   FOLLOW_UP_ACTIONS,
   type FollowUpAction,
@@ -110,6 +111,7 @@ import {
 } from '@shared/runs'
 import { resolveTheme, type ResolvedTheme } from '@shared/theme'
 import { restoreLeftovers, restoreQuestion, type RestoreResult, type TurnInfo } from '@shared/turns'
+import type { AgentKind } from '@shared/widgets'
 import { canOpenExternally, isWebUrl, WEB_PARTITION } from '@shared/web'
 import { hasAgentSession } from './agents/history'
 import { detectAgent } from './agents/launch'
@@ -119,6 +121,7 @@ import { copyCommand, listSshHosts, remoteTarget } from './agents/remote'
 import { serveAssets } from './assets'
 import { BranchTracker } from './branches'
 import { ConfigStore } from './config'
+import { Conversations } from './conversations'
 import { listDirs, processCwd, processCwdsSync, resolveCwd } from './dirs'
 import {
   arrange,
@@ -199,6 +202,12 @@ const followUps = new FollowUps({
     if (windows.length > 0) sessionsChanged()
   }
 })
+const conversations = new Conversations({
+  homes: () => ({ claude: claudeHome(), codex: codexHome(), agy: agyHome() }),
+  paneOf: (agent, id) => agents.conversationPane(agent, id)
+})
+/** The search each window has going, by its WebContents id. */
+const searches = new Map<number, AbortController>()
 let config: ConfigStore
 let themes: ThemeStore
 let images: TreeWatcher
@@ -1494,8 +1503,10 @@ function createWindow(state: WindowState): void {
   const wc = win.webContents
   widgets.attach(wc)
   // A reload starts the renderer over; its old PTYs have no view any more.
+  const { id: wcId } = wc
   wc.on('did-start-navigation', (details) => {
     if (details.isMainFrame && !details.isSameDocument) {
+      endSearch(wcId)
       ptys.killAllFor(wc)
       // Prompts nobody else can answer end; the new page takes widgets again.
       widgets.detach(wc)
@@ -1521,6 +1532,7 @@ function createWindow(state: WindowState): void {
   win.on('closed', () => {
     const i = windows.indexOf(w)
     if (i >= 0) windows.splice(i, 1)
+    endSearch(wcId)
     ptys.killAllFor(wc)
     widgets.detach(wc)
     updateSystem()
@@ -1552,6 +1564,27 @@ function trusted(e: IpcMainEvent | IpcMainInvokeEvent): boolean {
 }
 
 const trimSlash = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, '') : p)
+
+/** Stops a window's search. Once no window has one, what was read is let go of. */
+function endSearch(wcId: number): void {
+  searches.get(wcId)?.abort()
+  if (searches.delete(wcId) && searches.size === 0) conversations.release()
+}
+
+const AGENT_KINDS: readonly AgentKind[] = ['claude', 'codex', 'agy']
+
+function readConversationQuery(raw: unknown): ConversationQuery | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const { text, agent, dirs } = raw as Record<string, unknown>
+  if (typeof text !== 'string') return null
+  return {
+    text: text.slice(0, MAX_QUERY),
+    agent: AGENT_KINDS.find((a) => a === agent) ?? null,
+    dirs: Array.isArray(dirs)
+      ? dirs.filter((d): d is string => typeof d === 'string' && d.length > 0 && d.length <= 1024)
+      : null
+  }
+}
 
 function registerIpc(): void {
   ipcMain.handle(IPC.ptyCreate, async (e, opts: PtyCreateOptions): Promise<PtyCreated> => {
@@ -1589,7 +1622,7 @@ function registerIpc(): void {
           detected,
           cwd,
           { claude: claudeHome(), codex: codexHome(), agy: agyHome() },
-          detected === 'claude' ? sessionId : undefined
+          sessionId
         )
         if (!exists) {
           resume = false
@@ -1913,6 +1946,32 @@ function registerIpc(): void {
       case 'clear':
         followUps.clear(paneId)
     }
+  })
+  ipcMain.on(IPC.conversationsSearch, (e, searchId: unknown, raw: unknown) => {
+    const w = windowFor(e.sender)
+    const query = readConversationQuery(raw)
+    if (!trusted(e) || !w || !query || typeof searchId !== 'number') return
+    searches.get(e.sender.id)?.abort()
+    const search = new AbortController()
+    searches.set(e.sender.id, search)
+    conversations
+      .search(query, (u) => send(w, IPC.conversationsFound, { searchId, ...u }), search.signal)
+      .catch((err: unknown) => {
+        console.warn('conversation search failed:', err)
+        if (!search.signal.aborted) {
+          send(w, IPC.conversationsFound, { searchId, hits: [], read: 0, total: 0, done: true })
+        }
+      })
+  })
+  ipcMain.handle(
+    IPC.conversationsPart,
+    async (e, key: unknown, index: unknown): Promise<ConversationPart | null> => {
+      if (!trusted(e) || typeof key !== 'string' || typeof index !== 'number') return null
+      return Number.isFinite(index) ? conversations.part(key, index) : null
+    }
+  )
+  ipcMain.on(IPC.conversationsRelease, (e) => {
+    if (trusted(e)) endSearch(e.sender.id)
   })
   // A window of panels opens diff review panes in the window with terminals.
   ipcMain.on(IPC.reviewPane, (e, req: unknown) => {
@@ -2737,8 +2796,17 @@ app.on('will-quit', () => {
   if (branchesTimer) clearInterval(branchesTimer)
   if (awakeBlocker !== null) powerSaveBlocker.stop(awakeBlocker)
   // A startup that failed partway leaves some of these unset.
-  const parts = [config, themes, images, system, widgets, agents, teams, updates, followUps] as (
-    { close: () => void } | undefined
-  )[]
+  const parts = [
+    config,
+    themes,
+    images,
+    system,
+    widgets,
+    agents,
+    teams,
+    updates,
+    followUps,
+    conversations
+  ] as ({ close: () => void } | undefined)[]
   for (const part of parts) part?.close()
 })
