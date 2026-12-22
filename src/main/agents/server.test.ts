@@ -116,6 +116,8 @@ describe('the hook script', () => {
       const child = execFile(script, ['claude', 'PermissionRequest'], { env }, (err, stdout) => {
         resolve({ code: err ? Number(err.code) : 0, stdout })
       })
+      // The script can exit before it has read everything.
+      child.stdin?.on('error', () => undefined)
       child.stdin?.end(stdin)
     })
   }
@@ -205,6 +207,8 @@ describe('cockpit-run', () => {
           resolve({ code: err ? Number(err.code) : 0, stdout, stderr })
         }
       )
+      // The script can exit before it has read everything.
+      child.stdin?.on('error', () => undefined)
       child.stdin?.end(stdin)
     })
   }
