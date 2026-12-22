@@ -14,6 +14,7 @@ import {
   isRepoPath,
   NON_COCKPIT_IDLE_MS,
   pathContains,
+  sameWork,
   worktreeName,
   type CleanupApplyResult,
   type CleanupCandidate,
@@ -381,6 +382,13 @@ interface PrEntry {
 
 export type RemoveResult = { ok: true } | { ok: false; error: string }
 
+export interface RemoveOptions {
+  force: boolean
+  deleteBranch: boolean
+  /** The task as the user was shown it (see `look`). It's left alone if it isn't like that any more. */
+  agreed?: TaskInfo
+}
+
 /** gh calls at once. */
 const GH_PARALLEL = 4
 const FETCH_MS = 30_000
@@ -433,6 +441,17 @@ export class TaskStore {
     return this.tasks
   }
 
+  /**
+   * These tasks as they are on disk now, to say exactly what removing them
+   * loses: every file in a new folder counts. One that can't be read is left out.
+   */
+  look(paths: readonly string[]): Promise<TaskInfo[]> {
+    return this.serial(async () => {
+      const read = await Promise.all(paths.map((p) => this.readOne(expandHome(p), 'all')))
+      return read.filter((t): t is TaskInfo => t !== null)
+    })
+  }
+
   /** A new worktree's setup command, once, for the first terminal that starts in it. */
   takeSetup(cwd: string): string | null {
     const setup = this.setups.get(cwd) ?? null
@@ -474,7 +493,9 @@ export class TaskStore {
       const list = await git(main.path, ['worktree', 'list', '--porcelain', '-z'])
       const worktrees = parseWorktrees(list.stdout)
       const open = worktrees.find((w) => w.branch === branch)
+      const taken = `There's a branch ${branch} already`
       if (open) {
+        if (req.fresh) return fail(taken)
         if (open.path.startsWith(root + path.sep)) {
           return { ok: true, path: abbreviateHome(open.path), existing: true }
         }
@@ -488,6 +509,7 @@ export class TaskStore {
         !local && remote && (await refExists(main.path, `refs/remotes/${remote}/${branch}`))
           ? `${remote}/${branch}`
           : null
+      if (req.fresh && (local || tracked)) return fail(taken)
 
       let start: string | null = null
       if (!local && !tracked) {
@@ -528,13 +550,20 @@ export class TaskStore {
    * Removes a task's worktree, with `force` even when it has uncommitted
    * changes, and with `deleteBranch` its local branch too.
    */
-  remove(taskPath: string, opts: { force: boolean; deleteBranch: boolean }): Promise<RemoveResult> {
+  remove(taskPath: string, opts: RemoveOptions): Promise<RemoveResult> {
     return this.serial(async (): Promise<RemoveResult> => {
       const root = await this.root()
       const abs = expandHome(taskPath)
       const task = this.tasks.find((t) => t.path === taskPath)
       if (!task || !abs.startsWith(root + path.sep))
         return { ok: false, error: 'That task is gone' }
+      const { agreed } = opts
+      if (agreed) {
+        const now = await this.readOne(abs, 'all')
+        if (!now || !sameWork(now, agreed)) {
+          return { ok: false, error: 'It changed after you were asked, so it was left alone' }
+        }
+      }
       const main = expandHome(task.repo)
       const r = await git(
         main,
@@ -543,7 +572,12 @@ export class TaskStore {
       )
       if (r.code !== 0)
         return { ok: false, error: firstLine(r.stderr) || 'git worktree remove failed' }
-      if (opts.deleteBranch && task.branch) await git(main, ['branch', '-D', task.branch])
+      const branch = agreed ? agreed.branch : task.branch
+      if (opts.deleteBranch && branch) {
+        const tip = await git(main, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])
+        const moved = agreed !== undefined && tip.stdout.trim() !== agreed.head
+        if (!moved) await git(main, ['branch', '-D', branch])
+      }
       await gitWorktreePrune(main)
       // The repository's folder, once its last task is gone.
       await fs.rmdir(path.dirname(abs)).catch(() => undefined)
@@ -1133,12 +1167,16 @@ export class TaskStore {
     return tasks
   }
 
-  private async readOne(dir: string): Promise<TaskInfo | null> {
+  /** `untracked`: 'normal' counts a new folder as one file, which is quicker. */
+  private async readOne(
+    dir: string,
+    untracked: 'normal' | 'all' = 'normal'
+  ): Promise<TaskInfo | null> {
     const dotGit = await fs.stat(path.join(dir, '.git')).catch(() => null)
     if (!dotGit?.isFile()) return null
     const [list, status, rev] = await Promise.all([
       git(dir, ['worktree', 'list', '--porcelain', '-z']),
-      git(dir, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal']),
+      git(dir, ['status', '--porcelain=v2', '--branch', '-z', `--untracked-files=${untracked}`]),
       git(dir, ['rev-parse', '--verify', '--quiet', 'HEAD'])
     ])
     if (list.code !== 0 || status.code !== 0) return null

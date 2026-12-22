@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { Preset } from '@shared/config'
 import type { MenuItem, PaneSession } from '@shared/ipc'
+import { rivals } from '@shared/compare'
 import { taskFields, type ItemAction } from '@shared/itemActions'
 import {
   mergedAndClean,
@@ -168,6 +169,7 @@ export function TasksPanel({
       here: sessions.find((s) => s.focused) ?? null,
       worktree: task.path
     })
+    const others = rivals(task, tasks).length
     const items: MenuItem[] = [
       {
         label: 'Open in a new tab',
@@ -182,6 +184,14 @@ export function TasksPanel({
       { id: 'copy-path', label: 'Copy path' },
       ...(task.branch ? [{ id: 'copy-branch', label: 'Copy branch name' }] : []),
       { type: 'separator' },
+      ...(others > 0
+        ? [
+            {
+              id: 'keep',
+              label: `Keep this one, discard the other${others > 1 ? ` ${String(others)}` : ''}…`
+            }
+          ]
+        : []),
       { id: 'remove', label: 'Remove…' }
     ]
     const chosen = await api.menu(items)
@@ -194,6 +204,7 @@ export function TasksPanel({
     else if (chosen === 'editor') api.editor.openFile(task.path)
     else if (chosen === 'copy-path') api.clipboard.writeText(task.path)
     else if (chosen === 'copy-branch' && task.branch) api.clipboard.writeText(task.branch)
+    else if (chosen === 'keep') void api.tasks.keep(task.path)
     else if (chosen === 'remove') void api.tasks.remove(task.path)
   }
 

@@ -55,6 +55,7 @@ import {
   type WindowInfo
 } from '@shared/ipc'
 import type { SaveResult } from '@shared/commands'
+import { discardLine, MAX_COMPARE, type CompareResult } from '@shared/compare'
 import { MAX_QUERY, type ConversationPart, type ConversationQuery } from '@shared/conversations'
 import {
   FOLLOW_UP_ACTIONS,
@@ -120,6 +121,7 @@ import type { PaneDescription } from './agents/notifier'
 import { copyCommand, listSshHosts, remoteTarget } from './agents/remote'
 import { serveAssets } from './assets'
 import { BranchTracker } from './branches'
+import { keepOne, startComparison } from './compare'
 import { ConfigStore } from './config'
 import { Conversations } from './conversations'
 import { listDirs, processCwd, processCwdsSync, resolveCwd } from './dirs'
@@ -896,6 +898,48 @@ async function removeTask(taskPath: string): Promise<boolean> {
     })
   }
   return r.ok
+}
+
+/** Keeps one task of a comparison and discards the others. Always asks, naming what's lost. */
+async function keepTask(taskPath: string): Promise<boolean> {
+  const failed = await keepOne(taskPath, {
+    tasks,
+    terminals: (path) => panesIn(path).filter((id) => ptys.pid(id) !== null).length,
+    ask: async ({ keep, others, terminals, again }) => {
+      const { response } = await showDialog({
+        type: 'warning',
+        message: `Keep ${taskName(keep)} and discard ${others.length === 1 ? 'the other one' : `the other ${String(others.length)}`}?`,
+        detail: [
+          ...(again ? ['Something changed while you were asked. This is how it is now:'] : []),
+          ...others.map(discardLine),
+          '',
+          "Their worktrees and local branches are deleted. This can't be undone.",
+          ...(terminals > 0
+            ? [
+                `${String(terminals)} ${terminals === 1 ? 'terminal' : 'terminals'} in them will close.`
+              ]
+            : [])
+        ].join('\n'),
+        buttons: [others.length === 1 ? 'Discard It' : 'Discard Them', 'Cancel'],
+        defaultId: 1,
+        cancelId: 1
+      })
+      return response === 0
+    },
+    close: (path) => {
+      closePanes(panesIn(path))
+      pendingSetups.delete(expandHome(path))
+    }
+  })
+  if (failed && failed.length > 0) {
+    void showDialog({
+      type: 'warning',
+      message: 'Not everything was discarded',
+      detail: failed.join('\n'),
+      buttons: ['OK']
+    })
+  }
+  return failed?.length === 0
 }
 
 /** Asks before a checkout's files are put back to how they were before a turn. */
@@ -2050,6 +2094,35 @@ function registerIpc(): void {
       return res
     }
   )
+  ipcMain.handle(IPC.tasksCompare, async (e, req: unknown): Promise<CompareResult> => {
+    if (!trusted(e) || typeof req !== 'object' || req === null) {
+      return { ok: false, error: 'untrusted sender' }
+    }
+    if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+    const { repo, name, presetIds } = req as Record<string, unknown>
+    if (typeof repo !== 'string' || !repo.trim() || repo.length > 1024) {
+      return { ok: false, error: 'A comparison needs a repository' }
+    }
+    // Worktrees are on this machine, so a preset that runs on another can't use one.
+    const { presets } = config.get()
+    const known = Array.isArray(presetIds)
+      ? presetIds
+          .slice(0, MAX_COMPARE + 1)
+          .filter((id): id is string => presets.some((p) => p.id === id && !p.host))
+      : []
+    if (
+      typeof name !== 'string' ||
+      !Array.isArray(presetIds) ||
+      known.length !== presetIds.length
+    ) {
+      return { ok: false, error: "Cockpit can't compare those agents" }
+    }
+    return startComparison({ repo, name, presetIds: known }, tasks)
+  })
+  ipcMain.handle(IPC.tasksKeep, (e, path: unknown) => {
+    if (!trusted(e) || typeof path !== 'string' || kidsActive) return false
+    return keepTask(path)
+  })
   ipcMain.handle(IPC.tasksDetectSetup, async (e, repo: unknown) => {
     if (!trusted(e) || typeof repo !== 'string' || !repo.trim() || repo.length > 1024) return null
     return detectRepoSetup(repo)

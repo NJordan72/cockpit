@@ -41,9 +41,9 @@ interface Props {
   onCompact: (paneId: string) => void
   /** Open a fresh pane in the same directory with the same preset. */
   onFreshPane: (session: PaneSession) => void
-  /** Open the Compare agents dialog to launch two presets side by side. */
   /** Queue a prompt for a pane's agent, or look at what's waiting for it. */
   onFollowUp: (paneId: string) => void
+  /** Open the Compare agents dialog to give several agents one prompt. */
   onCompare?: () => void
   /** Open (or focus) a split web pane beside a pane at a detected local server URL. */
   onOpenPort: (paneId: string, url: string) => void
@@ -406,7 +406,7 @@ export function Toolbar({
           <button
             type="button"
             tabIndex={-1}
-            title="Compare two agents side by side with the same prompt"
+            title="Give several agents the same prompt, side by side"
             onMouseDown={keepFocus}
             onClick={onCompare}
           >

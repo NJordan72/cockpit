@@ -30,7 +30,6 @@ import {
 export type LayoutAction =
   | { type: 'replace'; layout: Layout }
   | { type: 'newTab'; pane: PaneNode; background?: boolean; name?: string; color?: TabColor }
-  | { type: 'newSplitTab'; left: PaneNode; right: PaneNode; direction?: 'row' | 'column' }
   | {
       type: 'newTeamTab'
       root: LayoutNode
@@ -135,25 +134,6 @@ export function layoutReducer(layout: Layout, action: LayoutAction): Layout {
       tabs.splice(idx === -1 ? unpinnedCount(tabs) : idx + 1, 0, tab)
       const keep = action.background && layout.tabs.some((t) => t.id === layout.activeTabId)
       return { ...layout, tabs, activeTabId: keep ? layout.activeTabId : tab.id }
-    }
-
-    case 'newSplitTab': {
-      // Two panes side by side in a new tab, placed after the active tab.
-      const tab: Tab = {
-        id: newId('tab'),
-        root: {
-          type: 'split',
-          id: newId('split'),
-          direction: action.direction ?? 'row',
-          children: [action.left, action.right],
-          sizes: [0.5, 0.5]
-        },
-        activePaneId: action.left.id
-      }
-      const idx = layout.tabs.findIndex((t) => t.id === layout.activeTabId && !t.pinned)
-      const tabs = [...layout.tabs]
-      tabs.splice(idx === -1 ? unpinnedCount(tabs) : idx + 1, 0, tab)
-      return { ...layout, tabs, activeTabId: tab.id }
     }
 
     case 'newRun': {

@@ -50,7 +50,7 @@ import { newSessionTarget, presetAgent } from './agentSessions'
 import { CommandPalette } from './components/CommandPalette'
 import type { PaletteEffect } from './components/commandPaletteModel'
 import { Launcher } from './components/Launcher'
-import { CompareAgentsDialog } from './components/CompareAgentsDialog'
+import { CompareAgentsDialog, type CompareChoice } from './components/CompareAgentsDialog'
 import { Picker } from './components/Picker'
 import { QuickCommandDialog } from './components/QuickCommandDialog'
 import { SaveCommandDialog } from './components/SaveCommandDialog'
@@ -1624,17 +1624,25 @@ export function App(): React.JSX.Element {
     [config?.presets, sessions, handOffAgent]
   )
 
+  /** Starts a comparison: its agents side by side in a new tab, each in its own worktree if asked. */
   const openCompare = useCallback(
-    (leftPresetId: string, rightPresetId: string, cwd: string, prompt: string) => {
+    async ({ presetIds, cwd, prompt, name }: CompareChoice): Promise<string | null> => {
+      let at = presetIds.map((presetId) => ({ presetId, path: cwd }))
+      if (name !== null) {
+        const r = await api.tasks.compare({ repo: cwd, name, presetIds })
+        if (!r.ok) return r.error
+        at = r.contenders
+      }
+      const panes = at.map((a) => ({ ...makePane(a.presetId, a.path), prompt }))
+      const first = panes[0]
+      if (!first) return 'There are no agents to compare'
       setCompareOpen(false)
       setRestorable(null)
-      dispatch({
-        type: 'newSplitTab',
-        left: { ...makePane(leftPresetId, cwd), prompt },
-        right: { ...makePane(rightPresetId, cwd), prompt }
-      })
+      // The tab gets no name of its own: it would go in front of each agent's in Sessions.
+      dispatch({ type: 'newTeamTab', root: buildTeamSplitTree(panes), activePaneId: first.id })
+      return null
     },
-    []
+    [api]
   )
 
   const closeCompare = useCallback(() => {

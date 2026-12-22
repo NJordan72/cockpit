@@ -1,6 +1,7 @@
 // IPC channel names and payload types shared by main, preload, and renderer.
 import type { ActivityUpdate, GitStatus, PaneActivity } from './activity'
 import type { CommandList, CommandScope, SaveCommand, SaveResult } from './commands'
+import type { CompareRequest, CompareResult } from './compare'
 import type {
   Action,
   AppearanceSettings,
@@ -138,6 +139,8 @@ export const IPC = {
   tasksOpen: 'tasks:open',
   tasksDraft: 'tasks:draft',
   tasksDetectSetup: 'tasks:detect-setup',
+  tasksCompare: 'tasks:compare',
+  tasksKeep: 'tasks:keep',
   runsList: 'runs:list',
   runsChanged: 'runs:changed',
   runsDraft: 'runs:draft',
@@ -509,6 +512,10 @@ export interface CockpitApi {
     onDraft(cb: (draft: TaskDraft) => void): () => void
     /** Inspect a repo for untracked .env* files and lockfiles to suggest worktree setup. */
     detectSetup(repo: string): Promise<RepoSetupSuggestion | null>
+    /** Makes a task for each agent being compared, all or none. */
+    compare(req: CompareRequest): Promise<CompareResult>
+    /** Keeps this task of a comparison and discards the others, after asking. True once they're gone. */
+    keep(path: string): Promise<boolean>
   }
   turns: {
     /** Every turn since Cockpit started, in any pane, oldest first. */

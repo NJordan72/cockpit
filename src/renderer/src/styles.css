@@ -6142,6 +6142,30 @@ img.kids-sprite {
   color: var(--accent);
 }
 
+/* ---- compare dialog ---- */
+
+.compare-row + .secret-label,
+.compare-worktrees + .secret-label {
+  margin-top: 8px;
+}
+
+.compare-add,
+.compare-remove {
+  border: 0;
+  background: none;
+  color: var(--muted);
+}
+
+.compare-add {
+  margin-left: auto;
+  font-size: 12px;
+}
+
+.compare-add:hover,
+.compare-remove:hover {
+  color: var(--fg);
+}
+
 /* ---- conversation search ---- */
 
 .conv-backdrop {

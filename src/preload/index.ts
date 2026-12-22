@@ -192,7 +192,9 @@ const api: CockpitApi = {
     open: (req) => ipcRenderer.send(IPC.tasksOpen, req),
     onOpen: onTaskOpen,
     onDraft: onTaskDraft,
-    detectSetup: (repo) => ipcRenderer.invoke(IPC.tasksDetectSetup, repo)
+    detectSetup: (repo) => ipcRenderer.invoke(IPC.tasksDetectSetup, repo),
+    compare: (req) => ipcRenderer.invoke(IPC.tasksCompare, req),
+    keep: (path) => ipcRenderer.invoke(IPC.tasksKeep, path)
   },
   turns: {
     list: () => ipcRenderer.invoke(IPC.turnsList),
