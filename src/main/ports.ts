@@ -7,7 +7,7 @@ import type { LocalServer } from '@shared/ports'
 // so split sequences across chunks remain intact for pendingEsc.
 const ANSI_ESCAPE =
   // eslint-disable-next-line no-control-regex
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[ -/]+[0-~]|\x1b[@-OQ-WYZ\\]/g
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[ -/]+[0-~]|\x1b[@A-OQ-WYZ\\]/g
 
 // Trailing incomplete escape sequence held across PTY chunks.
 const PARTIAL_ESCAPE =
