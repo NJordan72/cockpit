@@ -60,6 +60,20 @@ describe('CodexWatcher', () => {
     expect(signals(w, CLEAR)).toEqual([{ kind: 'idle', keepDone: true }])
   })
 
+  it('says when the user may have stopped the turn, since Codex reports that as finishing', () => {
+    const w = new CodexWatcher()
+    w.feed(IDLE)
+    w.input('go\r')
+    w.feed(WORKING)
+    w.input('\x1b')
+    expect(signals(w, IDLE)).toEqual([{ kind: 'done', message: null, stopped: true }])
+    // Esc at the prompt, and the turn before, say nothing about the next one.
+    w.input('\x1b')
+    w.input('again\r')
+    w.feed(WORKING)
+    expect(signals(w, IDLE)).toEqual([{ kind: 'done', message: null }])
+  })
+
   it('runs a prompt sent while Codex loads as a turn of its own', () => {
     const w = new CodexWatcher()
     w.feed(IDLE + WORKING)
@@ -81,6 +95,17 @@ describe('CodexWatcher', () => {
     expect(signals(w, IDLE)).toEqual([{ kind: 'done', message: null }])
     // Only the first turn came from the command line.
     expect(signals(w, WORKING + IDLE)).toEqual([])
+  })
+
+  it('follows a prompt sent with Tab, but not a Tab pressed while Codex loads', () => {
+    const w = new CodexWatcher()
+    w.feed(IDLE + WORKING)
+    w.input('\t')
+    expect(signals(w, IDLE)).toEqual([])
+    expect(signals(w, WORKING + IDLE)).toEqual([])
+    w.input('fix it')
+    w.input('\t')
+    expect(signals(w, WORKING)).toEqual([{ kind: 'working', clears: true }])
   })
 
   it('forgets an Enter from before Codex was at its prompt', () => {

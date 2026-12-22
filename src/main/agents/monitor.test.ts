@@ -13,8 +13,17 @@ let changed: string[]
 let replies: [string, string][]
 let inViewValue: boolean
 let notifications: string[]
+let statuses: string[]
+let prompts: [string, string][]
+let freed: string[]
+let marks: string[]
 let sshCalls: { args: string[]; opts: SshRunOptions }[]
 let sshHandler: SshRunner
+
+const DECIDE = 150
+const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+const osc = (state: string, msg?: string): string =>
+  `\x1b]7501;state=${state}:app=claude-code${msg ? `:msg=${btoa(msg)}` : ''}\x1b\\`
 
 function hook(env: Record<string, string>, event: string, payload: object): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -42,6 +51,10 @@ beforeEach(async () => {
   replies = []
   inViewValue = true
   notifications = []
+  statuses = []
+  prompts = []
+  freed = []
+  marks = []
   sshCalls = []
   sshHandler = () =>
     Promise.resolve({ ok: false, code: 1, stdout: '', stdoutBytes: 0, stderr: 'stubbed' })
@@ -56,7 +69,15 @@ beforeEach(async () => {
       return sshHandler(args, opts)
     },
     onChange: (id) => changed.push(id),
+    onStatus: (id, prev, next) => {
+      if (prev?.status !== next.status) statuses.push(`${id} ${prev?.status ?? '-'}>${next.status}`)
+    },
+    onPrompt: (id, text) => prompts.push([id, text]),
     onActivity: () => undefined,
+    onFree: (id) => freed.push(id),
+    onMaybeDone: () => marks.push('maybe done'),
+    onWentOn: () => marks.push('went on'),
+    decideMs: DECIDE,
     inView: () => inViewValue,
     describe: () => ({ name: 'Shell', place: 'x' }),
     onClick: () => undefined,
@@ -92,6 +113,7 @@ describe('AgentMonitor', () => {
 
     // Once a hook arrives, the terminal's reports no longer drive the status.
     expect(await hook(env, 'Stop', { transcript_path: '/nowhere.jsonl' })).toBe(204)
+    monitor.output('p1', osc('done'))
     expect(monitor.status('p1')?.status).toBe('done')
     monitor.output('p1', osc('working'))
     expect(monitor.status('p1')?.status).toBe('done')
@@ -176,8 +198,172 @@ describe('AgentMonitor', () => {
     expect(monitor.status('pane-a')?.status).toBe('idle')
   })
 
+  it('says what Claude was asked once its turn has begun, and which pane has a conversation', async () => {
+    const env = monitor.spawn('pane-a', 'claude')
+    await hook(env, 'SessionStart', { source: 'startup', session_id: 'sess-1' })
+    statuses = []
+    await hook(env, 'UserPromptSubmit', { prompt: 'fix the login page', session_id: 'sess-1' })
+    // The turn is open by the time its prompt is reported, or the prompt would name nothing.
+    expect(statuses).toEqual(['pane-a idle>working'])
+    expect(prompts).toEqual([['pane-a', 'fix the login page']])
+    await hook(env, 'Stop', { session_id: 'sess-1' })
+    // A subagent reporting back starts a turn nobody typed.
+    await hook(env, 'UserPromptSubmit', {
+      prompt:
+        '<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent "Look" completed</summary>\n</task-notification>',
+      session_id: 'sess-1'
+    })
+    expect(prompts[1]).toEqual(['pane-a', 'A background task finished'])
+
+    monitor.exited('pane-a')
+  })
+
+  // The orders of events below were recorded from Claude Code 2.1.355.
+  describe("when Claude's Stop isn't the end", () => {
+    /** The spinner, which draws for as long as Claude works. */
+    const spin = async (pane: string, ms: number): Promise<void> => {
+      for (let t = 0; t < ms; t += 10) {
+        monitor.output(pane, '\x1b[1A*')
+        await wait(10)
+      }
+    }
+    const begin = async (): Promise<Record<string, string>> => {
+      const env = monitor.spawn('p', 'claude')
+      await hook(env, 'SessionStart', { source: 'startup', session_id: 's' })
+      monitor.output('p', osc('idle'))
+      monitor.output('p', osc('working'))
+      await hook(env, 'UserPromptSubmit', { prompt: 'first' })
+      statuses = []
+      prompts = []
+      return env
+    }
+
+    it('ends the turn at once when the terminal says so', async () => {
+      const env = await begin()
+      await hook(env, 'Stop', {})
+      expect(statuses).toEqual([])
+      monitor.output('p', osc('done'))
+      expect(statuses).toEqual(['p working>done'])
+      expect(monitor.holding('p')).toBeNull()
+      await wait(DECIDE * 1.5)
+      expect(statuses).toHaveLength(1)
+    })
+
+    it('starts the next turn when the user had typed ahead', async () => {
+      const env = await begin()
+      await hook(env, 'UserPromptSubmit', { prompt: 'second' })
+      prompts = []
+      await hook(env, 'Stop', {})
+      await spin('p', DECIDE * 1.5)
+      expect(statuses).toEqual(['p working>done', 'p done>working'])
+      expect(prompts).toEqual([['p', 'second']])
+      expect(marks).toEqual(['maybe done'])
+      expect(monitor.status('p')).toMatchObject({ status: 'working', turns: 1, lastTurn: 'done' })
+      // And nothing is left over to start a third.
+      await hook(env, 'Stop', {})
+      monitor.output('p', osc('done'))
+      await spin('p', DECIDE * 1.5)
+      expect(monitor.status('p')).toMatchObject({ status: 'done', turns: 2 })
+      expect(prompts).toHaveLength(1)
+    })
+
+    it('goes on with the same turn when another Stop hook sent Claude back', async () => {
+      const env = await begin()
+      await hook(env, 'Stop', {})
+      await spin('p', DECIDE * 1.5)
+      expect(statuses).toEqual([])
+      expect(marks).toEqual(['maybe done', 'went on'])
+      await hook(env, 'Stop', { stop_hook_active: true })
+      monitor.output('p', osc('done'))
+      expect(statuses).toEqual(['p working>done'])
+      expect(monitor.status('p')?.turns).toBe(1)
+    })
+
+    it('counts it as over when only something in the background still runs', async () => {
+      const env = await begin()
+      await hook(env, 'Stop', {})
+      monitor.output('p', osc('working', '1 shell still running'))
+      expect(statuses).toEqual(['p working>done'])
+      expect(monitor.holding('p')).toBeNull()
+    })
+
+    it('counts it as over when the terminal falls silent, whatever its status', async () => {
+      const env = await begin()
+      await hook(env, 'Stop', {})
+      monitor.output('p', 'the reply')
+      await wait(DECIDE * 1.5)
+      expect(statuses).toEqual(['p working>done'])
+      // Its status still says otherwise, so nothing is typed into it yet.
+      expect(monitor.holding('p')).toBe('Waiting for the agent to finish')
+      freed = []
+      marks = []
+      monitor.output('p', osc('idle'))
+      await wait(1)
+      expect(freed).toEqual(['p'])
+      expect(monitor.holding('p')).toBeNull()
+    })
+
+    it("does without a terminal status, and doesn't wait when nothing was typed ahead", async () => {
+      const env = monitor.spawn('p', 'claude')
+      await hook(env, 'UserPromptSubmit', { prompt: 'first' })
+      await hook(env, 'Stop', {})
+      expect(monitor.status('p')?.status).toBe('done')
+      await hook(env, 'UserPromptSubmit', { prompt: 'second' })
+      await hook(env, 'UserPromptSubmit', { prompt: 'third' })
+      prompts = []
+      await hook(env, 'Stop', {})
+      await spin('p', DECIDE * 1.5)
+      expect(monitor.status('p')?.status).toBe('working')
+      expect(prompts).toEqual([['p', 'third']])
+    })
+
+    it('takes a tool call as going on, and any other event as the end', async () => {
+      const env = await begin()
+      await hook(env, 'Stop', {})
+      await hook(env, 'PreToolUse', { tool_name: 'Read', tool_use_id: '1', tool_input: {} })
+      expect(statuses).toEqual([])
+      await hook(env, 'PostToolUse', { tool_name: 'Read', tool_use_id: '1', tool_input: {} })
+      await hook(env, 'Stop', {})
+      await hook(env, 'UserPromptSubmit', { prompt: 'right away' })
+      expect(statuses).toEqual(['p working>done', 'p done>working'])
+    })
+  })
+
+  it("goes by Claude's terminal for whether a dialog is still open", async () => {
+    const env = monitor.spawn('p', 'claude')
+    monitor.output('p', osc('working'))
+    await hook(env, 'UserPromptSubmit', { prompt: 'x' })
+    monitor.output('p', osc('blocked:kind=permission'))
+    await hook(env, 'PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'x' } })
+    expect(monitor.asking('p')).toBe(true)
+    // With text in the prompt, Enter sends that, and the dialog stays.
+    monitor.input('p', '\r')
+    expect(monitor.status('p')?.status).toBe('working')
+    expect(monitor.asking('p')).toBe(true)
+    monitor.output('p', osc('working'))
+    expect(monitor.asking('p')).toBe(false)
+  })
+
+  it('says when an agent has started, and taken up the prompt it was launched with', async () => {
+    const env = monitor.spawn('p', 'claude', false, true)
+    expect(monitor.holding('p')).toBe('Waiting for the agent to start')
+    await hook(env, 'SessionStart', { source: 'startup' })
+    monitor.output('p', osc('idle'))
+    // It's at its prompt for a moment, with the first one on its way.
+    expect(monitor.started('p')).toBe(false)
+    await hook(env, 'UserPromptSubmit', { prompt: 'the launch prompt' })
+    expect(monitor.started('p')).toBe(true)
+
+    const cx = monitor.spawn('cx', 'codex')
+    expect(cx.COCKPIT_SESSION_ID).toBeTruthy()
+    expect(monitor.started('cx')).toBe(false)
+    monitor.output('cx', '\x1b]7501;state=idle:app=codex\x1b\\')
+    expect(monitor.started('cx')).toBe(true)
+    await wait(1)
+    expect(new Set(freed)).toEqual(new Set(['p', 'cx']))
+  })
+
   it('clears stuck Claude state and settles pending permissions/plans on OSC 7501 idle', async () => {
-    const osc = (state: string): string => `\x1b]7501;state=${state}:app=claude-code\x1b\\`
     const env = monitor.spawn('pane-c', 'claude')
     monitor.output('pane-c', '\x1b]7501;?\x1b\\')
     expect(replies).toEqual([['pane-c', '\x1b]7501;?\x1b\\']])
@@ -405,6 +591,14 @@ describe('AgentMonitor', () => {
         JSON.stringify({
           type: 'response_item',
           payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'what does the README say?' }]
+          }
+        }),
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
             type: 'function_call',
             name: 'shell_command',
             call_id: 'r1',
@@ -424,6 +618,7 @@ describe('AgentMonitor', () => {
 
     monitor.spawn('cx-preset', 'codex', false, false, repo)
     await monitor.pollCodex('cx-preset')
+    expect(prompts).toEqual([['cx-preset', 'what does the README say?']])
     expect(monitor.status('cx-preset')?.toolCalls).toBe(1)
     const snap = monitor.activity.snapshot('cx-preset')
     expect(snap.entries.map((e) => [e.kind, e.label, e.text])).toEqual([

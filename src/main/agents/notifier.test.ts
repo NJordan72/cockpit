@@ -20,6 +20,9 @@ function makeStatus(overrides: Partial<PaneStatus> = {}): PaneStatus {
     activeMs: 0,
     toolCalls: 0,
     sessionId: null,
+    turns: 0,
+    lastTurn: null,
+    reported: true,
     ...overrides
   }
 }

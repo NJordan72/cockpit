@@ -387,6 +387,14 @@ export class ActivityLog {
     this.panes.delete(paneId)
   }
 
+  /** Whether subagents the pane started in the background are still going. */
+  hasBackgroundRuns(paneId: string): boolean {
+    for (const run of this.panes.get(paneId)?.agents.values() ?? []) {
+      if (run.background && run.status === 'running') return true
+    }
+    return false
+  }
+
   /** The directory the pane's Claude session runs in, as its hooks last reported. */
   cwd(paneId: string): string | null {
     return this.panes.get(paneId)?.cwd ?? null

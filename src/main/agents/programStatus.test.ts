@@ -86,6 +86,19 @@ describe('ProgramStatusWatcher', () => {
     ])
   })
 
+  it("doesn't take Claude for working when only something in the background is", () => {
+    const b64 = (s: string): string => Buffer.from(s).toString('base64')
+    const say = (state: string, msg?: string): string =>
+      `\x1b]7501;state=${state}:app=claude-code${msg ? `:msg=${b64(msg)}` : ''}\x1b\\`
+    const w = new ProgramStatusWatcher('claude')
+    const kinds = (chunk: string): string[] => w.feed(chunk).map((r) => r.signal.kind)
+    expect(kinds(say('working', 'look around'))).toEqual(['working'])
+    expect(kinds(say('working', '1 shell still running'))).toEqual(['done'])
+    // It takes up the result.
+    expect(kinds(say('working'))).toEqual(['working'])
+    expect(kinds(say('working', '2 monitors still running'))).toEqual(['done'])
+  })
+
   it('says what a request is about when agy gives no message', () => {
     const w = new ProgramStatusWatcher('agy')
     w.feed(IDLE)

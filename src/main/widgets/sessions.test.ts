@@ -36,7 +36,10 @@ const waiting: PaneStatus = {
   doneMessage: null,
   activeMs: 12_000,
   toolCalls: 4,
-  sessionId: null
+  sessionId: null,
+  turns: 0,
+  lastTurn: null,
+  reported: true
 }
 
 const story: PaneLabel = {

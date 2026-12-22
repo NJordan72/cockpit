@@ -1,6 +1,7 @@
 // Each pane's status. Agents that report through hooks drive it directly;
 // everything else gets an output heuristic: a pane that keeps printing is
 // working, and one that goes quiet again is idle.
+import type { TurnEnd } from '@shared/turns'
 import type { AgentKind, SessionStatus } from '@shared/widgets'
 import type { AgentReport, ToolCall } from './events'
 
@@ -23,7 +24,21 @@ export interface PaneStatus {
   toolCalls: number
   /** The agent's conversation id, for resuming on restore; not shared with widgets. */
   sessionId: string | null
+  /** The agent itself reports. Until it does, the status is a guess from its output. */
+  reported: boolean
+  /** Turns that have ended since the process started. */
+  turns: number
+  /** How the last one ended, or null before the first does. */
+  lastTurn: TurnEnd | null
 }
+
+/**
+ * On a turn: working, or blocked on the user partway through one. Only an
+ * agent that reports has turns; one that's drawing its first screen looks
+ * like it's working too.
+ */
+export const onTurn = (s: Pick<PaneStatus, 'status' | 'reported'>): boolean =>
+  s.reported && (s.status === 'working' || s.status === 'needs-input')
 
 export interface TrackerTimings {
   /** Output this soon after input or a resize is an echo or a redraw, not work. */
@@ -131,7 +146,10 @@ export class StatusTracker {
         doneMessage: null,
         activeMs: 0,
         toolCalls: 0,
-        sessionId: null
+        sessionId: null,
+        reported: false,
+        turns: 0,
+        lastTurn: null
       },
       hooked: false,
       pending: new Map(),
@@ -257,7 +275,10 @@ export class StatusTracker {
       model: null,
       sessionId: null,
       activeMs: 0,
-      toolCalls: 0
+      toolCalls: 0,
+      reported: false,
+      turns: 0,
+      lastTurn: null
     })
   }
 
@@ -270,7 +291,7 @@ export class StatusTracker {
 
   private apply(pane: Pane, report: AgentReport): void {
     pane.hooked = true
-    const extra: Partial<PaneStatus> = {}
+    const extra: Partial<PaneStatus> = { reported: true }
     if (report.title) extra.title = report.title
     if (report.sessionId) extra.sessionId = report.sessionId
     const { signal } = report
@@ -290,6 +311,7 @@ export class StatusTracker {
           extra.toolCalls = 0
           extra.sessionId = report.sessionId ?? null
         }
+        if (signal.finished) extra.lastTurn = 'done'
         if (signal.keepDone && pane.state.status === 'done') this.update(pane, extra)
         else this.set(pane, 'idle', extra)
         break
@@ -326,6 +348,7 @@ export class StatusTracker {
       }
       case 'done':
         this.endTurn(pane)
+        extra.lastTurn = signal.failed ? 'failed' : signal.stopped ? 'stopped' : 'done'
         // A turn that ends while the user is looking at it has been seen;
         // go straight to idle without flashing "done" to listeners or the Dock.
         if (this.isFocused(pane.id)) this.set(pane, 'idle', extra)
@@ -419,9 +442,14 @@ export class StatusTracker {
       (prev.status === 'working' && status !== 'working'
         ? prev.activeMs + Math.max(0, now - prev.since)
         : prev.activeMs)
+    // Leaving a turn without being told how it ended means it was cut short.
+    // A turn already given up on (it went quiet) can still report how it ended.
+    const left = onTurn(prev) && !onTurn({ status, reported: true })
+    const ended = extra.lastTurn ?? (left ? 'stopped' : null)
     const next: PaneStatus = {
       ...prev,
       ...extra,
+      ...(ended && extra.turns === undefined ? { turns: prev.turns + 1, lastTurn: ended } : {}),
       activeMs,
       status,
       since: status === prev.status ? prev.since : now,

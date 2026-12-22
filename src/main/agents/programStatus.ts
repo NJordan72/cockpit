@@ -43,6 +43,9 @@ function blockedMessage(agent: AgentKind | null, ask: BlockedKind | null): strin
   return `${name} is waiting for you`
 }
 
+/** Claude Code at its prompt with a shell or a monitor going in the background: "1 shell still running". */
+const IN_BACKGROUND = /\bstill running\b/i
+
 /** A report, turned into the signal it means. `last` is the state the agent reported before it. */
 export function programSignal(
   agent: AgentKind | null,
@@ -55,6 +58,9 @@ export function programSignal(
       // Back at its prompt; a finished turn still hasn't been seen.
       return { kind: 'idle', keepDone: true }
     case 'working':
+      if (agent === 'claude' && report.msg && IN_BACKGROUND.test(report.msg)) {
+        return { kind: 'done', message: null }
+      }
       // Carrying on after a request is part of the same turn.
       return { kind: 'working', clears: last?.state !== 'blocked' }
     case 'blocked': {
