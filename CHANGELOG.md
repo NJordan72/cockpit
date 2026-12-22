@@ -1,5 +1,17 @@
 # cockpit
 
+## 0.11.0
+
+### Minor Changes
+
+- **⇄ Compare** now takes two to four agents and gives each one a worktree and branch of its own, so they no longer edit the same files. Right-click the result you like in the Tasks panel to keep it and discard the others. Clear **Give each agent a worktree of its own** for the old behavior. ([#120](https://github.com/NJordan72/cockpit/pull/120))
+
+- Added follow-ups: press **⇧⌘⏎** to queue the next prompt for an agent that's still working. Each one is sent when a turn finishes, to one agent or several, and a turn that fails or that you stop holds the rest back until you say so. The session's row and the toolbar show how many are waiting. ([#120](https://github.com/NJordan72/cockpit/pull/120))
+
+- Added search over past conversations. Press **⇧⌘F** (or click **Search conversations…** on the start screen) to find anything you or Claude Code, Codex, or Antigravity CLI said in any project, read it in a preview, and resume it where it ran. Filter by agent or to the current project. Resuming a specific conversation now works for Codex and Antigravity CLI as well as Claude Code. ([#120](https://github.com/NJordan72/cockpit/pull/120))
+
+- Added a **Turns** tab to the Activity panel. It lists what each prompt changed in the checkout, for Claude Code, Codex, and Antigravity CLI. Click a turn to review only its diff, ask another agent to review it, or put the files back to how they were before it (Cockpit asks first, and you can undo it). Snapshots are kept in `~/.cockpit/turns`, never in your repository. Turn it off in Settings > General or with `"turns": false`. ([#120](https://github.com/NJordan72/cockpit/pull/120))
+
 ## 0.10.0
 
 ### Minor Changes
