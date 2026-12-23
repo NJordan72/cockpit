@@ -13,6 +13,8 @@ import { STATUS_LABEL } from '../sessions'
 interface Props {
   teams: readonly TeamView[]
   onNew: () => void
+  /** Opens the New agent team dialog filled in from `team`. */
+  onNewFrom: (team: TeamView) => void
   onReveal: (paneId: string) => void
   onOpenBoard: (team: TeamView, where: 'tab' | 'row') => void
   onReopenMember: (team: TeamView, member: TeamMemberView) => void
@@ -30,6 +32,7 @@ function memberDot(m: TeamMemberView): string {
 export function TeamsPanel({
   teams,
   onNew,
+  onNewFrom,
   onReveal,
   onOpenBoard,
   onReopenMember
@@ -124,6 +127,8 @@ export function TeamsPanel({
       { id: 'complete', label: 'Mark goal complete', enabled: team.status !== 'completed' },
       { id: 'stop', label: 'Stop team', enabled: team.status !== 'stopped' },
       { type: 'separator' },
+      { id: 'new-from', label: 'New team from this one…' },
+      { type: 'separator' },
       { id: 'open-board-md', label: 'Open BOARD.md in editor' },
       { id: 'copy-board-path', label: 'Copy BOARD.md path' },
       { type: 'separator' },
@@ -134,6 +139,7 @@ export function TeamsPanel({
     if (chosen === 'board-tab') onOpenBoard(team, 'tab')
     else if (chosen === 'board-split') onOpenBoard(team, 'row')
     else if (chosen === 'broadcast') openQuickSteer(team, 'all', 'post')
+    else if (chosen === 'new-from') onNewFrom(team)
     else if (chosen === 'open-board-md') api.editor.openFile(team.boardPath)
     else if (chosen === 'copy-board-path') api.clipboard.writeText(team.boardPath)
     else if (

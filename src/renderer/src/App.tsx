@@ -43,6 +43,7 @@ import type {
   TeamMemberView,
   TeamView
 } from '@shared/teams'
+import type { TeamForm } from '@shared/teamTemplates'
 import type { SecretPrompt, SessionStatus, WidgetInfo } from '@shared/widgets'
 import { ActivityPanel } from './activity/ActivityPanel'
 import { PlanDialog } from './activity/PlanDialog'
@@ -209,6 +210,10 @@ export function App(): React.JSX.Element {
   const [compareOpen, setCompareOpen] = useState(false)
   /** The New agent team dialog is up. */
   const [teamDialogOpen, setTeamDialogOpen] = useState(false)
+  // The team a new one starts from, and what was typed in the dialog when it
+  // last closed without launching.
+  const [teamSource, setTeamSource] = useState<TeamView | null>(null)
+  const [teamDraft, setTeamDraft] = useState<TeamForm | null>(null)
   /** The Follow up dialog is up, and the pane it was opened for. */
   const [followUp, setFollowUp] = useState<{ paneId: string | null } | null>(null)
   /** The conversation search is up, and the project it can be kept to. */
@@ -845,6 +850,7 @@ export function App(): React.JSX.Element {
           setPicker(null)
           setPaletteOpen(false)
           setOpeningUrl(false)
+          setTeamSource(null)
           setTeamDialogOpen(true)
           return
         case 'openUrl': {
@@ -1442,6 +1448,12 @@ export function App(): React.JSX.Element {
     [api, openReopenedMember]
   )
 
+  const newTeamFrom = useCallback((team: TeamView) => {
+    if (kidsRef.current) return
+    setTeamSource(team)
+    setTeamDialogOpen(true)
+  }, [])
+
   const handleTeamCreated = useCallback((res: Extract<TeamCreateResult, { ok: true }>) => {
     setTeamDialogOpen(false)
     setRestorable(null)
@@ -2033,6 +2045,7 @@ export function App(): React.JSX.Element {
           <TeamsPanel
             teams={teams}
             onNew={() => runAction('newTeam')}
+            onNewFrom={newTeamFrom}
             onReveal={revealPane}
             onOpenBoard={(team, where) =>
               openTeamBoard({ teamId: team.id, title: team.title, where })
@@ -2322,6 +2335,10 @@ export function App(): React.JSX.Element {
           <TeamDialog
             presets={config.presets}
             initialDir={toolbarPane?.cwd ?? config.projectsDir}
+            source={teamSource}
+            draft={teamDraft}
+            templates={config.teamTemplates}
+            onDraft={setTeamDraft}
             onCreated={handleTeamCreated}
             onCancel={() => {
               setTeamDialogOpen(false)

@@ -900,8 +900,29 @@ prompts across the team, switch **Permissions** to **YOLO (skip approvals)**;
 Cockpit then launches Claude Code and Antigravity CLI with
 `--dangerously-skip-permissions` and Codex with
 `--dangerously-bypass-approvals-and-sandbox` (custom CLI presets run as
-configured). Team permissions, models, and effort levels are saved in
+configured). The dialog starts on **Ask** each time. With Ask, Codex needs your
+approval to post to the board, because its sandbox blocks Cockpit's socket; add
+`prefix_rule(pattern=["cockpit-team"], decision="allow")` to
+`~/.codex/rules/default.rules` to let it post. Team permissions, models, and effort levels are saved in
 `team.json` and reused whenever you restart, restore, or reopen a member pane.
+
+You can start from something other than a blank dialog:
+
+- **An earlier team**: right-click it in the **Teams** panel (or click its ⋯)
+  and choose **New team from this one…**. The dialog opens with that team's
+  goal, title, directory, roster, focuses, models, effort levels, and options.
+  Nothing is launched until you launch it, and the earlier team isn't changed.
+- **A template**: click **Save as template…** in the dialog to keep what's in it
+  under a name, and pick it from **Start from** next time. A template saved
+  without a goal keeps the goal you've typed and only changes the rest. Saving
+  under a name you've used replaces that template, and **Delete template**
+  removes the one picked. YOLO is saved too, so the dialog shows its warning
+  when a template turns it on.
+- **Where you left off**: closing the dialog without launching keeps what you
+  typed until Cockpit quits. **Start over** clears it.
+
+**Undo**, next to the line saying what filled the dialog in, puts back what was
+there before.
 
 When a team launches, Cockpit creates `~/.cockpit/teams/<id>/` with:
 
@@ -1183,6 +1204,7 @@ to `config.json.broken-<time>` before being replaced.
   "quickCommands": [
     { "id": "standup", "label": "Standup", "preset": "claude", "prompt": "/standup" }
   ],
+  "teamTemplates": [],
   "tasks": { "~/dev/cockpit": { "setup": "bun install", "copy": [".env"] } },
   "turns": true
 }
@@ -1214,6 +1236,8 @@ default) to open files in their default app and projects in Finder.
 agent; see [Right-click prompts](#right-click-prompts).
 `quickCommands` holds prompts to run from a shortcut, in the background or in
 a tab; see [Quick commands](#quick-commands).
+`teamTemplates` holds the team setups saved from the New agent team dialog, up
+to 20; see [Teams](#teams).
 `tasks` sets up each repository's new task worktrees; see [Tasks](#tasks).
 `turns` keeps track of what each agent turn changes; see [Turns](#turns).
 Set `COCKPIT_HOME` to use a different directory than `~/.cockpit`.
