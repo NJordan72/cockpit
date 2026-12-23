@@ -8,11 +8,23 @@ import path from 'node:path'
 import type { Preset } from '@shared/config'
 import type { Effort } from '@shared/quickCommands'
 import {
+  answersSealed,
+  awaitedAnswers,
+  currentRound,
+  roundMessage,
+  roundProgress,
+  roundReport,
+  roundTitle,
+  roundWho,
+  sitsOut
+} from '@shared/teamRounds'
+import {
   buildAgentInstructions,
   buildReopenPrompt,
   buildStartupPrompt,
   formatDeliveryPrompt,
   formatMemberConfig,
+  formatStrangerPrompt,
   harnessShortLabel,
   isDeliverableMessage,
   isMemberId,
@@ -32,6 +44,7 @@ import {
   type BoardMessage,
   type BoardMessageKind,
   type PaneTeamInfo,
+  type RoundMove,
   type Team,
   type TeamAction,
   type TeamCreateResult,
@@ -52,11 +65,19 @@ const DEFAULT_STARTUP_GRACE_MS = 4_000
 const DEFAULT_SETTLE_MS = 1_200
 const DEFAULT_RATE_WINDOW_MS = 5 * 60_000
 const DEFAULT_MAX_AUTO_DELIVERIES = 12
+/** How long a stranger's agent gets to start its new conversation before the question goes in. */
+const DEFAULT_CLEAR_MS = 3_000
+/** An agent that has been called but still hasn't started after this long needs looking at. */
+const DEFAULT_START_NOTICE_MS = 20_000
+/** Starts a new conversation in Claude Code, Codex, and Antigravity CLI alike. */
+const NEW_CONVERSATION = '/clear'
 
 export interface LivePaneStatus {
   status: SessionStatus
   message: string | null
   agent: AgentKind | null
+  /** False until the agent is at its prompt, such as while it asks whether to trust the folder. */
+  started?: boolean
 }
 
 export interface TeamStoreOptions {
@@ -73,13 +94,18 @@ export interface TeamStoreOptions {
   deliverToPane: (paneId: string, prompt: string) => boolean
   /** False while automated deliveries should wait (such as in kids mode). */
   canDeliver: () => boolean
-  notify: (title: string, body: string, paneId: string | null) => void
+  /** Clicking it opens the team's board with `boardOf`, and the pane otherwise. */
+  notify: (title: string, body: string, paneId: string | null, boardOf?: string) => void
+  /** Whether a team's folder is there; without this, nothing is checked. */
+  folderExists?: (dir: string) => Promise<boolean>
   onChange: (teams: TeamView[]) => void
   now?: () => number
   startupGraceMs?: number
   settleMs?: number
   rateWindowMs?: number
   maxAutoDeliveries?: number
+  clearMs?: number
+  startNoticeMs?: number
 }
 
 export interface TeamCaller {
@@ -98,6 +124,12 @@ const TEAM_ACTIONS = new Set<string>(['pause', 'resume', 'complete', 'stop', 're
 export const isTeamAction = (v: unknown): v is TeamAction =>
   typeof v === 'string' && TEAM_ACTIONS.has(v)
 
+export const isRoundMove = (v: unknown): v is RoundMove =>
+  v === 'next' ||
+  v === 'again' ||
+  v === 'show' ||
+  (typeof v === 'number' && Number.isInteger(v) && v >= 0)
+
 export class TeamStore {
   private readonly teams = new Map<string, TeamEntry>()
   /** Live paneId -> { teamId, memberId } binding for fast lookup and socket auth. */
@@ -112,8 +144,14 @@ export class TeamStore {
   private readonly deliveryTimers = new Map<string, NodeJS.Timeout>()
   /** Rolling timestamps of automated deliveries per `<teamId>/<memberId>` for loop protection. */
   private readonly deliveryHistory = new Map<string, number[]>()
-  /** Members temporarily paused after hitting the burst delivery guardrail. */
-  private readonly rateLimited = new Set<string>()
+  /** When members that hit the burst delivery guardrail get messages again. */
+  private readonly rateLimited = new Map<string, number>()
+  /** Panes of strangers that haven't been asked anything in their conversation. */
+  private readonly blankPanes = new Set<string>()
+  /** When a stranger's new conversation is ready for its question. */
+  private readonly clearing = new Map<string, number>()
+  /** Panes whose agent has something waiting but hasn't started, until the user is told. */
+  private readonly startNotices = new Map<string, NodeJS.Timeout>()
   private readonly loaded: Promise<void>
   private chain: Promise<unknown>
   private sent = ''
@@ -144,6 +182,15 @@ export class TeamStore {
     return this.opts.maxAutoDeliveries ?? DEFAULT_MAX_AUTO_DELIVERIES
   }
 
+  private clearMs(): number {
+    return this.opts.clearMs ?? DEFAULT_CLEAR_MS
+  }
+
+  /** Where strangers work: an empty folder, away from the team's and its board. */
+  strangersDir(): string {
+    return path.join(path.dirname(this.opts.dir), 'strangers')
+  }
+
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.chain.then(fn, fn)
     this.chain = run.catch((err: unknown) => {
@@ -168,6 +215,8 @@ export class TeamStore {
     this.closed = true
     for (const t of this.deliveryTimers.values()) clearTimeout(t)
     this.deliveryTimers.clear()
+    for (const t of this.startNotices.values()) clearTimeout(t)
+    this.startNotices.clear()
   }
 
   teamDir(teamId: string): string {
@@ -222,7 +271,7 @@ export class TeamStore {
   memberLaunchOptions(
     teamId: string,
     memberId: string
-  ): { yolo: boolean; model?: string; effort?: Effort } | null {
+  ): { yolo: boolean; model?: string; effort?: Effort; stranger?: true } | null {
     const entry = this.teams.get(teamId)
     if (!entry) return null
     const member = entry.team.members.find((m) => m.id === memberId)
@@ -230,7 +279,8 @@ export class TeamStore {
     return {
       yolo: entry.team.yolo,
       ...(member.model ? { model: member.model } : {}),
-      ...(member.effort ? { effort: member.effort } : {})
+      ...(member.effort ? { effort: member.effort } : {}),
+      ...(member.joins === 'stranger' ? { stranger: true as const } : {})
     }
   }
 
@@ -240,6 +290,10 @@ export class TeamStore {
     if (!entry) return null
     const member = entry.team.members.find((m) => m.id === memberId)
     if (!member) return null
+    // A stranger only needs to be able to answer.
+    if (member.joins === 'stranger') {
+      return { COCKPIT_TEAM_ID: entry.team.id, COCKPIT_TEAM_AGENT: member.id }
+    }
     const leader = teamLeader(entry.team.members)
     return {
       COCKPIT_TEAM_ID: entry.team.id,
@@ -262,6 +316,11 @@ export class TeamStore {
     if (!checked.ok) return checked
     const spec = checked.value
 
+    const here = spec.members.some((m) => !m.remote && m.joins !== 'stranger')
+    if (here && this.opts.folderExists && !(await this.opts.folderExists(spec.cwd))) {
+      return { ok: false, error: `There’s no folder ${spec.cwd}. Create it or pick another.` }
+    }
+
     const now = this.now()
     const teamId = `t${now.toString(36)}${randomUUID().slice(0, 4)}`
 
@@ -281,7 +340,10 @@ export class TeamStore {
     for (const m of spec.members) {
       let memberCwd = m.remote ? `${m.preset.host ?? ''}:${m.preset.cwd}` : spec.cwd
       let branch: string | undefined
-      if (spec.workspaceMode === 'worktrees' && repoMain && !m.remote) {
+      if (m.joins === 'stranger' && !m.remote) {
+        memberCwd = this.strangersDir()
+        await fs.mkdir(memberCwd, { recursive: true, mode: 0o700 })
+      } else if (spec.workspaceMode === 'worktrees' && repoMain && !m.remote) {
         const candidateBranch = memberBranchName(spec.title, teamId, m.id)
         const made = await this.opts.createWorktree({ repo: repoMain, branch: candidateBranch })
         if (!made.ok) {
@@ -305,11 +367,26 @@ export class TeamStore {
         ...(m.focus ? { focus: m.focus } : {}),
         ...(m.model ? { model: m.model } : {}),
         ...(m.effort ? { effort: m.effort } : {}),
+        ...(m.joins ? { joins: m.joins } : {}),
+        ...(m.joins === 'called' ? { standby: true as const } : {}),
         cwd: memberCwd,
         ...(branch ? { branch } : {}),
         paneId,
         lastDeliveredSeq: 0
       })
+    }
+
+    // An agent the first round leaves out isn't needed until one names it.
+    const [firstRound] = spec.rounds
+    if (firstRound) {
+      const playing = new Set(roundWho(firstRound, members))
+      if (firstRound.who.length > 0) {
+        for (const m of members) {
+          if (m.role === 'leader' || m.joins === 'stranger') continue
+          if (playing.has(m.id)) delete m.standby
+          else m.standby = true
+        }
+      }
     }
 
     const leader = teamLeader(members)
@@ -324,6 +401,9 @@ export class TeamStore {
       status: 'active',
       nextSeq: 2,
       members,
+      ...(spec.rounds.length > 0
+        ? { rounds: spec.rounds, round: { index: 0, pass: 1, answers: [], shown: false } }
+        : {}),
       createdAt: now,
       updatedAt: now
     }
@@ -331,7 +411,15 @@ export class TeamStore {
     const rosterSummary = members
       .map((m) => {
         const cfg = formatMemberConfig(m, ', ')
-        return `@${m.id} (${m.role === 'leader' ? 'leader' : 'worker'}, ${harnessShortLabel(m.harness)}${cfg ? `, ${cfg}` : ''}${m.branch ? `, ${m.branch}` : ''})`
+        const seat =
+          m.role === 'leader'
+            ? 'leader'
+            : m.joins === 'stranger'
+              ? 'stranger'
+              : m.standby
+                ? 'sitting out'
+                : 'worker'
+        return `@${m.id} (${seat}, ${harnessShortLabel(m.harness)}${cfg ? `, ${cfg}` : ''}${m.branch ? `, ${m.branch}` : ''})`
       })
       .join(', ')
 
@@ -349,6 +437,17 @@ export class TeamStore {
 
     return this.serial(async (): Promise<TeamCreateResult> => {
       const entry: TeamEntry = { team, messages: [welcome] }
+      const opening = this.openingRound(team)
+      if (opening) {
+        entry.messages.push(opening)
+        team.nextSeq = opening.seq + 1
+      }
+      // The agents in the first round are launched with its instructions, and the leader with its notes.
+      for (const m of team.members) {
+        if (opening && (m.role === 'leader' || opening.to.includes(m.id))) {
+          m.lastDeliveredSeq = opening.seq
+        }
+      }
       await this.writeAllFiles(entry)
       this.teams.set(team.id, entry)
 
@@ -359,8 +458,17 @@ export class TeamStore {
         m.paneId = paneId
         this.bindPaneLocked(team.id, m.id, paneId)
         const instructionsPath = this.instructionsPath(team.id, m.id)
-        const prompt = buildStartupPrompt(team, m, { boardPath, instructionsPath })
-        if (m.harness === 'custom') {
+        // An agent sitting out opens at an empty prompt, and is told nothing.
+        const prompt = sitsOut(m)
+          ? ''
+          : buildStartupPrompt(
+              team,
+              m,
+              { boardPath, instructionsPath },
+              opening?.to.includes(m.id) ? [opening] : []
+            )
+        if (m.joins === 'stranger') this.blankPanes.add(paneId)
+        if (m.harness === 'custom' && prompt) {
           this.customInitialPrompts.set(paneId, prompt)
         }
         launches.push({
@@ -385,6 +493,23 @@ export class TeamStore {
     })
   }
 
+  /** The message that starts a new team's first round, if it has rounds. */
+  private openingRound(team: Team): BoardMessage | null {
+    const now = currentRound(team)
+    if (!now) return null
+    return {
+      seq: 2,
+      id: 'm2',
+      at: team.createdAt,
+      from: 'system',
+      fromHarness: 'system',
+      fromRole: 'system',
+      kind: 'round',
+      to: roundWho(now.round, team.members),
+      body: roundMessage(team)
+    }
+  }
+
   /** Binds a live terminal pane to a team member (on initial launch, restore, clear, or reopen). */
   bindPane(teamId: string, memberId: string, paneId: string): void {
     const entry = this.teams.get(teamId)
@@ -396,6 +521,7 @@ export class TeamStore {
         this.paneSpawnedAt.delete(prevPane)
         this.paneIdleSince.delete(prevPane)
         this.customInitialPrompts.delete(prevPane)
+        this.blankPanes.delete(prevPane)
       }
       member.paneId = paneId
       this.bindPaneLocked(teamId, memberId, paneId)
@@ -439,6 +565,7 @@ export class TeamStore {
     this.paneSpawnedAt.delete(paneId)
     this.paneIdleSince.delete(paneId)
     this.customInitialPrompts.delete(paneId)
+    this.blankPanes.delete(paneId)
     this.clearTimer(binding.teamId, binding.memberId)
     void this.serial(async () => {
       const entry = this.teams.get(binding.teamId)
@@ -500,6 +627,7 @@ export class TeamStore {
       let from = 'user'
       let fromHarness: BoardMessage['fromHarness'] = 'user'
       let fromRole: BoardMessage['fromRole'] = 'user'
+      let stranger: TeamMember | null = null
 
       if (opts.caller.kind === 'member') {
         if (opts.caller.teamId !== team.id || !opts.caller.memberId) {
@@ -510,9 +638,12 @@ export class TeamStore {
         from = sender.id
         fromHarness = sender.harness
         fromRole = sender.role
+        if (sender.joins === 'stranger') stranger = sender
       }
 
-      const kind: BoardMessageKind = opts.kind ?? 'post'
+      // Whatever a stranger sends is its answer.
+      const kind: BoardMessageKind = stranger ? 'report' : (opts.kind ?? 'post')
+      if (kind === 'question') return this.askLocked(entry, opts.caller, body)
       if (kind === 'directive' && fromRole !== 'leader' && fromRole !== 'user') {
         const leader = teamLeader(team.members)
         return {
@@ -528,13 +659,20 @@ export class TeamStore {
         }
       }
 
-      const to = resolveRecipients({
-        members: team.members,
-        from,
-        explicitTo: opts.to,
-        body,
-        kind
-      })
+      if (opts.caller.kind === 'member' && answersSealed(team, from)) {
+        if (kind === 'report') return this.keepAnswerLocked(entry, from, body)
+        if (kind === 'post' || kind === 'status') {
+          return {
+            ok: false,
+            error:
+              'This round is sealed. Send your answer with `cockpit-team report`; nobody sees it until everyone’s is in.'
+          }
+        }
+      }
+
+      const to = stranger
+        ? resolveRecipients({ members: team.members, from, body: '', kind })
+        : resolveRecipients({ members: team.members, from, explicitTo: opts.to, body, kind })
 
       if (kind === 'directive' && to.length === 0) {
         return { ok: false, error: 'Specify which agent (or "all") to steer' }
@@ -546,7 +684,9 @@ export class TeamStore {
         opts.replyTo >= 1 &&
         opts.replyTo < team.nextSeq
           ? opts.replyTo
-          : undefined
+          : stranger && stranger.lastDeliveredSeq > 0
+            ? stranger.lastDeliveredSeq
+            : undefined
 
       const msg = await this.appendMessageLocked(entry, {
         from,
@@ -560,7 +700,7 @@ export class TeamStore {
 
       // If a user or leader steers an agent that was paused by the rate guardrail, clear the hold.
       if (fromRole === 'user' || kind === 'directive') {
-        for (const recipient of to) this.rateLimited.delete(`${team.id}/${recipient}`)
+        this.liftHolds(team, to)
       }
 
       // If the sender is a member, they have obviously seen up through their own post.
@@ -587,6 +727,256 @@ export class TeamStore {
       this.emit()
       this.scheduleDeliveries(team.id)
       return { ok: true, message: msg }
+    })
+  }
+
+  /** Lets messages through again to members the burst guardrail is holding. */
+  private liftHolds(team: Team, ids: readonly string[]): void {
+    for (const id of ids) {
+      const key = `${team.id}/${id}`
+      if (!this.rateLimited.delete(key)) continue
+      this.deliveryHistory.delete(key)
+      this.clearTimer(team.id, id)
+    }
+  }
+
+  /** Keeps one agent's answer to a sealed round, and shows them all if it was the last. */
+  private async keepAnswerLocked(
+    entry: TeamEntry,
+    from: string,
+    body: string
+  ): Promise<TeamPostResult> {
+    const { team } = entry
+    const state = team.round
+    if (!state) return { ok: false, error: 'This team has no rounds' }
+    state.answers = [
+      ...state.answers.filter((a) => a.id !== from),
+      { id: from, at: this.now(), body }
+    ]
+    const waiting = awaitedAnswers(team)
+    if (waiting.length === 0) await this.showAnswersLocked(entry)
+    await this.settleLocked(entry)
+    return {
+      ok: true,
+      sealed:
+        waiting.length === 0
+          ? 'Your answer is in, and it was the last one, so they’re all on the board now.'
+          : `Your answer is in. Nobody sees it until ${waiting.map((id) => `@${id}`).join(', ')} ${waiting.length === 1 ? 'has' : 'have'} answered.`
+    }
+  }
+
+  /** Puts a sealed round's answers on the board together, so they reach the leader as one update. */
+  private async showAnswersLocked(entry: TeamEntry): Promise<void> {
+    const { team } = entry
+    const state = team.round
+    if (!state || state.shown) return
+    const answers = new Map(state.answers.map((a) => [a.id, a.body]))
+    state.shown = true
+    state.answers = []
+    const leader = teamLeader(team.members)
+    for (const m of team.members) {
+      const body = answers.get(m.id)
+      if (body === undefined) continue
+      await this.appendMessageLocked(entry, {
+        from: m.id,
+        fromHarness: m.harness,
+        fromRole: m.role,
+        kind: 'report',
+        to: leader ? [leader.id] : [],
+        body
+      })
+    }
+  }
+
+  /** Saves a team after its rounds or question changed, and delivers what that let through. */
+  private async settleLocked(entry: TeamEntry): Promise<void> {
+    await this.saveTeamJson(entry.team)
+    await this.writeBoardMarkdown(entry)
+    this.emit()
+    this.scheduleDeliveries(entry.team.id)
+  }
+
+  /** Puts the leader's question to the user, and holds the team until it's answered. */
+  private async askLocked(
+    entry: TeamEntry,
+    caller: TeamCaller,
+    body: string
+  ): Promise<TeamPostResult> {
+    const { team } = entry
+    const leader = teamLeader(team.members)
+    if (!leader || caller.kind !== 'member' || caller.memberId !== leader.id) {
+      return {
+        ok: false,
+        error: `Only the team leader (@${leader?.id ?? 'lead'}) can ask the user and hold the team`
+      }
+    }
+    const owed = awaitedAnswers(team)
+    if (owed.length > 0) return { ok: false, error: this.owedError(owed) }
+    const message = await this.appendMessageLocked(entry, {
+      from: leader.id,
+      fromHarness: leader.harness,
+      fromRole: 'leader',
+      kind: 'question',
+      to: [],
+      body
+    })
+    team.asking = message.seq
+    this.opts.notify(
+      `${team.title}: your call`,
+      body.replace(/\s+/g, ' ').slice(0, 160),
+      leader.paneId,
+      team.id
+    )
+    await this.settleLocked(entry)
+    return { ok: true, message }
+  }
+
+  private owedError(owed: readonly string[]): string {
+    const who = owed.map((id) => `@${id}`).join(', ')
+    return `Still waiting for ${who}. End your turn; you’ll get the answers together when they’re in. To go on without, run \`cockpit-team round show\` first.`
+  }
+
+  /** The user's answer to the leader's question, which lets the team go on. */
+  answer(req: { teamId: string; body: string; to: RoundMove | null }): Promise<TeamResult> {
+    return this.serial(async (): Promise<TeamResult> => {
+      const entry = this.teams.get(req.teamId)
+      if (!entry) return { ok: false, error: 'Unknown team' }
+      const { team } = entry
+      if (team.status === 'stopped') return { ok: false, error: 'That team is stopped' }
+      const body = req.body.trim().slice(0, MAX_BOARD_MESSAGE)
+      if (!body && req.to === null) return { ok: false, error: 'Write an answer first' }
+      const target = req.to === null ? null : this.targetRound(team, req.to)
+      if (target && !target.ok) return target
+
+      const asked = team.asking
+      const leader = teamLeader(team.members)
+      delete team.asking
+      if (body) {
+        await this.appendMessageLocked(entry, {
+          from: 'user',
+          fromHarness: 'user',
+          fromRole: 'user',
+          kind: 'post',
+          // A round started by the answer has it in its instructions, which the leader gets too.
+          to: leader && !target ? [leader.id] : [],
+          body,
+          ...(asked !== undefined ? { replyTo: asked } : {})
+        })
+      }
+      if (leader) this.liftHolds(team, [leader.id])
+      if (target) await this.startRoundLocked(entry, target.index, 'user', body)
+      await this.settleLocked(entry)
+      return { ok: true }
+    })
+  }
+
+  /** Goes to another round, or shows a sealed one's answers, for the leader or the user. */
+  moveRound(
+    teamId: string,
+    move: RoundMove,
+    note = '',
+    caller: TeamCaller = { kind: 'user' }
+  ): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+    return this.serial(async () => {
+      const entry = this.teams.get(teamId)
+      if (!entry) return { ok: false, error: 'Unknown team' }
+      const { team } = entry
+      if (team.status === 'stopped') return { ok: false, error: 'That team is stopped' }
+      const from = caller.kind === 'member' ? 'leader' : 'user'
+      if (from === 'leader') {
+        const refused = this.leaderMoveError(team, move, caller)
+        if (refused) return { ok: false, error: refused }
+      }
+
+      if (move === 'show') {
+        const state = team.round
+        if (!state || state.shown || currentRound(team)?.round.mode !== 'sealed') {
+          return { ok: false, error: 'No answers are being held back' }
+        }
+        const count = state.answers.length
+        await this.showAnswersLocked(entry)
+        await this.settleLocked(entry)
+        return {
+          ok: true,
+          text: `${String(count)} ${count === 1 ? 'answer is' : 'answers are'} on the board now.`
+        }
+      }
+
+      const target = this.targetRound(team, move)
+      if (!target.ok) return target
+      delete team.asking
+      await this.startRoundLocked(entry, target.index, from, note)
+      await this.settleLocked(entry)
+      return { ok: true, text: roundReport(team, true) }
+    })
+  }
+
+  /** Why the leader can't move the rounds right now, or null when they can. */
+  private leaderMoveError(team: Team, move: RoundMove, caller: TeamCaller): string | null {
+    const leader = teamLeader(team.members)
+    if (caller.teamId !== team.id || caller.memberId !== leader?.id) {
+      return `Only the team leader (@${leader?.id ?? 'lead'}) can run the rounds`
+    }
+    if (team.asking !== undefined) {
+      return 'The user hasn’t answered yet, and the team waits until they do. If they answered in your terminal, ask them to answer on the team’s board: that’s what lets it go on.'
+    }
+    if (move === 'next' && currentRound(team)?.round.stop) {
+      return 'This round ends with the user. Show them the result with `cockpit-team ask "..."`; their answer starts what comes next.'
+    }
+    const owed = move === 'show' ? [] : awaitedAnswers(team)
+    return owed.length > 0 ? this.owedError(owed) : null
+  }
+
+  /** The index of the round `move` leads to; the rounds' count is the end of them. */
+  private targetRound(
+    team: Team,
+    move: RoundMove
+  ): { ok: true; index: number } | { ok: false; error: string } {
+    const { rounds, round: state } = team
+    if (!rounds?.length || !state) return { ok: false, error: 'This team has no rounds' }
+    if (state.index === rounds.length) {
+      if (move === 'again') return { ok: false, error: 'All the rounds are done' }
+      if (move === 'next') {
+        return { ok: false, error: 'That was the last round. Finish with `cockpit-team complete`.' }
+      }
+    }
+    if (move === 'next') return { ok: true, index: state.index + 1 }
+    if (move === 'again') return { ok: true, index: state.index }
+    return typeof move === 'number' && rounds[move]
+      ? { ok: true, index: move }
+      : { ok: false, error: 'There’s no such round' }
+  }
+
+  private async startRoundLocked(
+    entry: TeamEntry,
+    index: number,
+    from: 'user' | 'leader',
+    note: string
+  ): Promise<void> {
+    const { team } = entry
+    const state = team.round
+    if (!state) return
+    // Answers that are in are kept, even when the user moves on without the rest.
+    await this.showAnswersLocked(entry)
+    team.round = {
+      index,
+      pass: index === state.index ? state.pass + 1 : 1,
+      answers: [],
+      shown: false
+    }
+    const now = currentRound(team)
+    const who = now ? roundWho(now.round, team.members) : []
+    // The leader started it unless the user did, so only then is it news.
+    const leader = teamLeader(team.members)
+    const to = [...who, ...(from === 'user' && leader ? [leader.id] : [])]
+    this.liftHolds(team, to)
+    await this.appendMessageLocked(entry, {
+      from: 'system',
+      fromHarness: 'system',
+      fromRole: 'system',
+      kind: 'round',
+      to: team.members.map((m) => m.id).filter((id) => to.includes(id)),
+      body: roundMessage(team, { from, body: note })
     })
   }
 
@@ -649,6 +1039,12 @@ export class TeamStore {
       if (!next) return { ok: false, error: `No member "@${newLeaderId}"` }
       const prev = teamLeader(entry.team.members)
       if (prev?.id === next.id) return { ok: true }
+      if (next.joins === 'stranger') {
+        return {
+          ok: false,
+          error: `@${next.id} is a stranger, so it can’t lead a team it knows nothing about`
+        }
+      }
 
       for (const m of entry.team.members) {
         m.role = m.id === next.id ? 'leader' : 'worker'
@@ -659,7 +1055,7 @@ export class TeamStore {
         fromHarness: 'system',
         fromRole: 'system',
         kind: 'system',
-        to: entry.team.members.map((m) => m.id),
+        to: entry.team.members.filter((m) => m.id === next.id || !sitsOut(m)).map((m) => m.id),
         body: `Leadership changed: @${next.id} (${harnessShortLabel(next.harness)}) is now the team leader${prev ? `; @${prev.id} is now a worker` : ''}.`
       })
       await this.saveTeamJson(entry.team)
@@ -708,6 +1104,9 @@ export class TeamStore {
             error: `Only the team leader (@${leader?.id ?? 'lead'}) can nudge teammates`
           }
         }
+        if (team.asking !== undefined) {
+          return { ok: false, error: 'The team is waiting for the user’s answer' }
+        }
       }
       const target = team.members.find((m) => m.id === targetMemberId)
       if (!target) return { ok: false, error: `Unknown member "@${targetMemberId}"` }
@@ -726,10 +1125,22 @@ export class TeamStore {
         return { ok: false, error: 'Delivery is currently paused' }
       }
 
-      this.rateLimited.delete(`${team.id}/${target.id}`)
+      this.liftHolds(team, [target.id])
       const unread = entry.messages.filter(
         (m) => m.seq > target.lastDeliveredSeq && m.from !== target.id && m.to.includes(target.id)
       )
+      if (sitsOut(target)) {
+        if (unread.length === 0) {
+          return {
+            ok: false,
+            error: `@${target.id} is sitting out. Steer it to give it something to do.`
+          }
+        }
+        if (!(await this.deliverLocked(entry, target, target.paneId, unread))) {
+          return { ok: false, error: `Could not deliver prompt to @${target.id}` }
+        }
+        return { ok: true }
+      }
       const boardPath = this.boardPath(team.id)
       const prompt =
         unread.length > 0
@@ -762,16 +1173,20 @@ export class TeamStore {
         this.paneSpawnedAt.delete(member.paneId)
         this.paneIdleSince.delete(member.paneId)
         this.customInitialPrompts.delete(member.paneId)
+        this.blankPanes.delete(member.paneId)
       }
       member.paneId = paneId
+      if (member.joins === 'stranger') this.blankPanes.add(paneId)
       this.bindPaneLocked(teamId, member.id, paneId)
       await this.writeInstructionsFiles(entry.team)
       await this.saveTeamJson(entry.team)
-      const prompt = buildReopenPrompt(entry.team, member, entry.messages, {
-        boardPath: this.boardPath(teamId),
-        instructionsPath: this.instructionsPath(teamId, member.id)
-      })
-      if (member.harness === 'custom') this.customInitialPrompts.set(paneId, prompt)
+      const prompt = sitsOut(member)
+        ? ''
+        : buildReopenPrompt(entry.team, member, entry.messages, {
+            boardPath: this.boardPath(teamId),
+            instructionsPath: this.instructionsPath(teamId, member.id)
+          })
+      if (member.harness === 'custom' && prompt) this.customInitialPrompts.set(paneId, prompt)
       this.emit()
       return {
         ok: true,
@@ -810,6 +1225,9 @@ export class TeamStore {
             error: `Only the team leader (@${leader?.id ?? 'lead'}) can mark the goal complete`
           }
         }
+        if (team.asking !== undefined) {
+          return { ok: false, error: 'The user hasn’t answered your question yet' }
+        }
       }
 
       switch (action) {
@@ -832,7 +1250,10 @@ export class TeamStore {
           }
           team.status = 'active'
           delete team.completedAt
-          for (const m of team.members) this.rateLimited.delete(`${team.id}/${m.id}`)
+          this.liftHolds(
+            team,
+            team.members.map((m) => m.id)
+          )
           await this.appendMessageLocked(entry, {
             from: 'system',
             fromHarness: 'system',
@@ -849,6 +1270,7 @@ export class TeamStore {
           const from = caller.kind === 'member' && caller.memberId ? caller.memberId : 'user'
           const sender = team.members.find((m) => m.id === from)
           team.status = 'completed'
+          delete team.asking
           team.summary = summary
           team.completedAt = this.now()
           this.clearTeamTimers(team.id)
@@ -932,11 +1354,16 @@ export class TeamStore {
         continue
       }
       const hasCustomInit = this.customInitialPrompts.has(member.paneId)
-      const hasPending =
-        !this.rateLimited.has(key) &&
-        entry.messages.some((m) => isDeliverableMessage(m, member, team.deliveryMode))
+      const hasPending = this.pendingFor(entry, member).length > 0
       if (!hasCustomInit && !hasPending) {
         this.clearTimer(teamId, member.id)
+        continue
+      }
+      // An agent launched without a prompt may be asking something first, such
+      // as whether to trust the folder. A message typed now would answer that.
+      if (sitsOut(member) && live.started === false) {
+        this.clearTimer(teamId, member.id)
+        this.watchStart(member, member.paneId)
         continue
       }
 
@@ -944,7 +1371,12 @@ export class TeamStore {
       const idleSince = this.paneIdleSince.get(member.paneId) ?? now
       if (!this.paneIdleSince.has(member.paneId)) this.paneIdleSince.set(member.paneId, now)
 
-      const readyAt = Math.max(spawnedAt + this.startupGraceMs(), idleSince + this.settleMs())
+      const readyAt = Math.max(
+        spawnedAt + this.startupGraceMs(),
+        idleSince + this.settleMs(),
+        hasCustomInit ? 0 : (this.rateLimited.get(key) ?? 0),
+        this.clearing.get(key) ?? 0
+      )
       const delay = Math.max(0, readyAt - now)
       if (this.deliveryTimers.has(key)) continue
       const timer = setTimeout(() => {
@@ -953,6 +1385,77 @@ export class TeamStore {
       }, delay)
       this.deliveryTimers.set(key, timer)
     }
+  }
+
+  /** What's waiting to go into `member`'s terminal. While the user is asked something, only what they send does. */
+  private pendingFor(entry: TeamEntry, member: TeamMember): BoardMessage[] {
+    const { team, messages } = entry
+    return messages.filter(
+      (m) =>
+        isDeliverableMessage(m, member, team.deliveryMode) &&
+        (team.asking === undefined || m.from === 'user')
+    )
+  }
+
+  /** Tells the user, once, about an agent that's needed but still hasn't started. */
+  private watchStart(member: TeamMember, paneId: string): void {
+    if (this.startNotices.has(paneId)) return
+    const timer = setTimeout(() => {
+      if (this.closed || this.opts.paneStatus(paneId)?.started !== false) return
+      this.opts.notify(
+        `@${member.id} hasn’t started`,
+        'It has a message waiting. Its terminal may be asking you something.',
+        paneId
+      )
+    }, this.opts.startNoticeMs ?? DEFAULT_START_NOTICE_MS)
+    this.startNotices.set(paneId, timer)
+  }
+
+  /** Types what's waiting into a member's terminal, in the form its seat on the team calls for. */
+  private async deliverLocked(
+    entry: TeamEntry,
+    member: TeamMember,
+    paneId: string,
+    pending: readonly BoardMessage[]
+  ): Promise<boolean> {
+    const { team } = entry
+    const [first] = pending
+    if (!first) return false
+
+    if (member.joins === 'stranger') {
+      // One question at a time, each in a conversation that hasn't seen the last.
+      if (member.harness !== 'custom' && !this.blankPanes.has(paneId)) {
+        if (!this.opts.deliverToPane(paneId, NEW_CONVERSATION)) return false
+        this.blankPanes.add(paneId)
+        this.clearing.set(`${team.id}/${member.id}`, this.now() + this.clearMs())
+        this.scheduleDeliveries(team.id)
+        return true
+      }
+      if (!this.opts.deliverToPane(paneId, formatStrangerPrompt(team, member, first))) return false
+      this.blankPanes.delete(paneId)
+      this.clearing.delete(`${team.id}/${member.id}`)
+      member.lastDeliveredSeq = first.seq
+    } else {
+      const paths = {
+        boardPath: this.boardPath(team.id),
+        instructionsPath: this.instructionsPath(team.id, member.id)
+      }
+      const wasOut = member.standby === true
+      delete member.standby
+      const prompt = wasOut
+        ? buildStartupPrompt(team, member, paths, pending)
+        : formatDeliveryPrompt(team, member, pending, paths.boardPath)
+      if (!this.opts.deliverToPane(paneId, prompt)) {
+        if (wasOut) member.standby = true
+        return false
+      }
+      member.lastDeliveredSeq = pending[pending.length - 1]?.seq ?? member.lastDeliveredSeq
+      if (wasOut) await this.writeInstructionsFiles(team)
+    }
+    this.paneIdleSince.delete(paneId)
+    await this.saveTeamJson(team)
+    this.emit()
+    return true
   }
 
   private async flushMemberDelivery(teamId: string, memberId: string): Promise<void> {
@@ -974,44 +1477,52 @@ export class TeamStore {
         return
       }
 
-      const key = `${teamId}/${member.id}`
-      if (this.rateLimited.has(key)) return
-
-      const pending = entry.messages.filter((m) =>
-        isDeliverableMessage(m, member, entry.team.deliveryMode)
-      )
+      const pending = this.pendingFor(entry, member)
       if (pending.length === 0) return
+      if (sitsOut(member) && live.started === false) return
 
+      const key = `${teamId}/${member.id}`
       const now = this.now()
+      const held = this.rateLimited.get(key)
+      if (now < Math.max(held ?? 0, this.clearing.get(key) ?? 0)) {
+        this.scheduleDeliveries(teamId)
+        return
+      }
+      if (held !== undefined) {
+        this.rateLimited.delete(key)
+        this.deliveryHistory.delete(key)
+      }
+
       const windowMs = this.rateWindowMs()
       const history = (this.deliveryHistory.get(key) ?? []).filter((t) => now - t < windowMs)
-      if (history.length >= this.maxAutoDeliveries()) {
-        this.deliveryHistory.set(key, history)
-        this.rateLimited.add(key)
+      // A stranger only ever answers, so it can't be half of a loop.
+      if (member.joins !== 'stranger' && history.length >= this.maxAutoDeliveries()) {
+        const until = (history[0] ?? now) + windowMs
+        this.rateLimited.set(key, until)
+        const count = `${String(history.length)} deliveries in ${String(Math.round(windowMs / 60_000))}m`
         await this.appendMessageLocked(entry, {
           from: 'system',
           fromHarness: 'system',
           fromRole: 'system',
           kind: 'system',
           to: [],
-          body: `Paused automatic delivery to @${member.id} after ${String(history.length)} deliveries in ${String(Math.round(windowMs / 60_000))}m to prevent a message loop. Steer or nudge @${member.id} manually to resume.`
+          body: `Holding messages to @${member.id} until ${new Date(until).toISOString().slice(11, 16)} UTC, after ${count}, to prevent a message loop. They’ll be delivered then. Steer or nudge @${member.id} to send them now.`
         })
+        this.opts.notify(
+          `Messages to @${member.id} are on hold`,
+          `${count} looked like a loop. They’ll go through in ${String(Math.max(1, Math.ceil((until - now) / 60_000)))}m, or when you nudge it.`,
+          member.paneId,
+          teamId
+        )
         await this.saveTeamJson(entry.team)
         this.emit()
+        this.scheduleDeliveries(teamId)
         return
       }
 
-      const prompt = formatDeliveryPrompt(entry.team, member, pending, this.boardPath(teamId))
-      const delivered = this.opts.deliverToPane(member.paneId, prompt)
-      if (!delivered) return
-
-      const maxSeq = pending[pending.length - 1]?.seq ?? member.lastDeliveredSeq
-      member.lastDeliveredSeq = maxSeq
+      if (!(await this.deliverLocked(entry, member, member.paneId, pending))) return
       history.push(now)
       this.deliveryHistory.set(key, history)
-      this.paneIdleSince.delete(member.paneId)
-      await this.saveTeamJson(entry.team)
-      this.emit()
     })
   }
 
@@ -1212,6 +1723,22 @@ function parseQuery(rawUrl: string): { pathname: string; params: URLSearchParams
   }
 }
 
+const seatOf = (m: TeamMember): string =>
+  m.role === 'leader'
+    ? 'LEADER'
+    : m.joins === 'stranger'
+      ? 'stranger'
+      : m.standby
+        ? 'out'
+        : 'worker'
+
+const roundLines = (view: TeamView): string[] => [
+  ...(view.rounds?.length
+    ? [[roundTitle(view), roundProgress(view)].filter(Boolean).join(' — ')]
+    : []),
+  ...(view.asking !== undefined ? [`Waiting for the user to answer #${String(view.asking)}`] : [])
+]
+
 function formatTeamList(views: readonly TeamView[]): string {
   if (views.length === 0) return 'No teams.\n'
   const lines: string[] = []
@@ -1234,7 +1761,8 @@ function formatTeamInfo(view: TeamView, caller: TeamCaller): string {
     `Team: ${view.title} (${view.id})`,
     `Status: ${view.status} | Delivery: ${view.deliveryMode} | Workspaces: ${view.workspaceMode}${view.yolo ? ' | Permissions: YOLO' : ''}`,
     `Leader: @${leader?.id ?? 'none'}${leader ? ` (${harnessShortLabel(leader.harness)})` : ''}`,
-    `Board: ${view.boardPath}`
+    `Board: ${view.boardPath}`,
+    ...roundLines(view)
   ]
   if (caller.kind === 'member' && caller.memberId) {
     const me = view.members.find((m) => m.id === caller.memberId)
@@ -1249,14 +1777,14 @@ function formatTeamInfo(view: TeamView, caller: TeamCaller): string {
   const width = Math.max(...view.members.map((m) => m.id.length + 1), 6)
   for (const m of view.members) {
     const handle = `@${m.id}`.padEnd(width)
-    const role = m.role === 'leader' ? 'LEADER' : 'worker'
+    const role = seatOf(m)
     const cfg = formatMemberConfig(m, '/')
     const cfgPart = cfg ? ` [${cfg}]` : ''
     const unread = m.pendingCount > 0 ? ` unread:${String(m.pendingCount)}` : ''
     const branch = m.branch ? ` branch:${m.branch}` : ''
     const focus = m.focus ? ` — ${m.focus}` : ''
     lines.push(
-      `  ${handle}  ${role.padEnd(6)}  ${harnessShortLabel(m.harness).padEnd(6)}  ${m.status.padEnd(11)}${cfgPart}${unread}${branch}${focus}`
+      `  ${handle}  ${role.padEnd(8)}  ${harnessShortLabel(m.harness).padEnd(6)}  ${m.status.padEnd(11)}${cfgPart}${unread}${branch}${focus}`
     )
   }
   if (view.summary) {
@@ -1267,17 +1795,18 @@ function formatTeamInfo(view: TeamView, caller: TeamCaller): string {
 
 function formatTeamStatus(view: TeamView): string {
   const lines: string[] = [
-    `${view.title} (${view.id}) [${view.status}] — ${String(view.messageCount)} messages`
+    `${view.title} (${view.id}) [${view.status}] — ${String(view.messageCount)} messages`,
+    ...roundLines(view)
   ]
   const width = Math.max(...view.members.map((m) => m.id.length + 1), 6)
   for (const m of view.members) {
     const handle = `@${m.id}`.padEnd(width)
-    const role = m.role === 'leader' ? 'LEADER' : 'worker'
+    const role = seatOf(m)
     const unread = m.pendingCount > 0 ? `  (${String(m.pendingCount)} unread)` : ''
     const wait =
       m.status === 'needs-input' && m.statusMessage ? `  waiting: ${m.statusMessage}` : ''
     lines.push(
-      `  ${handle}  ${role.padEnd(6)}  ${harnessShortLabel(m.harness).padEnd(6)}  ${m.status}${unread}${wait}`
+      `  ${handle}  ${role.padEnd(8)}  ${harnessShortLabel(m.harness).padEnd(6)}  ${m.status}${unread}${wait}`
     )
   }
   return lines.join('\n') + '\n'
@@ -1303,6 +1832,8 @@ const TEAM_STATUS_PATH = /^\/v1\/teams\/([^/]+)\/status$/
 const TEAM_MESSAGES_PATH = /^\/v1\/teams\/([^/]+)\/messages$/
 const TEAM_NUDGE_PATH = /^\/v1\/teams\/([^/]+)\/nudge\/([^/]+)$/
 const TEAM_COMPLETE_PATH = /^\/v1\/teams\/([^/]+)\/complete$/
+const TEAM_ASK_PATH = /^\/v1\/teams\/([^/]+)\/ask$/
+const TEAM_ROUND_PATH = /^\/v1\/teams\/([^/]+)\/round(?:\/(next|again|show))?$/
 
 /**
  * Resolves who is calling `/v1/teams`:
@@ -1409,6 +1940,16 @@ export function teamRequests(
     const { caller } = auth
     const { pathname, params } = parseQuery(rawUrl)
 
+    if (method === 'GET' && caller.kind === 'member') {
+      const me = store.getView(caller.teamId ?? '')?.members.find((m) => m.id === caller.memberId)
+      if (me?.joins === 'stranger') {
+        return {
+          status: 403,
+          text: 'cockpit-team: answer from the message you were sent; there’s nothing else to read\n'
+        }
+      }
+    }
+
     if (pathname === '/v1/teams' && method === 'GET') {
       await store.ready()
       return { status: 200, text: formatTeamList(store.list()) }
@@ -1472,9 +2013,57 @@ export function teamRequests(
             res.error.startsWith('Only the team leader') || res.error.includes('different team')
           return { status: forbidden ? 403 : 400, text: `cockpit-team: ${res.error}\n` }
         }
+        if ('sealed' in res) return { status: 200, text: `${res.sealed}\n` }
         const m = res.message
         const toNote = m.to.length > 0 ? ` -> ${m.to.map((r) => `@${r}`).join(', ')}` : ''
-        return { status: 200, text: `Posted #${String(m.seq)} [${m.kind}]${toNote}\n` }
+        const held =
+          store.getView(teamId)?.asking !== undefined && m.to.length > 0 && m.from !== 'user'
+            ? ' (held until the user answers)'
+            : ''
+        return { status: 200, text: `Posted #${String(m.seq)} [${m.kind}]${toNote}${held}\n` }
+      }
+    }
+
+    const askMatch = TEAM_ASK_PATH.exec(pathname)
+    if (askMatch && method === 'POST') {
+      await store.ready()
+      const teamId = askMatch[1] ?? ''
+      if (!isTeamId(teamId)) return { status: 400, text: 'cockpit-team: invalid team id\n' }
+      const res = await store.post({
+        teamId,
+        caller,
+        body: parseBodyPayload(body, headers).text,
+        kind: 'question'
+      })
+      if (!res.ok) {
+        const forbidden = res.error.startsWith('Only the team leader')
+        return { status: forbidden ? 403 : 400, text: `cockpit-team: ${res.error}\n` }
+      }
+      return {
+        status: 200,
+        text: 'Asked. The whole team is on hold until the user answers on its board. End your turn; Cockpit wakes you with their answer.\n'
+      }
+    }
+
+    const roundMatch = TEAM_ROUND_PATH.exec(pathname)
+    if (roundMatch) {
+      await store.ready()
+      const teamId = roundMatch[1] ?? ''
+      const move = roundMatch[2] as 'next' | 'again' | 'show' | undefined
+      const view = isTeamId(teamId) ? store.getView(teamId) : null
+      if (!view) return { status: 404, text: `cockpit-team: no team "${teamId}"\n` }
+      if (method === 'GET' && !move) {
+        const forLeader = caller.kind === 'user' || teamLeader(view.members)?.id === caller.memberId
+        return { status: 200, text: roundReport(view, forLeader) }
+      }
+      if (method === 'POST' && move) {
+        const note = parseBodyPayload(body, headers).text
+        const res = await store.moveRound(teamId, move, note, caller)
+        if (!res.ok) {
+          const forbidden = res.error.startsWith('Only the team leader')
+          return { status: forbidden ? 403 : 400, text: `cockpit-team: ${res.error}\n` }
+        }
+        return { status: 200, text: res.text.endsWith('\n') ? res.text : `${res.text}\n` }
       }
     }
 

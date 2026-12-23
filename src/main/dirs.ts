@@ -134,6 +134,16 @@ export function normalizeAbsolutePath(p: string): string | null {
   return path.resolve(expanded)
 }
 
+/** Whether `dir`, which may start with ~, is a folder on this machine. */
+export async function isFolder(dir: string): Promise<boolean> {
+  const abs = normalizeAbsolutePath(dir)
+  if (!abs) return false
+  return fs.stat(abs).then(
+    (st) => st.isDirectory(),
+    () => false
+  )
+}
+
 /** Resolve a cwd from config/layout to an existing absolute directory. */
 export async function resolveCwd(cwd: string | undefined, fallback: string): Promise<string> {
   for (const candidate of [cwd, fallback]) {

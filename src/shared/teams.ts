@@ -5,12 +5,26 @@
 // generation can be unit tested.
 import { validHost, type Preset } from './config'
 import { EFFORTS, isEffort, validModel, type Effort } from './quickCommands'
+import {
+  checkRounds,
+  leaderRoundCue,
+  leaderRoundEnd,
+  readRounds,
+  readRoundState,
+  roundFooter,
+  roundPlan,
+  roundProgress,
+  roundTitle,
+  sitsOut,
+  type RoundState,
+  type TeamRound
+} from './teamRounds'
 import type { AgentKind, SessionStatus } from './widgets'
 
 export const TEAM_VERSION = 1
 
 export const MIN_TEAM_MEMBERS = 2
-export const MAX_TEAM_MEMBERS = 8
+export const MAX_TEAM_MEMBERS = 12
 export const MAX_TEAM_TITLE = 120
 export const MAX_TEAM_GOAL = 20_000
 export const MAX_MEMBER_NAME = 40
@@ -40,12 +54,26 @@ export const BOARD_MESSAGE_KINDS = [
   'blocker',
   'status',
   'complete',
+  /** The leader asking the user, which holds the team until they answer. */
+  'question',
+  /** Cockpit starting a round, with its instructions. */
+  'round',
   'system'
 ] as const
 export type BoardMessageKind = (typeof BOARD_MESSAGE_KINDS)[number]
 
 export type TeamHarness = AgentKind | 'custom'
 export type TeamRole = 'leader' | 'worker'
+
+/**
+ * How an agent that isn't there from the start comes in:
+ * - called: its terminal opens with the team's, but it's told nothing until
+ *   it's addressed or a round names it. Then it gets the goal and joins in.
+ * - stranger: it never sees the goal, the roster, or the board, only what the
+ *   leader or the user sends it, in a new conversation each time.
+ */
+export type TeamJoins = 'called' | 'stranger'
+export const isTeamJoins = (v: unknown): v is TeamJoins => v === 'called' || v === 'stranger'
 
 export type TeamChecked<T> = { ok: true; value: T } | { ok: false; error: string }
 
@@ -76,6 +104,8 @@ export interface TeamMemberSpec {
   model?: string
   /** Optional reasoning effort override for Claude Code, Codex, or Antigravity CLI. */
   effort?: Effort
+  /** Left out for an agent that's there from the start. */
+  joins?: TeamJoins
 }
 
 /** Input accepted when creating a new cross-harness team. */
@@ -89,6 +119,7 @@ export interface TeamCreateRequest {
   /** Run built-in team harnesses without interactive approval prompts. */
   yolo?: boolean
   members: TeamMemberSpec[]
+  rounds?: TeamRound[]
 }
 
 /** Persisted member state stored inside ~/.cockpit/teams/<id>/team.json. */
@@ -105,6 +136,9 @@ export interface TeamMember {
   model?: string
   /** Optional reasoning effort override for Claude Code, Codex, or Antigravity CLI. */
   effort?: Effort
+  joins?: TeamJoins
+  /** It has been told nothing yet, and won't be until it's addressed or a round names it. */
+  standby?: true
   /** Resolved working directory (with ~ for home), or host:dir for remote presets. */
   cwd: string
   /** Branch name when the team uses isolated git worktrees. */
@@ -129,6 +163,11 @@ export interface Team {
   summary?: string
   nextSeq: number
   members: TeamMember[]
+  rounds?: TeamRound[]
+  /** Set whenever `rounds` is. */
+  round?: RoundState
+  /** The board message the user hasn't answered yet. Only what they send is delivered until they do. */
+  asking?: number
   createdAt: number
   updatedAt: number
   completedAt?: number
@@ -192,7 +231,21 @@ export interface TeamPostRequest {
   replyTo?: number
 }
 
-export type TeamPostResult = { ok: true; message: BoardMessage } | { ok: false; error: string }
+export type TeamPostResult =
+  | { ok: true; message: BoardMessage }
+  /** The report was kept with a sealed round's answers, and isn't on the board. */
+  | { ok: true; sealed: string }
+  | { ok: false; error: string }
+
+/** Where to go next: a round's index, or null to stay put. */
+export type RoundMove = 'next' | 'again' | 'show' | number
+
+export interface TeamAnswerRequest {
+  teamId: string
+  body: string
+  /** The round to start with the answer, or null to carry on as before. */
+  to: 'next' | 'again' | number | null
+}
 export type TeamResult = { ok: true } | { ok: false; error: string }
 
 export interface TeamBoardPaneRequest {
@@ -355,6 +408,7 @@ export interface NormalizedMemberSpec {
   focus?: string
   model?: string
   effort?: Effort
+  joins?: TeamJoins
 }
 
 export interface NormalizedTeamCreate {
@@ -366,6 +420,7 @@ export interface NormalizedTeamCreate {
   layoutMode: TeamLayoutMode
   yolo: boolean
   members: NormalizedMemberSpec[]
+  rounds: TeamRound[]
 }
 
 /** Validates a team creation request against the user's configured presets. */
@@ -474,6 +529,12 @@ export function validateTeamCreate(
     if (effortRaw && !isEffort(effortRaw)) {
       return fail(`Agent "@${id}" effort must be one of ${EFFORTS.join(', ')}`)
     }
+    if (entry.joins !== undefined && !isTeamJoins(entry.joins)) {
+      return fail(`Agent "@${id}" must join from the start, when called, or as a stranger`)
+    }
+    if (role === 'leader' && entry.joins) {
+      return fail('The team leader has to be there from the start')
+    }
     const model = harness !== 'custom' && modelRaw ? modelRaw : undefined
     const effort = harness !== 'custom' && isEffort(effortRaw) ? effortRaw : undefined
 
@@ -486,12 +547,16 @@ export function validateTeamCreate(
       role,
       ...(focus ? { focus } : {}),
       ...(model ? { model } : {}),
-      ...(effort ? { effort } : {})
+      ...(effort ? { effort } : {}),
+      ...(entry.joins ? { joins: entry.joins } : {})
     })
   }
 
   if (leaderCount === 0) return fail('Delegate one agent as the team leader')
   if (leaderCount > 1) return fail('Only one agent can be the team leader')
+
+  const rounds = checkRounds(raw.rounds, members)
+  if (!rounds.ok) return rounds
 
   return {
     ok: true,
@@ -503,7 +568,8 @@ export function validateTeamCreate(
       deliveryMode,
       layoutMode,
       yolo,
-      members
+      members,
+      rounds: rounds.value
     }
   }
 }
@@ -527,10 +593,12 @@ export function parseMentions(body: string): string[] {
  * Resolves explicit recipients and `@mentions` in a board message to concrete
  * member handles. Expands `all`/`everyone`/`team` to every member except the
  * sender, maps `lead`/`leader` to the current leader's handle, and routes
- * `report` and `blocker` messages to the leader automatically.
+ * `report` and `blocker` messages to the leader automatically. An agent that's
+ * sitting out is only reached by name in `explicitTo`, and only from the
+ * leader or the user: talk about it, or to everyone, mustn't call it in.
  */
 export function resolveRecipients(opts: {
-  members: readonly Pick<TeamMember, 'id' | 'role'>[]
+  members: readonly Pick<TeamMember, 'id' | 'role' | 'joins' | 'standby'>[]
   from: string
   explicitTo?: readonly string[]
   body: string
@@ -538,18 +606,21 @@ export function resolveRecipients(opts: {
 }): string[] {
   const leaderId = teamLeader(opts.members)?.id ?? null
   const validIds = new Set(opts.members.map((m) => m.id))
+  const out = new Set(opts.members.filter(sitsOut).map((m) => m.id))
+  const mayCall = opts.from === 'user' || opts.from === leaderId
   const resolved = new Set<string>()
 
-  const addToken = (raw: string): void => {
+  const addToken = (raw: string, byName: boolean): void => {
     const token = raw.trim().toLowerCase().replace(/^@+/, '')
     if (!token) return
     if (token === 'all' || token === 'everyone' || token === 'team') {
       for (const m of opts.members) {
-        if (m.id !== opts.from) resolved.add(m.id)
+        if (m.id !== opts.from && !out.has(m.id)) resolved.add(m.id)
       }
       return
     }
     if (validIds.has(token)) {
+      if (out.has(token) && !(byName && mayCall)) return
       if (token !== opts.from) resolved.add(token)
       return
     }
@@ -559,9 +630,9 @@ export function resolveRecipients(opts: {
   }
 
   for (const t of opts.explicitTo ?? []) {
-    for (const part of t.split(',')) addToken(part)
+    for (const part of t.split(',')) addToken(part, true)
   }
-  for (const m of parseMentions(opts.body)) addToken(m)
+  for (const m of parseMentions(opts.body)) addToken(m, false)
 
   if ((opts.kind === 'report' || opts.kind === 'blocker') && leaderId && leaderId !== opts.from) {
     resolved.add(leaderId)
@@ -583,7 +654,12 @@ export function isDeliverableMessage(
   if (msg.kind === 'complete') return false
   if (!msg.to.includes(member.id)) return false
   if (mode === 'leader-only') {
-    return msg.kind === 'directive' || msg.from === 'user' || msg.fromRole === 'leader'
+    return (
+      msg.kind === 'directive' ||
+      msg.kind === 'round' ||
+      msg.from === 'user' ||
+      msg.fromRole === 'leader'
+    )
   }
   return true
 }
@@ -683,6 +759,10 @@ function kindTag(kind: BoardMessageKind): string {
       return 'STATUS'
     case 'complete':
       return 'COMPLETE'
+    case 'question':
+      return 'QUESTION FOR THE USER'
+    case 'round':
+      return 'ROUND'
     case 'system':
       return 'SYSTEM'
     case 'post':
@@ -709,6 +789,10 @@ export function renderBoardMarkdown(team: Team, messages: readonly BoardMessage[
     `- **Workspaces**: ${team.workspaceMode === 'worktrees' ? 'Isolated git worktrees (one branch per agent)' : `Shared directory (${team.cwd})`}`,
     `- **Delivery**: ${team.deliveryMode}`,
     `- **Permissions**: ${team.yolo ? 'YOLO (skip approvals)' : 'Standard (ask for approvals)'}`,
+    ...(team.rounds?.length
+      ? [`- **Round**: ${[roundTitle(team), roundProgress(team)].filter(Boolean).join(' — ')}`]
+      : []),
+    ...(team.asking ? [`- **Waiting for the user**: #${String(team.asking)}`] : []),
     `- **Updated**: ${formatClock(team.updatedAt)}`,
     '',
     '## Goal',
@@ -728,7 +812,7 @@ export function renderBoardMarkdown(team: Team, messages: readonly BoardMessage[
     '| --- | --- | --- | --- | --- |'
   )
   for (const m of team.members) {
-    const role = m.role === 'leader' ? 'Leader' : 'Worker'
+    const role = m.role === 'leader' ? 'Leader' : sitsOut(m) ? 'Sitting out' : 'Worker'
     const harnessMeta = [
       ...(m.remote ? ['SSH'] : []),
       ...(m.model ? [m.model] : []),
@@ -807,7 +891,12 @@ function harnessGuidance(member: TeamMember, yolo: boolean): string[] {
   return lines
 }
 
-function commandGuide(member: TeamMember, cliPath: string, teamId: string): string[] {
+function commandGuide(
+  member: TeamMember,
+  cliPath: string,
+  teamId: string,
+  rounds: boolean
+): string[] {
   if (member.remote) {
     const base = `curl -q -s --unix-socket "$COCKPIT_SOCKET" -H "X-Cockpit-Session: $COCKPIT_SESSION_ID"`
     const lines = [
@@ -825,6 +914,14 @@ function commandGuide(member: TeamMember, cliPath: string, teamId: string): stri
       lines.push(
         '# Leader only: steer a worker (or "all")',
         `printf '%s' 'Directive here' | ${base} -X POST -H "X-Cockpit-Kind: directive" -H "X-Cockpit-To: <handle>" --data-binary @- http://cockpit/v1/teams/${teamId}/messages`,
+        '# Leader only: stop and wait for the user to answer',
+        `printf '%s' 'What to decide' | ${base} -X POST --data-binary @- http://cockpit/v1/teams/${teamId}/ask`,
+        ...(rounds
+          ? [
+              '# Leader only: next round (or round/again, round/show); GET .../round says where it stands',
+              `printf '%s' 'Note for them' | ${base} -X POST --data-binary @- http://cockpit/v1/teams/${teamId}/round/next`
+            ]
+          : []),
         '# Leader only: mark the goal complete',
         `printf '%s' 'Final summary' | ${base} -X POST --data-binary @- http://cockpit/v1/teams/${teamId}/complete`
       )
@@ -848,6 +945,15 @@ function commandGuide(member: TeamMember, cliPath: string, teamId: string): stri
     lines.push(
       'cockpit-team steer <handle|all> "Directive"     # Leader: send a high-priority steering directive',
       'cockpit-team nudge <handle>                     # Leader: wake an idle teammate to check the board',
+      'cockpit-team ask "What to decide"               # Leader: stop and wait for the user to answer',
+      ...(rounds
+        ? [
+            'cockpit-team round                              # Where the rounds stand, with your notes',
+            'cockpit-team round next ["Note for them"]       # Leader: end this round and start the next',
+            'cockpit-team round again ["What to do now"]     # Leader: run this round once more',
+            'cockpit-team round show                         # Leader: stop waiting, and show the sealed answers so far'
+          ]
+        : []),
       'cockpit-team complete "Final summary"           # Leader: close the goal when work is verified'
     )
   } else {
@@ -869,6 +975,14 @@ export function buildAgentInstructions(
   member: TeamMember,
   paths: { boardPath: string; instructionsPath: string; cliPath: string }
 ): string {
+  if (member.joins === 'stranger') {
+    return [
+      `# Instructions for @${member.id}`,
+      '',
+      'You answer one question at a time, from the message it comes in and nothing else. You aren’t told what it’s for, so don’t go looking.',
+      ''
+    ].join('\n')
+  }
   const leader = teamLeader(team.members)
   const teammates = team.members.filter((m) => m.id !== member.id)
   const isLeader = member.role === 'leader'
@@ -896,7 +1010,7 @@ export function buildAgentInstructions(
   ]
 
   for (const t of teammates) {
-    const role = t.role === 'leader' ? 'LEADER' : 'worker'
+    const role = seatLabel(t)
     const cfg = formatMemberConfig(t, ', ')
     const ws = t.branch ? `${t.cwd} on branch \`${t.branch}\`` : t.cwd
     const focus = t.focus ? ` — focus: ${t.focus}` : ''
@@ -909,11 +1023,21 @@ export function buildAgentInstructions(
   lines.push(
     '## Shared Message Board Commands',
     '',
-    ...commandGuide(member, paths.cliPath, team.id)
+    ...commandGuide(member, paths.cliPath, team.id, Boolean(team.rounds?.length))
   )
 
   lines.push('', isLeader ? '## Leader Responsibilities' : '## Worker Responsibilities', '')
-  if (isLeader) {
+  const rounds = Boolean(team.rounds?.length)
+  if (isLeader && rounds) {
+    lines.push(
+      '1. Cockpit runs this team in rounds. It gives each round’s instructions, below, to the agents in it as it starts, so don’t assign that work again or post a plan. They don’t see the rounds ahead or your notes: don’t tell them.',
+      '2. End your turn while a round is under way. Cockpit wakes you when there’s something to read.',
+      '3. When a round has done its job, start the next with `cockpit-team round next`, or run it once more with `cockpit-team round again "<what to do this time>"`.',
+      '4. A round that ends with the user ends only when they’ve answered `cockpit-team ask "<what you’re showing them, and what to decide>"`. The whole team waits for that. If they answer in your terminal instead, ask them to answer on the team’s board, which is what lets it go on.',
+      '5. Use `cockpit-team steer` for anything one agent needs besides the round’s instructions.',
+      '6. After the last round, run `cockpit-team complete "<summary>"`.'
+    )
+  } else if (isLeader) {
     lines.push(
       '1. Inspect the codebase or problem enough to split the goal into clear, concrete assignments.',
       '2. Post the overall plan to the board and assign each worker with `cockpit-team steer <handle> "<assignment>"`. Name exact files, outputs, and verification checks.',
@@ -923,6 +1047,14 @@ export function buildAgentInstructions(
       '4. Monitor incoming worker reports and blockers. Steer workers whenever priorities change, assumptions clash, or verification fails.',
       '5. Keep board chatter concise. When you are waiting for workers to finish, end your turn; Cockpit wakes you automatically when workers report or `@mention` you.',
       '6. Once every part of the goal is implemented and verified, summarize what changed and run `cockpit-team complete "<summary>"`.'
+    )
+  } else if (rounds) {
+    lines.push(
+      '1. This team works in rounds. Cockpit sends you a round’s instructions when one you’re in starts. Do that round’s work and nothing ahead of it.',
+      '2. Between rounds, end your turn and wait. You may sit some of them out.',
+      '3. Answer with `cockpit-team report "..."`. In a sealed round nobody sees it until everyone’s is in.',
+      `4. If you’re stuck, tell the leader with \`cockpit-team block "<reason>"\`.`,
+      `5. All agents ${team.workspaceMode === 'shared' ? 'share one directory: don’t change a file someone else is working on' : 'have their own git worktree: stay in yours'}.`
     )
   } else {
     lines.push(
@@ -938,23 +1070,82 @@ export function buildAgentInstructions(
     )
   }
 
+  if (isLeader) {
+    const out = sittingOutNotes(team.members)
+    if (out.length > 0) lines.push('', '## Agents Sitting Out', '', ...out)
+    if (rounds) lines.push('', '## Rounds', '', roundPlan(team))
+  }
+
   lines.push('')
   return lines.join('\n')
 }
 
+const seatLabel = (m: TeamMember): string =>
+  m.role === 'leader'
+    ? 'LEADER'
+    : m.joins === 'stranger'
+      ? 'stranger'
+      : m.standby
+        ? 'sitting out'
+        : 'worker'
+
+/** How the leader reaches the agents that sit out. */
+function sittingOutNotes(members: readonly TeamMember[]): string[] {
+  const names = (ms: readonly TeamMember[]): string => ms.map((m) => `@${m.id}`).join(', ')
+  const strangers = members.filter((m) => m.joins === 'stranger')
+  const later = members.filter((m) => m.joins !== 'stranger' && m.standby)
+  return [
+    ...(later.length > 0
+      ? [
+          `- ${names(later)}: told nothing yet. A round that names one brings it in, and so does \`cockpit-team steer <handle> "..."\`; it gets the goal along with your message. Messages to "all" don’t reach it before then.`
+        ]
+      : []),
+    ...(strangers.length > 0
+      ? [
+          `- ${names(strangers)}: ${strangers.length === 1 ? 'a stranger who has' : 'strangers who have'} never seen the goal, the team, or the board. \`cockpit-team steer <handle> "..."\` sends exactly the text you write and nothing else, in a new conversation every time, so nothing carries over from one question to the next. Ask one thing per message, include everything needed to answer it, and don’t give away what you hope to hear. Several messages queue up, and each answer comes back to you as a report on the question it replies to.`
+        ]
+      : [])
+  ]
+}
+
+/** Longer than this and Cockpit won't type a prompt into a pane, so the goal is left for the agent to read. */
+const MAX_FIRST_PROMPT = 18_000
+
 /**
  * Compact first prompt sent when a team member's harness starts. Keeps CLI
  * arguments short while giving the agent everything it needs to start right away.
+ * `waiting` is what it's being brought in to act on: the round it starts in, or
+ * the message that called it. Without any, it checks in and waits for the leader.
  */
 export function buildStartupPrompt(
   team: Team,
   member: TeamMember,
-  paths: { boardPath: string; instructionsPath: string }
+  paths: { boardPath: string; instructionsPath: string },
+  waiting: readonly BoardMessage[] = []
 ): string {
+  const whole = startupPrompt(team, member, paths, waiting, team.goal)
+  if (waiting.length === 0 || whole.length <= MAX_FIRST_PROMPT) return whole
+  return startupPrompt(
+    team,
+    member,
+    paths,
+    waiting,
+    `It’s long, so read it first, in ${paths.instructionsPath}.`
+  )
+}
+
+function startupPrompt(
+  team: Team,
+  member: TeamMember,
+  paths: { boardPath: string; instructionsPath: string },
+  waiting: readonly BoardMessage[],
+  goal: string
+): string {
+  const rounds = Boolean(team.rounds?.length)
   const leader = teamLeader(team.members)
   const roster = team.members
     .map((m) => {
-      const tag = m.role === 'leader' ? 'LEADER' : 'worker'
+      const tag = seatLabel(m)
       const focus = m.focus ? ` [${m.focus}]` : ''
       const branch = m.branch ? ` branch:${m.branch}` : ''
       return `- @${m.id} (${tag}, ${harnessShortLabel(m.harness)}${branch})${focus}`
@@ -970,7 +1161,7 @@ export function buildStartupPrompt(
     `Teammates run on different CLI harnesses — communicate with them ONLY through the shared Cockpit message board, not harness-specific swarm/subagent tools.`,
     '',
     'GOAL:',
-    team.goal,
+    goal,
     '',
     'ROSTER:',
     roster,
@@ -981,9 +1172,10 @@ export function buildStartupPrompt(
 
   if (member.role === 'leader') {
     const workers = team.members
-      .filter((m) => m.id !== member.id)
+      .filter((m) => m.id !== member.id && !sitsOut(m))
       .map((m) => `@${m.id}`)
       .join(', ')
+    const out = sittingOutNotes(team.members)
     return [
       ...header,
       '',
@@ -991,9 +1183,22 @@ export function buildStartupPrompt(
       '- `cockpit-team steer <handle|all> "<directive>"` — assign or redirect a worker (wakes them when idle)',
       '- `cockpit-team post "<message>"` — post to the shared board',
       '- `cockpit-team read --unread` / `cockpit-team status` — check board updates and live agent states',
+      '- `cockpit-team ask "<what to decide>"` — stop the whole team until the user answers',
       '- `cockpit-team complete "<summary>"` — mark the goal complete once verified',
       '',
-      `FIRST STEP: Review the goal and workspace${team.workspaceMode === 'shared' ? ' (keep file ownership disjoint across agents)' : ' (each agent has its own worktree)'}, post your plan to the board, and steer ${workers} with clear first assignments. When waiting for reports, end your turn; Cockpit will wake you automatically when teammates report or mention you.`
+      ...(out.length > 0 ? ['SITTING OUT:', ...out, ''] : []),
+      ...(rounds
+        ? [
+            `ROUNDS: Cockpit runs this team in ${String(team.rounds?.length ?? 0)} rounds and gives each one’s instructions to the agents in it, so don’t post a plan or assign that work again. Every round, with your notes, is in ${paths.instructionsPath}. The others see only the round they’re in: don’t tell them what’s ahead.`,
+            '',
+            leaderRoundCue(team),
+            '',
+            `FIRST STEP: Read ${paths.instructionsPath}. Then end your turn; Cockpit wakes you when there’s something to read.`
+          ]
+        : [
+            `FIRST STEP: Review the goal and workspace${team.workspaceMode === 'shared' ? ' (keep file ownership disjoint across agents)' : ' (each agent has its own worktree)'}, post your plan to the board, and steer ${workers} with clear first assignments. When waiting for reports, end your turn; Cockpit will wake you automatically when teammates report or mention you.`
+          ]),
+      ...(waiting.length > 0 ? ['', 'WAITING FOR YOU:', '', messageBlocks(waiting)] : [])
     ].join('\n')
   }
 
@@ -1006,10 +1211,56 @@ export function buildStartupPrompt(
     '- `cockpit-team post --to <handle> "<message>"` — coordinate with a teammate',
     '- `cockpit-team read --unread` — read new messages on the shared board',
     '',
-    member.focus
-      ? `FIRST STEP: Your assigned focus is "${member.focus}". Check \`cockpit-team read\`, briefly inspect your area, post a short readiness note with \`cockpit-team post "Ready for ${member.focus}."\`, and follow directives from leader @${leader?.id ?? 'lead'}. End your turn whenever waiting; Cockpit wakes you automatically on new directives or @mentions.`
-      : `FIRST STEP: Check \`cockpit-team read\`, post a one-line readiness check-in with \`cockpit-team post "Ready."\`, and wait for your assignment from leader @${leader?.id ?? 'lead'}. End your turn quietly; Cockpit delivers directives and @mentions automatically when they arrive.`
+    waiting.length > 0
+      ? `FIRST STEP: ${member.focus ? `Your focus on this team is “${member.focus}”. ` : ''}Start on this now, without checking in first.\n\n${messageBlocks(waiting)}\n\n${
+          waiting.some((m) => m.kind === 'round')
+            ? roundFooter(team)
+            : 'Report back with `cockpit-team report "..."`, then end your turn. Cockpit wakes you when there’s more.'
+        }`
+      : member.focus
+        ? `FIRST STEP: Your assigned focus is "${member.focus}". Check \`cockpit-team read\`, briefly inspect your area, post a short readiness note with \`cockpit-team post "Ready for ${member.focus}."\`, and follow directives from leader @${leader?.id ?? 'lead'}. End your turn whenever waiting; Cockpit wakes you automatically on new directives or @mentions.`
+        : `FIRST STEP: Check \`cockpit-team read\`, post a one-line readiness check-in with \`cockpit-team post "Ready."\`, and wait for your assignment from leader @${leader?.id ?? 'lead'}. End your turn quietly; Cockpit delivers directives and @mentions automatically when they arrive.`
   ].join('\n')
+}
+
+/** How much of the messages in one prompt is quoted; Cockpit doesn't type more than 20,000 characters into a pane. */
+const MAX_QUOTED = 14_000
+
+/** The messages as an agent reads them, with long ones cut so they all fit. */
+function messageBlocks(messages: readonly BoardMessage[]): string {
+  const total = messages.reduce((n, m) => n + m.body.length, 0)
+  const each = Math.max(200, Math.floor(MAX_QUOTED / Math.max(1, messages.length)))
+  return messages
+    .map((msg) => {
+      const sender = msg.from === 'user' || msg.from === 'system' ? msg.from : `@${msg.from}`
+      const harness =
+        msg.fromHarness && msg.fromHarness !== 'system'
+          ? `, ${harnessShortLabel(msg.fromHarness)}`
+          : ''
+      const role = msg.fromRole === 'leader' ? ', LEADER' : ''
+      const reply = msg.replyTo ? ` (reply to #${String(msg.replyTo)})` : ''
+      const body =
+        total <= MAX_QUOTED || msg.body.length <= each
+          ? msg.body
+          : `${msg.body.slice(0, each).trimEnd()}…\n[Cut short. Read all of it with \`cockpit-team read --since ${String(msg.seq - 1)}\`.]`
+      return `#${String(msg.seq)} ${sender}${role}${harness} [${kindTag(msg.kind)}]${reply}:\n${body}`
+    })
+    .join('\n\n')
+}
+
+/**
+ * What a stranger gets: the text it was sent and how to answer, with nothing
+ * about the team, since the point is that it doesn't know.
+ */
+export function formatStrangerPrompt(
+  team: Pick<Team, 'id'>,
+  member: Pick<TeamMember, 'remote'>,
+  message: Pick<BoardMessage, 'body'>
+): string {
+  const send = member.remote
+    ? `printf '%s' 'Your answer' | curl -q -s --unix-socket "$COCKPIT_SOCKET" -H "X-Cockpit-Session: $COCKPIT_SESSION_ID" -X POST -H "X-Cockpit-Kind: report" --data-binary @- http://cockpit/v1/teams/${team.id}/messages`
+    : 'cockpit-team report "Your answer"'
+  return `${message.body}\n\n---\nAnswer from this message alone. Don’t look anything up, open any files, or save anything. Send your answer by running this, and then stop:\n\n${send}`
 }
 
 /** Formats one or more unread board messages delivered reactively to an agent's PTY. */
@@ -1024,24 +1275,19 @@ export function formatDeliveryPrompt(
     ? `[Cockpit Team "${team.title}" — DIRECTIVE for @${member.id}]`
     : `[Cockpit Team "${team.title}" — new board update for @${member.id}]`
 
-  const blocks = messages.map((msg) => {
-    const sender = msg.from === 'user' || msg.from === 'system' ? msg.from : `@${msg.from}`
-    const harness =
-      msg.fromHarness && msg.fromHarness !== 'system'
-        ? `, ${harnessShortLabel(msg.fromHarness)}`
-        : ''
-    const role = msg.fromRole === 'leader' ? ', LEADER' : ''
-    const reply = msg.replyTo ? ` (reply to #${String(msg.replyTo)})` : ''
-    return `#${String(msg.seq)} ${sender}${role}${harness} [${kindTag(msg.kind)}]${reply}:\n${msg.body}`
-  })
-
   const footer = member.remote
     ? `Reply via curl to $COCKPIT_SOCKET (/v1/teams/${team.id}/messages). Do not @mention just to say thanks; end your turn when done or waiting.`
     : member.role === 'leader'
-      ? `Act on this update, steer teammates with \`cockpit-team steer <handle> "..."\`, or finish with \`cockpit-team complete "..."\`. Board: ${boardPath}`
-      : `Act on this update, report back with \`cockpit-team report "..."\` or \`cockpit-team block "..."\`. Avoid unnecessary @mention chatter; end your turn when waiting. Board: ${boardPath}`
+      ? messages.some((m) => m.kind === 'round')
+        ? leaderRoundCue(team)
+        : team.rounds?.length
+          ? `Act on this update, then end your turn unless it’s time to move on. ${leaderRoundEnd(team)} Board: ${boardPath}`
+          : `Act on this update, steer teammates with \`cockpit-team steer <handle> "..."\`, or finish with \`cockpit-team complete "..."\`. Board: ${boardPath}`
+      : messages.some((m) => m.kind === 'round')
+        ? `${roundFooter(team)} Board: ${boardPath}`
+        : `Act on this update, report back with \`cockpit-team report "..."\` or \`cockpit-team block "..."\`. Avoid unnecessary @mention chatter; end your turn when waiting. Board: ${boardPath}`
 
-  return `${title}\n\n${blocks.join('\n\n')}\n\n${footer}`
+  return `${title}\n\n${messageBlocks(messages)}\n\n${footer}`
 }
 
 /** Catch-up prompt when reopening a fresh pane for an existing team member. */
@@ -1127,6 +1373,8 @@ function readMember(raw: unknown): TeamMember | null {
   if (typeof raw.branch === 'string' && raw.branch.trim()) {
     member.branch = raw.branch.trim()
   }
+  if (isTeamJoins(raw.joins)) member.joins = raw.joins
+  if (raw.standby === true) member.standby = true
   return member
 }
 
@@ -1164,6 +1412,7 @@ export function readTeam(raw: unknown): Team | null {
     }
   }
   if (!hasLeader && members[0]) members[0].role = 'leader'
+  const rounds = readRounds(raw.rounds, members)
 
   const workspaceMode: TeamWorkspaceMode =
     raw.workspaceMode === 'worktrees' ? 'worktrees' : 'shared'
@@ -1200,6 +1449,13 @@ export function readTeam(raw: unknown): Team | null {
   }
   if (typeof raw.summary === 'string' && raw.summary.trim()) {
     team.summary = raw.summary.trim().slice(0, MAX_BOARD_SUMMARY)
+  }
+  if (rounds.length > 0) {
+    team.rounds = rounds
+    team.round = readRoundState(raw.round, rounds)
+  }
+  if (typeof raw.asking === 'number' && Number.isInteger(raw.asking) && raw.asking >= 1) {
+    team.asking = raw.asking
   }
   if (typeof raw.completedAt === 'number' && Number.isFinite(raw.completedAt)) {
     team.completedAt = raw.completedAt

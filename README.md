@@ -882,7 +882,7 @@ running, or to the one `COCKPIT_SOCKET` names.
 
 ## Teams
 
-A team runs two to eight agents across different CLI harnesses (Claude Code,
+A team runs two to twelve agents across different CLI harnesses (Claude Code,
 Codex, Antigravity CLI, custom CLI presets, or SSH presets) toward one goal,
 with a shared message board and one delegated leader who steers the other
 agents.
@@ -906,6 +906,52 @@ approval to post to the board, because its sandbox blocks Cockpit's socket; add
 `~/.codex/rules/default.rules` to let it post. Team permissions, models, and effort levels are saved in
 `team.json` and reused whenever you restart, restore, or reopen a member pane.
 
+An agent doesn't have to be there from the start. The menu at the end of its row
+says how it joins:
+
+- **When called**: its terminal opens with the team's, but it's told nothing and
+  uses nothing until the leader steers it by name or a round names it. Then it
+  gets the goal along with that message. Messages to `all`, and talk about it,
+  don't bring it in.
+- **Stranger**: it never sees the goal, the roster, or the board, so it can say
+  whether something makes sense to someone who wasn't there. It gets only the
+  text the leader (or you) steers to it, one message at a time, and Cockpit
+  starts a new conversation (`/clear`) before each one, so one stranger can
+  judge ten things without comparing them. Its answer goes to the leader. It
+  works in `~/.cockpit/strangers`, an empty folder; the first time, the agent
+  may ask in its terminal whether you trust that folder. A custom CLI preset
+  keeps one conversation, since Cockpit doesn't know how to clear it.
+
+If an agent that's needed hasn't got as far as its prompt, Cockpit types nothing
+into it and notifies you.
+
+### Rounds
+
+Without rounds, the leader splits up the goal as it sees fit. To decide the
+order of things yourself, click **+ Add round** in the dialog. Each round has:
+
+- **Instructions** for the agents in it. They get them when the round starts,
+  and don't see the rounds ahead.
+- **Agents**: everyone who isn't sitting out, or the ones you pick. An agent the
+  first round leaves out sits out until a round names it.
+- **Open** or **Sealed**. In a sealed round, Cockpit keeps each agent's
+  `cockpit-team report` off the board until everyone's is in, then shows them
+  all, which wakes the leader once instead of once per agent. Sealing stops
+  agents following each other's lead; it isn't a lock, and an agent that goes
+  looking in `~/.cockpit/teams` can find the answers.
+- **Stop for me**: the round ends only with your answer. The leader shows you
+  the result with `cockpit-team ask`, Cockpit notifies you, and nothing more is
+  delivered to anyone until you answer on the team's **Board**. There you also
+  choose what comes next: the next round, the same one again, or an earlier one.
+- **Notes for the leader**, which only the leader is given.
+
+The leader moves the rounds along with `cockpit-team round next`, or runs one
+once more with `round again`. You can do the same from the Board, and show a
+sealed round's answers without waiting for the rest. Rounds are saved in
+templates, and carried over by **New team from this one…**.
+
+### Starting from something
+
 You can start from something other than a blank dialog:
 
 - **An earlier team**: right-click it in the **Teams** panel (or click its ⋯)
@@ -923,6 +969,8 @@ You can start from something other than a blank dialog:
 
 **Undo**, next to the line saying what filled the dialog in, puts back what was
 there before.
+
+### The board
 
 When a team launches, Cockpit creates `~/.cockpit/teams/<id>/` with:
 
@@ -945,17 +993,22 @@ cockpit-team report "Finished parser; tests ok"  # worker: report progress to th
 cockpit-team block "Blocked on API schema"       # worker: alert the leader and notify you
 cockpit-team steer <handle|all> "Directive"      # leader: steer a worker or everyone
 cockpit-team nudge <handle>                      # leader: wake an idle teammate
+cockpit-team ask "Which of these three?"         # leader: hold the team until you answer
+cockpit-team round                               # the round under way
+cockpit-team round next|again|show ["Note"]      # leader: next round, another pass, or show sealed answers
 cockpit-team complete "Summary of verified work" # leader: mark the goal complete
 ```
 
 Cockpit identifies each calling pane from its `COCKPIT_SESSION_ID` token on the
 event socket, so only the delegated leader (or you) can run `steer`, `nudge`,
-or `complete`. When a message `@mentions` an agent, reports to the leader, or
+`round next`, or `complete`. When a message `@mentions` an agent, reports to the leader, or
 steers a worker, Cockpit delivers the update into that agent's terminal once
 the agent finishes its turn and becomes idle (skipping panes that are working
 or waiting on a permission prompt, and skipping messages the agent already read
-with `cockpit-team read`). A burst guardrail pauses automatic delivery if two
-agents enter a rapid loop.
+with `cockpit-team read`). A burst guardrail holds an agent's messages
+after 12 deliveries in five minutes, in case agents are answering each other in
+a loop. Cockpit notifies you, and delivers them once the five minutes have
+passed, or sooner if you nudge the agent.
 
 The **Teams** panel sits in the tab group with Pull requests, Tasks, Runs, and
 Commands. Clicking a team opens its **Board** pane in the workspace, where you

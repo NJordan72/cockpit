@@ -231,6 +231,8 @@ const api: CockpitApi = {
     setDelivery: (teamId, mode) => ipcRenderer.invoke(IPC.teamsSetDelivery, teamId, mode),
     nudge: (teamId, memberId) => ipcRenderer.invoke(IPC.teamsNudge, teamId, memberId),
     act: (teamId, action, summary) => ipcRenderer.invoke(IPC.teamsAct, teamId, action, summary),
+    answer: (req) => ipcRenderer.invoke(IPC.teamsAnswer, req),
+    round: (teamId, move) => ipcRenderer.invoke(IPC.teamsRound, teamId, move),
     reopen: (teamId, memberId) => ipcRenderer.invoke(IPC.teamsReopen, teamId, memberId),
     openBoard: (req) => ipcRenderer.send(IPC.teamsOpenBoard, req),
     onOpenBoard: onTeamOpenBoard,

@@ -124,7 +124,7 @@ import { BranchTracker } from './branches'
 import { keepOne, startComparison } from './compare'
 import { ConfigStore } from './config'
 import { Conversations } from './conversations'
-import { listDirs, processCwd, processCwdsSync, resolveCwd } from './dirs'
+import { isFolder, listDirs, processCwd, processCwdsSync, resolveCwd } from './dirs'
 import {
   arrange,
   diffCoverDisplays,
@@ -150,7 +150,7 @@ import { runRequests, RunStore } from './runs'
 import { registerSchemes } from './schemes'
 import { SystemMonitor } from './system'
 import { defaultBranch, detectRepoSetup, mainCheckout, TaskStore, withSetup } from './tasks'
-import { isTeamAction, teamRequests, TeamStore } from './teams'
+import { isRoundMove, isTeamAction, teamRequests, TeamStore } from './teams'
 import { ThemeStore } from './themes'
 import { Turns, type RestoreQuestion } from './turns'
 import { restartPrompt, signedWithDeveloperId, Updates } from './updater'
@@ -787,12 +787,16 @@ function runNotice(title: string, body: string, worktree: string | null): void {
   n.show()
 }
 
-function teamNotice(title: string, body: string, paneId: string | null): void {
+function teamNotice(title: string, body: string, paneId: string | null, boardOf?: string): void {
   if (kidsActive || !Notification.isSupported()) return
   const n = new Notification({ title, body })
   runNotices.add(n)
   n.on('click', () => {
-    if (paneId) revealPane(paneId)
+    const w = boardOf ? terminalWindow() : undefined
+    if (w && boardOf) {
+      raise(w)
+      send(w, IPC.teamsOpenBoard, { teamId: boardOf, where: 'tab' })
+    } else if (paneId) revealPane(paneId)
   })
   n.on('close', () => runNotices.delete(n))
   n.show()
@@ -1731,7 +1735,10 @@ function registerIpc(): void {
     }
     // A remote pane keeps `host:dir`, so restarting it opens the same directory there.
     const display = host && remote ? `${host}:${remote.dir}` : abbreviateHome(cwd)
-    if (!host && display !== '~') config.addRecentDir(display, preset.id)
+    // A stranger's empty folder isn't one to come back to.
+    if (!host && display !== '~' && !teamLaunch?.stranger) {
+      config.addRecentDir(display, preset.id)
+    }
     sessionsChanged()
     void branches.refresh([opts.id])
     return { pid, cwd: display }
@@ -2282,6 +2289,27 @@ function registerIpc(): void {
       })
     }
   )
+  ipcMain.handle(IPC.teamsAnswer, async (e, req: unknown): Promise<TeamResult> => {
+    if (!trusted(e) || !teams || typeof req !== 'object' || req === null) {
+      return { ok: false, error: 'Invalid team answer' }
+    }
+    if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+    const { teamId, body, to } = req as Record<string, unknown>
+    if (!isTeamId(teamId) || typeof body !== 'string' || (to !== null && !isRoundMove(to))) {
+      return { ok: false, error: 'Invalid team answer' }
+    }
+    await teams.ready()
+    return teams.answer({ teamId, body, to })
+  })
+  ipcMain.handle(IPC.teamsRound, async (e, teamId: unknown, move: unknown): Promise<TeamResult> => {
+    if (!trusted(e) || !teams || !isTeamId(teamId) || !isRoundMove(move)) {
+      return { ok: false, error: 'Invalid round request' }
+    }
+    if (kidsActive) return { ok: false, error: 'Not while kids mode is on' }
+    await teams.ready()
+    const res = await teams.moveRound(teamId, move)
+    return res.ok ? { ok: true } : res
+  })
   ipcMain.handle(
     IPC.teamsReopen,
     async (e, teamId: unknown, memberId: unknown): Promise<TeamReopenResult> => {
@@ -2714,8 +2742,15 @@ async function startup(): Promise<void> {
     paneStatus: (paneId) => {
       const s = agents.status(paneId)
       if (!s) return null
-      return { status: s.status, message: s.message, agent: s.agent }
+      return {
+        status: s.status,
+        message: s.message,
+        agent: s.agent,
+        // Other programs don't say when they're ready.
+        started: s.agent === null || agents.started(paneId)
+      }
     },
+    folderExists: (dir) => isFolder(dir),
     deliverToPane: deliverTeamPrompt,
     canDeliver: () => !kidsActive,
     notify: teamNotice,
@@ -2754,7 +2789,10 @@ async function startup(): Promise<void> {
       followUps.statusChanged(paneId, prev, next)
     },
     onPrompt: (paneId, text) => turns?.prompted(paneId, text),
-    onFree: (paneId) => followUps.poke(paneId),
+    onFree: (paneId) => {
+      followUps.poke(paneId)
+      teams?.onPaneStatusChanged(paneId)
+    },
     onMaybeDone: (paneId) => turns?.maybeDone(paneId),
     onWentOn: (paneId) => turns?.wentOn(paneId),
     onChange: (paneId) => {
