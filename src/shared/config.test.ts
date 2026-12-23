@@ -503,6 +503,23 @@ describe('migrateConfig: recent dirs and launcher', () => {
     expect(c.keybindings.quickCommand).toBe('Cmd+Shift+J')
     expect(c.keybindings.commandPalette).toBe('Cmd+P')
   })
+
+  it('reads team templates, defaulting to none, and keeps them through other settings saves', () => {
+    expect(migrateConfig({}).teamTemplates).toEqual([])
+    const teamTemplates = [
+      {
+        name: 'Writers',
+        members: [
+          { id: 'lead', presetId: 'claude', role: 'leader' },
+          { id: 'codex-1', presetId: 'codex', role: 'worker' }
+        ]
+      }
+    ]
+    const c = applySettingsPatch(migrateConfig({}), { teamTemplates })
+    expect(c.teamTemplates.map((t) => t.name)).toEqual(['Writers'])
+    expect(applySettingsPatch(c, { editor: 'zed' }).teamTemplates).toEqual(c.teamTemplates)
+    expect(migrateConfig(JSON.parse(JSON.stringify(c))).teamTemplates).toEqual(c.teamTemplates)
+  })
 })
 
 describe('migrateConfig: appearance', () => {

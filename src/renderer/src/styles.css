@@ -5070,7 +5070,8 @@ img.kids-sprite {
 
 .team-dialog {
   width: min(740px, 94vw);
-  max-height: 92vh;
+  /* The backdrop starts it 12vh down, so more than this runs off the window. */
+  max-height: 84vh;
   overflow-y: auto;
   gap: 6px;
 }
@@ -5079,6 +5080,38 @@ img.kids-sprite {
   margin-left: auto;
   font-size: 11px;
   color: var(--muted);
+}
+
+.team-template-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.team-dialog .team-template-row .secret-label {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.team-dialog .team-template-row .picker-input {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+
+.team-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.secret-actions .team-save-template {
+  margin-right: auto;
 }
 
 .team-dialog-grid {
@@ -5229,6 +5262,14 @@ img.kids-sprite {
   line-height: 1.45;
 }
 
+.team-permissions-hint {
+  margin: 4px 0 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.team-permissions-hint code,
 .team-yolo-warning code {
   font-family: var(--font-mono);
   font-size: 11px;

@@ -9,6 +9,7 @@ import { isPrRef, type PrRef } from './prs'
 import { isReviewRef, type ReviewRef } from './review'
 import { readTaskSettings, type TaskSettings } from './tasks'
 import { isTeamId, isTeamRef, type TeamRef } from './teams'
+import { readTeamTemplates, type TeamTemplate } from './teamTemplates'
 import { DEFAULT_THEME_ID, readTokens, type ThemeOverrides } from './theme'
 import { isWebUrl } from './web'
 
@@ -490,6 +491,8 @@ export interface CockpitConfig {
   itemActions: ItemActions
   /** Prompts the Quick command dialog runs, each with its agent, model, and effort. */
   quickCommands: QuickCommand[]
+  /** Team setups the New agent team dialog can start from. */
+  teamTemplates: TeamTemplate[]
   /** Setup for each repository's new task worktrees, by its main checkout ("~/dev/cockpit"). */
   tasks: TaskSettings
   /** Keep a snapshot of a checkout's files before and after each agent turn (see turns.ts). */
@@ -619,6 +622,7 @@ export function defaultConfig(): CockpitConfig {
     editor: null,
     itemActions: defaultItemActions(),
     quickCommands: [],
+    teamTemplates: [],
     tasks: {},
     turns: true,
     windows: [defaultWindow()]
@@ -1072,6 +1076,7 @@ export function migrateConfig(raw: unknown): CockpitConfig {
     editor: isStr(raw.editor) && raw.editor.trim() ? raw.editor.trim() : null,
     itemActions: readItemActions(raw.itemActions, raw.prActions),
     quickCommands: readQuickCommands(raw.quickCommands),
+    teamTemplates: readTeamTemplates(raw.teamTemplates),
     tasks: readTaskSettings(raw.tasks),
     turns: typeof raw.turns === 'boolean' ? raw.turns : def.turns,
     windows: readWindows(raw, appearance, new Set(presets.map((p) => p.id)))
@@ -1079,8 +1084,8 @@ export function migrateConfig(raw: unknown): CockpitConfig {
 }
 
 /**
- * Editable settings sections saved from the Settings dialog or the Task
- * dialog's auto-detected repo setup. Omitted fields keep their current value.
+ * Editable settings sections saved from the Settings dialog, the Task
+ * dialog's auto-detected repo setup, or the Team dialog's templates. Omitted fields keep their current value.
  */
 export interface SettingsPatch {
   editor?: string | null
@@ -1088,6 +1093,7 @@ export interface SettingsPatch {
   terminal?: Partial<TerminalSettings>
   presets?: Preset[]
   quickCommands?: QuickCommand[]
+  teamTemplates?: TeamTemplate[]
   itemActions?: ItemActions
   tasks?: TaskSettings
   turns?: boolean
@@ -1107,6 +1113,7 @@ export function applySettingsPatch(current: CockpitConfig, patch: unknown): Cock
   if (isObj(patch.terminal)) next.terminal = { ...current.terminal, ...patch.terminal }
   if ('presets' in patch) next.presets = patch.presets
   if ('quickCommands' in patch) next.quickCommands = patch.quickCommands
+  if ('teamTemplates' in patch) next.teamTemplates = patch.teamTemplates
   if ('itemActions' in patch) next.itemActions = patch.itemActions
   if ('tasks' in patch) next.tasks = patch.tasks
   if ('turns' in patch) next.turns = patch.turns

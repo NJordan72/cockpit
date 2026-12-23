@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Preset } from '@shared/config'
 import { EFFORTS, validModel, type Effort } from '@shared/quickCommands'
 import {
-  defaultTeamMembers,
+  deriveTeamTitle,
   detectHarness,
   distinctHarnesses,
   harnessLabel,
@@ -14,15 +14,32 @@ import {
   type TeamCreateResult,
   type TeamDeliveryMode,
   type TeamHarness,
-  type TeamLayoutMode,
   type TeamMemberSpec,
-  type TeamWorkspaceMode
+  type TeamView
 } from '@shared/teams'
+import {
+  blankTeamForm,
+  MAX_TEMPLATE_NAME,
+  putTeamTemplate,
+  sameTeamForm,
+  sameTemplateName,
+  teamFormFrom,
+  withKnownPresets,
+  type TeamForm,
+  type TeamTemplate
+} from '@shared/teamTemplates'
 import { RepoField } from '../tasks/RepoField'
 
 interface Props {
   presets: Preset[]
   initialDir: string
+  /** An earlier team to fill the dialog in from. */
+  source: TeamView | null
+  /** What was typed when the dialog last closed without launching. */
+  draft: TeamForm | null
+  templates: readonly TeamTemplate[]
+  /** Called as the dialog closes with what to bring back next time, if anything. */
+  onDraft: (draft: TeamForm | null) => void
   onCreated: (res: Extract<TeamCreateResult, { ok: true }>) => void
   onCancel: () => void
 }
@@ -31,11 +48,84 @@ interface MemberDraft extends TeamMemberSpec {
   uid: string
 }
 
+interface FormDraft extends TeamForm {
+  members: MemberDraft[]
+}
+
+/** The form, and what it was filled in from. */
+interface Shown {
+  form: FormDraft
+  /** The form before any typing, to tell whether there is typing to keep. */
+  start: TeamForm
+  /** The draft to keep if this one is closed unchanged. */
+  kept: TeamForm | null
+  /** The template it came from, or '' for none. */
+  template: string
+}
+
+/** One line on what just filled the form in, with a way back. */
+interface Notice {
+  text: string
+  action?:
+    | { kind: 'undo'; to: Shown }
+    | { kind: 'startOver' }
+    | { kind: 'restore'; template: TeamTemplate; at: number }
+}
+
+/** The Codex rule that lets it run `cockpit-team` outside its sandbox without asking. */
+const CODEX_BOARD_RULE = 'prefix_rule(pattern=["cockpit-team"], decision="allow")'
+
 let rowUid = 0
 const nextUid = (): string => `tm-${String(++rowUid)}`
 
-function makeDrafts(specs: readonly TeamMemberSpec[]): MemberDraft[] {
-  return specs.map((s) => ({ ...s, uid: nextUid() }))
+const toDraft = (form: TeamForm): FormDraft => ({
+  ...form,
+  members: form.members.map((m) => ({ ...m, uid: nextUid() }))
+})
+
+const show = (form: TeamForm, over?: Partial<Omit<Shown, 'form'>>): Shown => ({
+  form: toDraft(form),
+  start: form,
+  kept: null,
+  template: '',
+  ...over
+})
+
+const movedText = (moved: readonly string[]): string => {
+  if (moved.length === 0) return ''
+  const who = moved.map((id) => `@${id}`).join(', ')
+  return ` ${who} had a preset you no longer have, and now ${moved.length === 1 ? 'uses' : 'use'} another.`
+}
+
+function firstShown({
+  presets,
+  initialDir,
+  source,
+  draft
+}: Pick<Props, 'presets' | 'initialDir' | 'source' | 'draft'>): {
+  shown: Shown
+  notice: Notice | null
+} {
+  const blank = blankTeamForm(presets, initialDir)
+  const before = draft ? show(withKnownPresets(draft, presets).form, { start: blank }) : show(blank)
+  if (source) {
+    const { form, moved } = withKnownPresets(
+      teamFormFrom(source),
+      presets,
+      (id) => source.members.find((m) => m.id === id)?.harness
+    )
+    return {
+      shown: show(form, { kept: draft }),
+      notice: {
+        text: `Filled in from “${source.title}”.${movedText(moved)}`,
+        action: { kind: 'undo', to: before }
+      }
+    }
+  }
+  return {
+    shown: before,
+    notice: draft ? { text: 'Picked up where you left off.', action: { kind: 'startOver' } } : null
+  }
 }
 
 function modelPlaceholder(harness: TeamHarness): string {
@@ -56,26 +146,54 @@ function modelPlaceholder(harness: TeamHarness): string {
  * agents across Claude Code, Codex, Antigravity CLI, or custom presets,
  * delegate one agent as leader, and configure workspaces and message delivery.
  */
-export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props): React.JSX.Element {
+export function TeamDialog({
+  presets,
+  initialDir,
+  source,
+  draft,
+  templates,
+  onDraft,
+  onCreated,
+  onCancel
+}: Props): React.JSX.Element {
   const api = window.cockpit
   const agentPool = useMemo(() => {
     const withCmd = presets.filter((p) => Boolean(p.command))
     return withCmd.length > 0 ? withCmd : presets
   }, [presets])
 
-  const [goal, setGoal] = useState('')
-  const [title, setTitle] = useState('')
-  const [cwd, setCwd] = useState(initialDir)
-  const [workspaceMode, setWorkspaceMode] = useState<TeamWorkspaceMode>('shared')
-  const [deliveryMode, setDeliveryMode] = useState<TeamDeliveryMode>('auto')
-  const [layoutMode, setLayoutMode] = useState<TeamLayoutMode>('split')
-  const [yolo, setYolo] = useState(false)
-  const [members, setMembers] = useState<MemberDraft[]>(() =>
-    makeDrafts(defaultTeamMembers(presets))
-  )
+  const [first] = useState(() => firstShown({ presets, initialDir, source, draft }))
+  const [shown, setShown] = useState<Shown>(first.shown)
+  const [notice, setNotice] = useState<Notice | null>(first.notice)
+  // The name being typed for a new template, or null when not saving one.
+  const [templateName, setTemplateName] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const goalRef = useRef<HTMLTextAreaElement>(null)
+
+  const { goal, title, cwd, workspaceMode, deliveryMode, layoutMode, yolo, members } = shown.form
+  const setForm = (patch: Partial<FormDraft>): void => {
+    setShown((s) => ({ ...s, form: { ...s.form, ...patch } }))
+  }
+  const setMembers = (fn: (prev: MemberDraft[]) => MemberDraft[]): void => {
+    setShown((s) => ({ ...s, form: { ...s.form, members: fn(s.form.members) } }))
+  }
+
+  // Whatever closes the dialog, typing in it is kept for next time. A launch
+  // uses up the draft, unless it was of a team filled in over that draft.
+  const closing = useRef({ shown, opened: draft, launched: false, onDraft })
+  useEffect(() => {
+    closing.current.shown = shown
+    closing.current.onDraft = onDraft
+  }, [shown, onDraft])
+  useEffect(() => {
+    const last = closing.current
+    return () => {
+      const { form, start, kept } = last.shown
+      if (last.launched) last.onDraft(kept === last.opened ? kept : null)
+      else last.onDraft(sameTeamForm(form, start) ? kept : form)
+    }
+  }, [])
 
   useEffect(() => {
     goalRef.current?.focus()
@@ -113,8 +231,10 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
     const next = nextTeamMemberSpec(members, agentPool)
     if (!next) return
     const updated = [...members, { ...next, uid: nextUid() }]
-    setMembers(updated)
-    if (updated.length > 4 && layoutMode === 'split') setLayoutMode('tabs')
+    setForm({
+      members: updated,
+      ...(updated.length > 4 && layoutMode === 'split' ? { layoutMode: 'tabs' } : {})
+    })
   }
 
   const removeMember = (uid: string): void => {
@@ -127,6 +247,97 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
       return rest
     })
   }
+
+  const fill = (next: Shown, text: string): void => {
+    setShown(next)
+    setNotice({ text, action: { kind: 'undo', to: shown } })
+    setTemplateName(null)
+    setError(null)
+  }
+
+  const startOver = (): void => {
+    fill(show(blankTeamForm(presets, initialDir)), 'Started over.')
+  }
+
+  const loadTemplate = (name: string): void => {
+    const template = templates.find((t) => t.name === name)
+    if (!template) {
+      startOver()
+      return
+    }
+    const { form, moved } = withKnownPresets(template, presets)
+    const typed = !sameTeamForm(shown.form, shown.start)
+    fill(
+      show(
+        // What the template leaves out stays as the dialog has it, so one
+        // saved without a goal changes the roster under the goal typed here.
+        { ...form, ...(form.goal ? {} : { goal, title }), cwd: form.cwd || cwd },
+        { template: template.name, kept: typed ? shown.form : shown.kept }
+      ),
+      `Filled in from the “${template.name}” template.${movedText(moved)}`
+    )
+  }
+
+  const closeTemplateName = (): void => {
+    setTemplateName(null)
+    // The focus was in the row that goes away, and Escape needs it in the dialog.
+    goalRef.current?.focus()
+  }
+
+  const saveTemplates = async (next: readonly TeamTemplate[]): Promise<boolean> => {
+    setError(null)
+    try {
+      await api.config.save({ teamTemplates: [...next] })
+      return true
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      return false
+    }
+  }
+
+  const saveTemplate = async (): Promise<void> => {
+    if (templateName === null) return
+    const res = putTeamTemplate(templates, templateName, shown.form)
+    if (!res.ok) {
+      setError(res.error)
+      return
+    }
+    if (!(await saveTemplates(res.value))) return
+    const saved = res.value.find((t) => sameTemplateName(t.name, templateName))
+    setShown((s) => ({ ...s, template: saved?.name ?? '' }))
+    closeTemplateName()
+    setNotice({ text: `Saved the “${saved?.name ?? templateName}” template.` })
+  }
+
+  const deleteTemplate = async (name: string): Promise<void> => {
+    const at = templates.findIndex((t) => t.name === name)
+    const template = templates[at]
+    if (!template || !(await saveTemplates(templates.filter((t) => t !== template)))) return
+    setShown((s) => ({ ...s, template: '' }))
+    setNotice({
+      text: `Deleted the “${name}” template.`,
+      action: { kind: 'restore', template, at }
+    })
+  }
+
+  const act = (action: NonNullable<Notice['action']>): void => {
+    if (action.kind === 'undo') fill(action.to, 'Put back what was here before.')
+    else if (action.kind === 'startOver') startOver()
+    else {
+      const { template, at } = action
+      void saveTemplates([...templates.slice(0, at), template, ...templates.slice(at)]).then(
+        (ok) => {
+          if (!ok) return
+          setShown((s) => ({ ...s, template: template.name }))
+          setNotice(null)
+        }
+      )
+    }
+  }
+
+  const loaded = templates.some((t) => t.name === shown.template) ? shown.template : ''
+  const replaces =
+    templateName !== null && templates.some((t) => sameTemplateName(t.name, templateName))
 
   const canSubmit =
     !busy &&
@@ -169,6 +380,7 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
         setBusy(false)
         return
       }
+      closing.current.launched = true
       onCreated(res)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -203,6 +415,56 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
           </span>
         </div>
 
+        {templates.length > 0 && (
+          <div className="team-template-row">
+            <label className="secret-label" htmlFor="team-template">
+              Start from
+            </label>
+            <select
+              id="team-template"
+              className="picker-input"
+              disabled={busy}
+              value={loaded}
+              onChange={(e) => loadTemplate(e.target.value)}
+            >
+              <option value="">No template</option>
+              {templates.map((t) => (
+                <option key={t.name} value={t.name}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+            {loaded && (
+              <button
+                type="button"
+                className="activity-chip"
+                disabled={busy}
+                onClick={() => void deleteTemplate(loaded)}
+              >
+                Delete template
+              </button>
+            )}
+          </div>
+        )}
+
+        {notice && (
+          <p className="team-notice" role="status">
+            <span>{notice.text}</span>
+            {notice.action && (
+              <button
+                type="button"
+                className="activity-chip"
+                disabled={busy}
+                onClick={() => {
+                  if (notice.action) act(notice.action)
+                }}
+              >
+                {notice.action.kind === 'startOver' ? 'Start over' : 'Undo'}
+              </button>
+            )}
+          </p>
+        )}
+
         <label className="secret-label" htmlFor="team-goal">
           Goal
         </label>
@@ -215,7 +477,7 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
           disabled={busy}
           placeholder="What should the team accomplish together?"
           value={goal}
-          onChange={(e) => setGoal(e.target.value)}
+          onChange={(e) => setForm({ goal: e.target.value })}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
               e.preventDefault()
@@ -236,14 +498,19 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
               disabled={busy}
               placeholder="Derived from first line of goal"
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e) => setForm({ title: e.target.value })}
             />
           </div>
           <div className="team-dialog-field">
             <label className="secret-label" htmlFor="team-cwd">
               Directory
             </label>
-            <RepoField id="team-cwd" value={cwd} disabled={busy} onChange={setCwd} />
+            <RepoField
+              id="team-cwd"
+              value={cwd}
+              disabled={busy}
+              onChange={(dir) => setForm({ cwd: dir })}
+            />
           </div>
         </div>
 
@@ -407,7 +674,7 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
                 aria-checked={workspaceMode === 'shared'}
                 className={workspaceMode === 'shared' ? 'on' : ''}
                 disabled={busy}
-                onClick={() => setWorkspaceMode('shared')}
+                onClick={() => setForm({ workspaceMode: 'shared' })}
               >
                 Shared directory
               </button>
@@ -417,7 +684,7 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
                 aria-checked={workspaceMode === 'worktrees'}
                 className={workspaceMode === 'worktrees' ? 'on' : ''}
                 disabled={busy}
-                onClick={() => setWorkspaceMode('worktrees')}
+                onClick={() => setForm({ workspaceMode: 'worktrees' })}
               >
                 Separate git worktrees
               </button>
@@ -433,7 +700,7 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
                 aria-checked={!yolo}
                 className={!yolo ? 'on' : ''}
                 disabled={busy}
-                onClick={() => setYolo(false)}
+                onClick={() => setForm({ yolo: false })}
               >
                 Ask
               </button>
@@ -444,7 +711,7 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
                 className={`team-yolo-btn${yolo ? ' on' : ''}`}
                 disabled={busy}
                 title="Skip approval prompts (--dangerously-skip-permissions for Claude Code and Antigravity CLI; --dangerously-bypass-approvals-and-sandbox for Codex)"
-                onClick={() => setYolo(true)}
+                onClick={() => setForm({ yolo: true })}
               >
                 YOLO (skip approvals)
               </button>
@@ -460,7 +727,7 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
               className="picker-input"
               disabled={busy}
               value={deliveryMode}
-              onChange={(e) => setDeliveryMode(e.target.value as TeamDeliveryMode)}
+              onChange={(e) => setForm({ deliveryMode: e.target.value as TeamDeliveryMode })}
             >
               <option value="auto">Auto-deliver @mentions &amp; directives when idle</option>
               <option value="leader-only">Leader directives &amp; user messages only</option>
@@ -477,7 +744,7 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
                 aria-checked={layoutMode === 'split'}
                 className={layoutMode === 'split' ? 'on' : ''}
                 disabled={busy}
-                onClick={() => setLayoutMode('split')}
+                onClick={() => setForm({ layoutMode: 'split' })}
               >
                 Split tab
               </button>
@@ -487,13 +754,21 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
                 aria-checked={layoutMode === 'tabs'}
                 className={layoutMode === 'tabs' ? 'on' : ''}
                 disabled={busy}
-                onClick={() => setLayoutMode('tabs')}
+                onClick={() => setForm({ layoutMode: 'tabs' })}
               >
                 Separate tabs
               </button>
             </div>
           </div>
         </div>
+
+        {!yolo && harnessSummary.names.includes(harnessLabel('codex')) && (
+          <p className="team-permissions-hint">
+            With <strong>Ask</strong>, Codex stops for your approval before it posts to the board,
+            because its sandbox blocks Cockpit&apos;s socket. To let it post, add{' '}
+            <code>{CODEX_BOARD_RULE}</code> to <code>~/.codex/rules/default.rules</code>.
+          </p>
+        )}
 
         {yolo && (
           <p className="team-yolo-warning">
@@ -510,9 +785,62 @@ export function TeamDialog({ presets, initialDir, onCreated, onCancel }: Props):
           <code>cockpit-team steer</code>, and Cockpit delivers updates when agents finish a turn.
         </p>
 
+        {templateName !== null && (
+          <div className="team-template-row">
+            <label className="secret-label" htmlFor="team-template-name">
+              Template name
+            </label>
+            <input
+              id="team-template-name"
+              className="picker-input"
+              type="text"
+              autoFocus
+              spellCheck={false}
+              maxLength={MAX_TEMPLATE_NAME}
+              value={templateName}
+              onFocus={(e) => e.target.select()}
+              onChange={(e) => setTemplateName(e.target.value)}
+              onKeyDown={(e) => {
+                // Enter would launch the team and Escape close the dialog.
+                if (e.key !== 'Enter' && e.key !== 'Escape') return
+                e.preventDefault()
+                e.stopPropagation()
+                if (e.key === 'Enter') void saveTemplate()
+                else closeTemplateName()
+              }}
+            />
+            <button
+              type="button"
+              className="activity-chip"
+              disabled={!templateName.trim()}
+              onClick={() => void saveTemplate()}
+            >
+              {replaces ? 'Replace' : 'Save'}
+            </button>
+            <button type="button" className="activity-chip" onClick={closeTemplateName}>
+              Cancel
+            </button>
+          </div>
+        )}
+
         {error && <p className="team-error">{error}</p>}
 
         <div className="secret-actions">
+          <button
+            type="button"
+            className="team-save-template"
+            disabled={busy || templateName !== null}
+            onClick={() =>
+              setTemplateName(
+                loaded ||
+                  (title.trim() || goal.trim()
+                    ? deriveTeamTitle(goal, title).slice(0, MAX_TEMPLATE_NAME)
+                    : '')
+              )
+            }
+          >
+            Save as template…
+          </button>
           <button type="button" disabled={busy} onClick={onCancel}>
             Cancel
           </button>
