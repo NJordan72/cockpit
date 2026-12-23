@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { PaneNode } from '@shared/config'
 import type { MenuItem } from '@shared/ipc'
+import { currentRound, roundProgress, roundTitle, sitsOut } from '@shared/teamRounds'
 import {
   distinctHarnesses,
   formatMemberConfig,
@@ -44,6 +45,10 @@ function kindBadge(kind: BoardMessage['kind']): { label: string; cls: string } |
       return { label: 'Status', cls: 'status' }
     case 'complete':
       return { label: 'Completed', cls: 'complete' }
+    case 'question':
+      return { label: 'For you', cls: 'question' }
+    case 'round':
+      return { label: 'Round', cls: 'round' }
     case 'system':
       return { label: 'System', cls: 'system' }
     case 'post':
@@ -77,6 +82,9 @@ export function TeamBoardPane({
   const [error, setError] = useState<string | null>(null)
   const [completing, setCompleting] = useState(false)
   const [summaryDraft, setSummaryDraft] = useState('')
+  const [answerDraft, setAnswerDraft] = useState('')
+  // Where the answer to the leader's question leads, once picked: a round, or 'stay'.
+  const [answerTo, setAnswerTo] = useState<string | null>(null)
   const feedRef = useRef<HTMLDivElement>(null)
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const titleRef = useRef(onTitle)
@@ -152,6 +160,43 @@ export function TeamBoardPane({
     setReplyTo(null)
   }
 
+  const rounds = team.rounds ?? []
+  const at = team.round?.index ?? 0
+  const now = currentRound(team)
+  const question =
+    team.asking === undefined ? null : team.messages.find((m) => m.seq === team.asking)
+  const upNext = !now ? 'stay' : 'next'
+  const goingTo = answerTo ?? upNext
+
+  const answer = async (): Promise<void> => {
+    if (sending) return
+    setSending(true)
+    setError(null)
+    const res = await api.teams.answer({
+      teamId: team.id,
+      body: answerDraft.trim(),
+      to:
+        goingTo === 'stay'
+          ? null
+          : goingTo === 'next' || goingTo === 'again'
+            ? goingTo
+            : Number(goingTo)
+    })
+    setSending(false)
+    if (!res.ok) {
+      setError(res.error)
+      return
+    }
+    setAnswerDraft('')
+    setAnswerTo(null)
+  }
+
+  const goToRound = async (move: 'next' | 'again' | 'show'): Promise<void> => {
+    setError(null)
+    const res = await api.teams.round(team.id, move)
+    if (!res.ok) setError(res.error)
+  }
+
   const steerMember = (memberId: string): void => {
     setKind('directive')
     setTarget(memberId)
@@ -177,7 +222,8 @@ export function TeamBoardPane({
       {
         id: 'leader',
         label: 'Promote to team leader',
-        enabled: member.role !== 'leader' && team.status !== 'stopped'
+        enabled:
+          member.role !== 'leader' && member.joins !== 'stranger' && team.status !== 'stopped'
       },
       { id: 'instructions', label: 'Open instructions file' },
       { id: 'copy-cwd', label: 'Copy workspace path' }
@@ -214,6 +260,9 @@ export function TeamBoardPane({
         summary: team.summary,
         nextSeq: team.nextSeq,
         members: team.members,
+        rounds: team.rounds,
+        round: team.round,
+        asking: team.asking,
         createdAt: team.createdAt,
         updatedAt: team.updatedAt,
         completedAt: team.completedAt
@@ -353,6 +402,126 @@ export function TeamBoardPane({
         )}
       </section>
 
+      {rounds.length > 0 && (
+        <section className="team-board-round" aria-label="Rounds">
+          <div className="team-round-steps">
+            {rounds.map((r, i) => (
+              <span
+                key={i}
+                className={`team-round-step${i < at ? ' done' : i === at ? ' now' : ''}`}
+                title={`${r.stop ? 'Ends with your answer.\n' : ''}${r.brief}`}
+              >
+                {i < at ? '✓ ' : ''}
+                {r.name}
+                {r.stop ? ' ◆' : ''}
+              </span>
+            ))}
+          </div>
+          <div className="team-round-now">
+            <span>{[roundTitle(team), roundProgress(team)].filter(Boolean).join(' · ')}</span>
+            {now && !question && team.status === 'active' && (
+              <span className="team-round-actions">
+                {now.round.mode === 'sealed' && !now.state.shown && (
+                  <button
+                    type="button"
+                    className="activity-chip"
+                    title="Put the answers that are in on the board, without waiting for the rest"
+                    onClick={() => void goToRound('show')}
+                  >
+                    Show answers now
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="activity-chip"
+                  title="Run this round once more"
+                  onClick={() => void goToRound('again')}
+                >
+                  Again
+                </button>
+                <button
+                  type="button"
+                  className="activity-chip"
+                  title="End this round without waiting for the leader"
+                  onClick={() => void goToRound('next')}
+                >
+                  {rounds[at + 1] ? 'Next round' : 'Finish rounds'}
+                </button>
+              </span>
+            )}
+          </div>
+        </section>
+      )}
+
+      {question && team.status !== 'stopped' && (
+        <form
+          className="team-question"
+          aria-label="Your answer"
+          onSubmit={(e) => {
+            e.preventDefault()
+            void answer()
+          }}
+        >
+          <div className="team-question-head">
+            <strong>@{question.from} needs your answer.</strong> The team is waiting.
+          </div>
+          <div className="team-question-body">
+            <Markdown text={question.body} onLink={openLink} />
+          </div>
+          <textarea
+            className="picker-input team-composer-textarea"
+            aria-label="Answer"
+            rows={3}
+            disabled={sending}
+            placeholder="Your answer…"
+            value={answerDraft}
+            onChange={(e) => setAnswerDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault()
+                void answer()
+              }
+            }}
+          />
+          <div className="team-question-actions">
+            {rounds.length > 0 && (
+              <select
+                className="picker-input"
+                aria-label="Then"
+                value={goingTo}
+                disabled={sending}
+                onChange={(e) => setAnswerTo(e.target.value)}
+              >
+                {now && (
+                  <option value="next">
+                    {rounds[at + 1]
+                      ? `Go on to ${rounds[at + 1]?.name ?? ''}`
+                      : 'Finish the rounds'}
+                  </option>
+                )}
+                {now && <option value="again">Do {now.round.name} again</option>}
+                {rounds.map((r, i) =>
+                  i < at ? (
+                    <option key={i} value={i}>
+                      Go back to {r.name}
+                    </option>
+                  ) : null
+                )}
+                <option value="stay">Just answer</option>
+              </select>
+            )}
+            <button
+              type="submit"
+              className="primary"
+              disabled={sending || (goingTo === 'stay' && !answerDraft.trim())}
+            >
+              Answer <kbd>⌘⏎</kbd>
+            </button>
+          </div>
+          {error && <p className="team-inline-error">{error}</p>}
+        </form>
+      )}
+
       <section className="team-board-roster" aria-label="Team agents">
         {team.members.map((m) => {
           const isLeader = m.role === 'leader'
@@ -361,7 +530,7 @@ export function TeamBoardPane({
           return (
             <div
               key={m.id}
-              className={`team-agent-card${isLeader ? ' leader' : ''}${!live ? ' offline' : ''}`}
+              className={`team-agent-card${isLeader ? ' leader' : ''}${!live ? ' offline' : ''}${sitsOut(m) ? ' out' : ''}`}
               onContextMenu={(e) => {
                 e.preventDefault()
                 void memberMenu(m)
@@ -390,7 +559,13 @@ export function TeamBoardPane({
                   )}
                 </span>
                 <span className="team-agent-sub">
-                  {m.status === 'offline' ? 'offline · click to reopen' : STATUS_LABEL[m.status]}
+                  {m.status === 'offline'
+                    ? 'offline · click to reopen'
+                    : m.standby
+                      ? 'sitting out'
+                      : m.joins === 'stranger'
+                        ? `stranger · ${STATUS_LABEL[m.status]}`
+                        : STATUS_LABEL[m.status]}
                   {cfg ? ` · ${cfg}` : ''}
                   {m.branch ? ` · ⎇ ${m.branch}` : ''}
                   {m.focus ? ` · ${m.focus}` : ''}
@@ -569,7 +744,7 @@ export function TeamBoardPane({
             )}
           </div>
 
-          {error && <p className="team-inline-error">{error}</p>}
+          {error && !question && <p className="team-inline-error">{error}</p>}
 
           <div className="team-composer-input-row">
             <textarea

@@ -5159,7 +5159,7 @@ img.kids-sprite {
 
 .team-roster-row-top {
   display: grid;
-  grid-template-columns: 78px 130px 1fr 56px 24px;
+  grid-template-columns: 78px 130px 1fr 122px 24px;
   align-items: center;
   gap: 6px;
 }
@@ -5196,6 +5196,9 @@ img.kids-sprite {
 
 .team-handle-input,
 .team-preset-select,
+.team-joins-select,
+.team-round-row-top .picker-input,
+.team-round-text,
 .team-model-input,
 .team-effort-select,
 .team-focus-input {
@@ -5224,6 +5227,72 @@ img.kids-sprite {
 
 .team-remove-btn:disabled {
   opacity: 0.25;
+}
+
+.team-joins-select:disabled {
+  opacity: 0.45;
+}
+
+.team-round-row-top {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 160px auto 22px 22px 22px;
+  align-items: center;
+  gap: 6px;
+}
+
+.team-dialog .team-round-row-top .picker-input,
+.team-dialog .team-round-text,
+.team-question .picker-input {
+  margin: 0;
+}
+
+.team-round-number {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: center;
+}
+
+.team-round-stop {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.team-round-stop input {
+  margin: 0;
+}
+
+.team-round-who {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.team-round-who button {
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.team-round-who button.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--fg);
+}
+
+.team-round-text {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font-family: inherit;
+  line-height: 1.45;
 }
 
 .team-options-row {
@@ -5651,6 +5720,108 @@ img.kids-sprite {
   user-select: text;
 }
 
+/* Rounds, and the question that holds a team, sit between the goal and the roster. */
+.team-board-round {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.team-round-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.team-round-step {
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.team-round-step.done {
+  color: var(--green);
+}
+
+.team-round-step.now {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.team-round-now {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.team-round-actions {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+
+.team-question {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 55%;
+  padding: 10px 14px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-raised));
+}
+
+.team-question-head {
+  font-size: 13px;
+}
+
+.team-question-body {
+  font-size: 13px;
+  user-select: text;
+}
+
+.team-question-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.team-question-actions select {
+  max-width: 260px;
+}
+
+.team-question-actions .primary:not(:disabled) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.team-panel-asking {
+  margin: 2px 0;
+  padding: 3px 8px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--fg);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.team-agent-card.out {
+  border-style: dashed;
+}
+
 .team-board-roster {
   flex: none;
   display: flex;
@@ -5791,6 +5962,15 @@ img.kids-sprite {
   background: color-mix(in srgb, var(--cyan) 8%, var(--bg-raised));
 }
 
+.team-msg.kind-question,
+.team-msg.kind-round {
+  border-left: 3px solid var(--accent);
+}
+
+.team-msg.kind-question {
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-raised));
+}
+
 .team-msg.kind-system {
   background: var(--bg);
   color: var(--muted);
@@ -5848,6 +6028,12 @@ img.kids-sprite {
 .team-kind-pill.kind-blocker {
   color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+}
+
+.team-kind-pill.kind-question,
+.team-kind-pill.kind-round {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }
 
 .team-kind-pill.kind-complete {

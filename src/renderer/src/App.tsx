@@ -1421,7 +1421,7 @@ export function App(): React.JSX.Element {
         id: launch.paneId,
         presetId: launch.presetId,
         cwd: launch.cwd,
-        prompt: launch.prompt,
+        ...(launch.prompt ? { prompt: launch.prompt } : {}),
         team: { teamId: req.teamId, memberId: launch.memberId }
       }
       const prefix = launch.role === 'leader' ? '★ ' : ''
@@ -1467,7 +1467,7 @@ export function App(): React.JSX.Element {
       id: l.paneId,
       presetId: l.presetId,
       cwd: l.cwd,
-      prompt: l.prompt,
+      ...(l.prompt ? { prompt: l.prompt } : {}),
       team: { teamId: res.team.id, memberId: l.memberId }
     }))
     const leaderPane = panes[0]
@@ -1497,7 +1497,7 @@ export function App(): React.JSX.Element {
           id: l.paneId,
           presetId: l.presetId,
           cwd: l.cwd,
-          prompt: l.prompt,
+          ...(l.prompt ? { prompt: l.prompt } : {}),
           team: { teamId: res.team.id, memberId: l.memberId }
         }
         dispatch({

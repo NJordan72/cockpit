@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { DEFAULT_PRESETS, type Preset } from '@shared/config'
-import type { TeamView } from '@shared/teams'
+import { readTeam, type TeamView } from '@shared/teams'
 import { installAgentFiles } from './agents/files'
 import { EventServer } from './agents/server'
 import { teamRequests, TeamStore, type LivePaneStatus } from './teams'
@@ -88,7 +88,10 @@ beforeEach(async () => {
     startupGraceMs: 25,
     settleMs: 15,
     rateWindowMs: 60_000,
-    maxAutoDeliveries: 3
+    maxAutoDeliveries: 3,
+    clearMs: 20,
+    startNoticeMs: 30,
+    folderExists: (dir) => Promise.resolve(!dir.includes('missing'))
   })
   await store.ready()
 
@@ -444,6 +447,21 @@ describe('TeamStore cross-harness coordination', () => {
         ?.messages.some((m) => m.kind === 'system' && m.body.includes('prevent a message loop'))
     ).toBe(true)
 
+    // The user hears about it, and it lifts by itself once the window has passed.
+    expect(notifications.some((n) => n.title === 'Messages to @agy-1 are on hold')).toBe(true)
+    store.onPaneStatusChanged(agyPane)
+    await sleep(50)
+    expect(delivered).toHaveLength(3)
+    fakeNow += 60_000
+    paneStatuses.set(agyPane, { status: 'working', message: null, agent: 'agy' })
+    store.onPaneStatusChanged(agyPane)
+    paneStatuses.set(agyPane, { status: 'idle', message: null, agent: 'agy' })
+    store.onPaneStatusChanged(agyPane)
+    await sleep(50)
+    await store.idle()
+    expect(delivered).toHaveLength(4)
+    expect(delivered[3]?.prompt).toContain('Ping 4')
+
     // Promote agy-1 to leader: now agy-1 can steer and old lead cannot!
     const promoted = await store.setLeader(team.id, 'agy-1')
     expect(promoted.ok).toBe(true)
@@ -607,5 +625,258 @@ describe('TeamStore cross-harness coordination', () => {
       effort: 'xhigh'
     })
     reloaded.close()
+  })
+})
+
+describe('rounds and agents that sit out', () => {
+  type Created = Extract<Awaited<ReturnType<TeamStore['create']>>, { ok: true }>
+  const agent = (id: string): Record<string, string> => ({ COCKPIT_SESSION_ID: `tok-${id}` })
+  let team: TeamView
+  let launches: Created['launches']
+
+  const pane = (id: string): string => team.members.find((m) => m.id === id)?.paneId ?? ''
+  const cli = (
+    id: string,
+    ...args: string[]
+  ): Promise<{ code: number; stdout: string; stderr: string }> =>
+    runCli(args, { ...agent(id), COCKPIT_SOCKET: server.path, COCKPIT_TEAM_ID: team.id })
+  const view = (): TeamView => {
+    const v = store.getView(team.id)
+    if (!v) throw new Error('no team')
+    return v
+  }
+  /** Every agent's turn ends, and whatever that lets through is delivered. */
+  const settle = async (): Promise<void> => {
+    for (const m of team.members) {
+      for (const status of ['working', 'idle'] as const) {
+        paneStatuses.set(m.paneId ?? '', { status, message: null, agent: 'claude', started: true })
+        store.onPaneStatusChanged(m.paneId ?? '')
+      }
+    }
+    await sleep(70)
+    await store.idle()
+  }
+  const sentTo = (id: string): string[] =>
+    delivered.filter((d) => d.paneId === pane(id)).map((d) => d.prompt)
+
+  const start = async (over: Record<string, unknown> = {}): Promise<void> => {
+    const res = await store.create({
+      title: 'Secret film',
+      goal: 'Make a film about soup.',
+      cwd: '~/dev/films',
+      workspaceMode: 'shared',
+      members: [
+        { id: 'lead', presetId: 'claude', role: 'leader' },
+        { id: 'sam', presetId: 'claude', role: 'worker' },
+        { id: 'kit', presetId: 'codex', role: 'worker' },
+        { id: 'film', presetId: 'claude', role: 'worker', joins: 'called' },
+        { id: 'fresh', presetId: 'claude', role: 'worker', joins: 'stranger' }
+      ],
+      rounds: [
+        { name: 'Alone', mode: 'sealed', brief: 'Write ten ideas.', notes: 'Push for more.' },
+        { name: 'Pick', mode: 'open', brief: 'Talk it over.', stop: true },
+        { name: 'Shoot', mode: 'open', who: ['film'], brief: 'Film it.' }
+      ],
+      ...over
+    })
+    if (!res.ok) throw new Error(res.error)
+    team = res.team
+    launches = res.launches
+    for (const m of team.members) tokenToPane.set(`tok-${m.id}`, m.paneId ?? '')
+  }
+
+  it('launches the first round with its instructions and tells the rest nothing', async () => {
+    await start()
+    const prompt = (id: string): string => launches.find((l) => l.memberId === id)?.prompt ?? '?'
+    expect(prompt('sam')).toContain('Write ten ideas.')
+    expect(prompt('sam')).toContain('This round is sealed')
+    for (const ahead of ['Push for more', 'Talk it over', 'Film it']) {
+      expect(prompt('sam')).not.toContain(ahead)
+    }
+    expect(prompt('lead')).toContain('Push for more.')
+    expect(prompt('film')).toBe('')
+    expect(prompt('fresh')).toBe('')
+    expect(launches.find((l) => l.memberId === 'fresh')?.cwd).toBe(store.strangersDir())
+    expect(store.memberEnv(team.id, 'fresh')).toEqual({
+      COCKPIT_TEAM_ID: team.id,
+      COCKPIT_TEAM_AGENT: 'fresh'
+    })
+    expect(fs.readFileSync(store.instructionsPath(team.id, 'fresh'), 'utf8')).not.toContain('soup')
+    expect(fs.readFileSync(store.instructionsPath(team.id, 'sam'), 'utf8')).not.toContain('Film it')
+    await settle()
+    expect(delivered).toEqual([])
+  })
+
+  it('holds sealed answers until the last is in, then gives the leader all of them at once', async () => {
+    await start()
+    const first = await cli('sam', 'report', 'Sam’s first go')
+    expect(first.stdout).toContain('Nobody sees it until @kit has answered')
+    expect((await cli('sam', 'report', 'Sam’s ideas')).code).toBe(0)
+    expect((await cli('sam', 'post', '--to', 'kit', 'What did you write?')).stdout).toContain(
+      'sealed'
+    )
+    expect((await cli('kit', 'read', '--all')).stdout).not.toContain('Sam’s')
+    expect(fs.readFileSync(team.boardPath, 'utf8')).not.toContain('Sam’s')
+    expect((await cli('lead', 'round', 'next')).stdout).toContain('Still waiting for @kit')
+
+    expect((await cli('kit', 'report', 'Kit’s ideas')).stdout).toContain('the last one')
+    await settle()
+    expect(sentTo('lead')).toHaveLength(1)
+    expect(sentTo('lead')[0]).toContain('Sam’s ideas')
+    expect(sentTo('lead')[0]).toContain('Kit’s ideas')
+    expect(sentTo('lead')[0]).not.toContain('first go')
+  })
+
+  it('runs a round again, lets the leader show what’s in, and keeps workers from running it', async () => {
+    await start()
+    await cli('sam', 'report', 'one')
+    expect((await cli('sam', 'round', 'next')).code).toBe(1)
+    expect((await cli('sam', 'round')).stdout).not.toContain('Shoot')
+    expect((await cli('lead', 'round')).stdout).toContain('Shoot')
+    expect((await cli('lead', 'round', 'show')).stdout).toContain('1 answer is on the board')
+    const again = await cli('lead', 'round', 'again', 'Now the odd ones.')
+    expect(again.stdout).toContain('Alone (pass 2)')
+    await settle()
+    expect(sentTo('kit')[0]).toContain('Now the odd ones.')
+    expect(view().round).toEqual({ index: 0, pass: 2, answers: [], shown: false })
+    // Sealed answers and the round survive a restart, though nothing about them is on the board.
+    await cli('sam', 'report', 'two')
+    const saved = JSON.parse(
+      fs.readFileSync(path.join(store.teamDir(team.id), 'team.json'), 'utf8')
+    ) as unknown
+    expect(readTeam(saved)?.round?.answers.map((a) => a.body)).toEqual(['two'])
+  })
+
+  it('holds the whole team on a question until the user answers it', async () => {
+    await start()
+    await cli('sam', 'report', 'a')
+    await cli('kit', 'report', 'b')
+    await cli('lead', 'round', 'next')
+    await settle()
+    delivered.length = 0
+    expect((await cli('lead', 'round', 'next')).stdout).toContain('ends with the user')
+    expect((await cli('sam', 'ask', 'Me too?')).code).toBe(1)
+    expect((await cli('lead', 'ask', 'Which one?')).stdout).toContain('on hold')
+    expect(notifications.at(-1)).toMatchObject({ title: 'Secret film: your call' })
+    expect(view().asking).toBeGreaterThan(0)
+
+    await cli('lead', 'steer', 'sam', 'Start on it anyway')
+    await settle()
+    expect(delivered).toEqual([])
+    expect((await cli('lead', 'round', 'again')).stdout).toContain('hasn’t answered yet')
+    expect((await cli('lead', 'complete', 'done')).code).toBe(1)
+
+    expect(await store.answer({ teamId: team.id, body: '', to: null })).toMatchObject({ ok: false })
+    expect(await store.answer({ teamId: team.id, body: 'x', to: 9 })).toMatchObject({ ok: false })
+    expect(view().asking).toBeGreaterThan(0)
+
+    const res = await store.answer({ teamId: team.id, body: 'The soup one.', to: 'next' })
+    expect(res).toEqual({ ok: true })
+    expect(view().asking).toBeUndefined()
+    await settle()
+    // The round that starts brings @film in, with the goal and the answer.
+    expect(sentTo('film')).toHaveLength(1)
+    expect(sentTo('film')[0]).toContain('Make a film about soup.')
+    expect(sentTo('film')[0]).toContain('Film it.')
+    expect(sentTo('film')[0]).toContain('The soup one.')
+    expect(sentTo('lead')[0]).toContain('The soup one.')
+    expect(sentTo('sam')[0]).toContain('Start on it anyway')
+    expect(view().members.find((m) => m.id === 'film')?.standby).toBeUndefined()
+
+    // The last round's end reaches the leader with whatever the user said.
+    await store.answer({ teamId: team.id, body: 'Lovely.', to: 'next' })
+    await settle()
+    expect(sentTo('lead').at(-1)).toContain('Lovely.')
+    expect(sentTo('lead').at(-1)).toContain('All the rounds are done')
+  })
+
+  it('calls an agent in only by name, not by talk about it or a message to all', async () => {
+    await start({ rounds: [] })
+    await cli('lead', 'steer', 'all', 'Later we’ll bring in @film and @fresh.')
+    await cli('sam', 'post', '--to', 'film', 'Hi?')
+    await settle()
+    expect(sentTo('film')).toEqual([])
+    expect(sentTo('fresh')).toEqual([])
+    expect(sentTo('sam')).toHaveLength(1)
+    await cli('lead', 'steer', 'film', 'You’re up.')
+    await settle()
+    expect(sentTo('film')[0]).toContain('GOAL:')
+    expect(sentTo('film')[0]).toContain('You’re up.')
+    await cli('lead', 'steer', 'all', 'Together now.')
+    await settle()
+    expect(sentTo('film')[1]).toContain('Together now.')
+  })
+
+  it('asks a stranger one thing at a time, in a new conversation, without saying what for', async () => {
+    await start({ rounds: [] })
+    for (const q of ['Is A funny?', 'Is B funny?']) await cli('lead', 'steer', 'fresh', q)
+    await settle()
+    expect(sentTo('fresh')).toHaveLength(1)
+    const [asked] = sentTo('fresh')
+    expect(asked).toStartWith('Is A funny?')
+    for (const leak of ['Secret film', 'soup', 'Is B', '@lead', 'lead', 'BOARD']) {
+      expect(asked).not.toContain(leak)
+    }
+    for (const peek of [['info'], ['read', '--all'], ['round'], ['status'], ['list']]) {
+      const res = await cli('fresh', ...peek)
+      expect(res.code).toBe(1)
+      expect(res.stdout).not.toContain('Secret film')
+    }
+    const first = view().messages.find((m) => m.body === 'Is A funny?')
+    expect((await cli('fresh', 'post', '--to', 'all', 'Yes, @sam')).stdout).toContain('-> @lead')
+    expect(view().messages.at(-1)).toMatchObject({
+      kind: 'report',
+      to: ['lead'],
+      replyTo: first?.seq
+    })
+
+    await settle()
+    expect(sentTo('fresh')[1]).toBe('/clear')
+    fakeNow += 1_000
+    await settle()
+    expect(sentTo('fresh')).toHaveLength(3)
+    expect(sentTo('fresh')[2]).toStartWith('Is B funny?')
+    expect((await store.setLeader(team.id, 'fresh')).ok).toBe(false)
+  })
+
+  it('types nothing into an agent that hasn’t started, and says so', async () => {
+    await start({ rounds: [] })
+    paneStatuses.set(pane('film'), {
+      status: 'idle',
+      message: null,
+      agent: 'claude',
+      started: false
+    })
+    await cli('lead', 'steer', 'film', 'You’re up.')
+    await sleep(80)
+    await store.idle()
+    expect(sentTo('film')).toEqual([])
+    expect(notifications.at(-1)?.title).toBe('@film hasn’t started')
+    paneStatuses.set(pane('film'), {
+      status: 'idle',
+      message: null,
+      agent: 'claude',
+      started: true
+    })
+    store.onPaneStatusChanged(pane('film'))
+    await sleep(60)
+    await store.idle()
+    expect(sentTo('film')).toHaveLength(1)
+  })
+
+  it('won’t start in a folder that isn’t there, or with rounds that can’t run', async () => {
+    const error = async (over: Record<string, unknown>): Promise<string> => {
+      try {
+        await start(over)
+        return ''
+      } catch (err) {
+        return String(err)
+      }
+    }
+    expect(await error({ cwd: '~/dev/missing' })).toContain('no folder ~/dev/missing')
+    const round = { name: 'x', mode: 'open', brief: 'Do it.' }
+    expect(await error({ rounds: [{ ...round, brief: ' ' }] })).toContain('needs instructions')
+    expect(await error({ rounds: [{ ...round, who: ['nobody'] }] })).toContain('“@nobody”')
+    expect(await error({ rounds: [{ ...round, who: ['fresh'] }] })).toContain('besides the leader')
   })
 })

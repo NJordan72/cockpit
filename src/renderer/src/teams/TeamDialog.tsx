@@ -2,6 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Preset } from '@shared/config'
 import { EFFORTS, validModel, type Effort } from '@shared/quickCommands'
 import {
+  MAX_ROUND_BRIEF,
+  MAX_ROUND_NAME,
+  MAX_TEAM_ROUNDS,
+  type TeamRound
+} from '@shared/teamRounds'
+import {
   deriveTeamTitle,
   detectHarness,
   distinctHarnesses,
@@ -14,6 +20,7 @@ import {
   type TeamCreateResult,
   type TeamDeliveryMode,
   type TeamHarness,
+  type TeamJoins,
   type TeamMemberSpec,
   type TeamView
 } from '@shared/teams'
@@ -48,8 +55,14 @@ interface MemberDraft extends TeamMemberSpec {
   uid: string
 }
 
+/** A round whose agents are kept by row, so renaming one doesn't drop it. */
+interface RoundDraft extends TeamRound {
+  uid: string
+}
+
 interface FormDraft extends TeamForm {
   members: MemberDraft[]
+  rounds: RoundDraft[]
 }
 
 /** The form, and what it was filled in from. */
@@ -78,9 +91,27 @@ const CODEX_BOARD_RULE = 'prefix_rule(pattern=["cockpit-team"], decision="allow"
 let rowUid = 0
 const nextUid = (): string => `tm-${String(++rowUid)}`
 
-const toDraft = (form: TeamForm): FormDraft => ({
-  ...form,
-  members: form.members.map((m) => ({ ...m, uid: nextUid() }))
+const toDraft = (form: TeamForm): FormDraft => {
+  const members = form.members.map((m) => ({ ...m, uid: nextUid() }))
+  return {
+    ...form,
+    members,
+    rounds: form.rounds.map((r) => ({
+      ...r,
+      uid: nextUid(),
+      who: members.filter((m) => r.who.includes(m.id)).map((m) => m.uid)
+    }))
+  }
+}
+
+/** The form with each round's agents named by handle again. */
+const toForm = (draft: FormDraft): TeamForm => ({
+  ...draft,
+  members: draft.members.map(({ uid: _uid, ...m }) => m),
+  rounds: draft.rounds.map(({ uid: _uid, ...r }) => ({
+    ...r,
+    who: draft.members.filter((m) => r.who.includes(m.uid)).map((m) => m.id)
+  }))
 })
 
 const show = (form: TeamForm, over?: Partial<Omit<Shown, 'form'>>): Shown => ({
@@ -171,7 +202,8 @@ export function TeamDialog({
   const [error, setError] = useState<string | null>(null)
   const goalRef = useRef<HTMLTextAreaElement>(null)
 
-  const { goal, title, cwd, workspaceMode, deliveryMode, layoutMode, yolo, members } = shown.form
+  const { goal, title, cwd, workspaceMode, deliveryMode, layoutMode, yolo, members, rounds } =
+    shown.form
   const setForm = (patch: Partial<FormDraft>): void => {
     setShown((s) => ({ ...s, form: { ...s.form, ...patch } }))
   }
@@ -189,7 +221,8 @@ export function TeamDialog({
   useEffect(() => {
     const last = closing.current
     return () => {
-      const { form, start, kept } = last.shown
+      const { start, kept } = last.shown
+      const form = toForm(last.shown.form)
       if (last.launched) last.onDraft(kept === last.opened ? kept : null)
       else last.onDraft(sameTeamForm(form, start) ? kept : form)
     }
@@ -217,7 +250,9 @@ export function TeamDialog({
     setMembers((prev) =>
       prev.map((m) => ({
         ...m,
-        role: m.uid === uid ? 'leader' : 'worker'
+        role: m.uid === uid ? 'leader' : 'worker',
+        // The leader is there from the start.
+        ...(m.uid === uid ? { joins: undefined } : {})
       }))
     )
   }
@@ -225,6 +260,27 @@ export function TeamDialog({
   const updateMember = (uid: string, patch: Partial<MemberDraft>): void => {
     setMembers((prev) => prev.map((m) => (m.uid === uid ? { ...m, ...patch } : m)))
   }
+
+  const updateRound = (uid: string, patch: Partial<TeamRound>): void => {
+    setForm({ rounds: rounds.map((r) => (r.uid === uid ? { ...r, ...patch } : r)) })
+  }
+
+  const addRound = (): void => {
+    if (rounds.length >= MAX_TEAM_ROUNDS) return
+    setForm({
+      rounds: [...rounds, { uid: nextUid(), name: '', mode: 'open', who: [], brief: '' }]
+    })
+  }
+
+  const moveRound = (at: number, by: -1 | 1): void => {
+    const next = [...rounds]
+    const [round] = next.splice(at, 1)
+    if (round) next.splice(at + by, 0, round)
+    setForm({ rounds: next })
+  }
+
+  /** The agents a round can name: the leader runs it, and strangers only answer the leader. */
+  const roundable = members.filter((m) => m.role !== 'leader' && m.joins !== 'stranger')
 
   const addMember = (): void => {
     if (members.length >= MAX_TEAM_MEMBERS) return
@@ -266,13 +322,13 @@ export function TeamDialog({
       return
     }
     const { form, moved } = withKnownPresets(template, presets)
-    const typed = !sameTeamForm(shown.form, shown.start)
+    const typed = !sameTeamForm(toForm(shown.form), shown.start)
     fill(
       show(
         // What the template leaves out stays as the dialog has it, so one
         // saved without a goal changes the roster under the goal typed here.
         { ...form, ...(form.goal ? {} : { goal, title }), cwd: form.cwd || cwd },
-        { template: template.name, kept: typed ? shown.form : shown.kept }
+        { template: template.name, kept: typed ? toForm(shown.form) : shown.kept }
       ),
       `Filled in from the “${template.name}” template.${movedText(moved)}`
     )
@@ -297,7 +353,7 @@ export function TeamDialog({
 
   const saveTemplate = async (): Promise<void> => {
     if (templateName === null) return
-    const res = putTeamTemplate(templates, templateName, shown.form)
+    const res = putTeamTemplate(templates, templateName, toForm(shown.form))
     if (!res.ok) {
       setError(res.error)
       return
@@ -344,7 +400,8 @@ export function TeamDialog({
     goal.trim().length > 0 &&
     cwd.trim().length > 0 &&
     members.length >= MIN_TEAM_MEMBERS &&
-    members.some((m) => m.role === 'leader')
+    members.some((m) => m.role === 'leader') &&
+    rounds.every((r) => r.brief.trim().length > 0)
 
   const submit = async (): Promise<void> => {
     if (!canSubmit) return
@@ -369,9 +426,14 @@ export function TeamDialog({
           role: m.role,
           ...(m.focus?.trim() ? { focus: m.focus.trim() } : {}),
           ...(harness !== 'custom' && trimmedModel ? { model: trimmedModel } : {}),
-          ...(harness !== 'custom' && m.effort ? { effort: m.effort } : {})
+          ...(harness !== 'custom' && m.effort ? { effort: m.effort } : {}),
+          ...(m.joins ? { joins: m.joins } : {})
         }
-      })
+      }),
+      rounds: toForm(shown.form).rounds.map((r) => ({
+        ...r,
+        who: r.who.map((id) => normalizeHandle(id, 'agent'))
+      }))
     }
     try {
       const res = await api.teams.create(req)
@@ -594,9 +656,26 @@ export function TeamDialog({
                       </option>
                     ))}
                   </select>
-                  <span className={`team-harness-pill harness-${harness}`}>
-                    {harness === 'custom' ? 'CLI' : harness}
-                  </span>
+                  <select
+                    className="picker-input team-joins-select"
+                    aria-label={`Agent ${String(idx + 1)} joins`}
+                    disabled={busy || isLeader}
+                    value={m.joins ?? ''}
+                    title={
+                      isLeader
+                        ? 'The leader is there from the start'
+                        : 'When called: its terminal opens, but it’s told nothing until the leader steers it or a round names it. Stranger: it never sees the goal or the board, only what the leader sends it, in a new conversation each time.'
+                    }
+                    onChange={(e) =>
+                      updateMember(m.uid, {
+                        joins: (e.target.value || undefined) as TeamJoins | undefined
+                      })
+                    }
+                  >
+                    <option value="">From the start</option>
+                    <option value="called">When called</option>
+                    <option value="stranger">Stranger</option>
+                  </select>
                   <button
                     type="button"
                     className="icon team-remove-btn"
@@ -663,6 +742,153 @@ export function TeamDialog({
             )
           })}
         </div>
+
+        <div className="team-roster-head">
+          <span className="secret-label">Rounds (optional)</span>
+          <button
+            type="button"
+            className="activity-chip"
+            disabled={busy || rounds.length >= MAX_TEAM_ROUNDS}
+            onClick={addRound}
+          >
+            + Add round
+          </button>
+        </div>
+
+        {rounds.length > 0 && (
+          <div className="team-roster-list" role="list" aria-label="Rounds">
+            {rounds.map((r, idx) => {
+              const n = String(idx + 1)
+              return (
+                <div key={r.uid} className="team-roster-row" role="listitem">
+                  <div className="team-round-row-top">
+                    <span className="team-round-number">{n}</span>
+                    <input
+                      type="text"
+                      className="picker-input"
+                      aria-label={`Round ${n} name`}
+                      disabled={busy}
+                      maxLength={MAX_ROUND_NAME}
+                      value={r.name}
+                      placeholder={`Round ${n}`}
+                      onChange={(e) => updateRound(r.uid, { name: e.target.value })}
+                    />
+                    <select
+                      className="picker-input"
+                      aria-label={`Round ${n} answers`}
+                      disabled={busy}
+                      value={r.mode}
+                      title="Sealed: each agent’s answer is held back until everyone’s is in, then they’re all shown together."
+                      onChange={(e) =>
+                        updateRound(r.uid, { mode: e.target.value as TeamRound['mode'] })
+                      }
+                    >
+                      <option value="open">Open: seen as sent</option>
+                      <option value="sealed">Sealed until all are in</option>
+                    </select>
+                    <label
+                      className="team-round-stop"
+                      title="The leader shows you the result, and the team waits for your answer before the next round."
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={busy}
+                        checked={r.stop === true}
+                        onChange={(e) =>
+                          updateRound(r.uid, { stop: e.target.checked ? true : undefined })
+                        }
+                      />
+                      Stop for me
+                    </label>
+                    <button
+                      type="button"
+                      className="icon team-remove-btn"
+                      aria-label={`Move round ${n} up`}
+                      title="Move up"
+                      disabled={busy || idx === 0}
+                      onClick={() => moveRound(idx, -1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="icon team-remove-btn"
+                      aria-label={`Move round ${n} down`}
+                      title="Move down"
+                      disabled={busy || idx === rounds.length - 1}
+                      onClick={() => moveRound(idx, 1)}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      className="icon team-remove-btn"
+                      aria-label={`Remove round ${n}`}
+                      title="Remove round"
+                      disabled={busy}
+                      onClick={() => setForm({ rounds: rounds.filter((x) => x.uid !== r.uid) })}
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <div className="team-round-who" role="group" aria-label={`Round ${n} agents`}>
+                    <button
+                      type="button"
+                      className={r.who.length === 0 ? 'on' : ''}
+                      aria-pressed={r.who.length === 0}
+                      disabled={busy}
+                      title="Every agent that’s there from the start or has been called in"
+                      onClick={() => updateRound(r.uid, { who: [] })}
+                    >
+                      Everyone
+                    </button>
+                    {roundable.map((m) => {
+                      const on = r.who.includes(m.uid)
+                      return (
+                        <button
+                          key={m.uid}
+                          type="button"
+                          className={on ? 'on' : ''}
+                          aria-pressed={on}
+                          disabled={busy}
+                          onClick={() =>
+                            updateRound(r.uid, {
+                              who: on ? r.who.filter((u) => u !== m.uid) : [...r.who, m.uid]
+                            })
+                          }
+                        >
+                          @{m.id}
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <textarea
+                    className="picker-input team-round-text"
+                    aria-label={`Round ${n} instructions`}
+                    rows={2}
+                    spellCheck={false}
+                    disabled={busy}
+                    maxLength={MAX_ROUND_BRIEF}
+                    value={r.brief}
+                    placeholder="What these agents should do. They see it when the round starts."
+                    onChange={(e) => updateRound(r.uid, { brief: e.target.value })}
+                  />
+                  <textarea
+                    className="picker-input team-round-text"
+                    aria-label={`Round ${n} notes for the leader`}
+                    rows={1}
+                    spellCheck={false}
+                    disabled={busy}
+                    maxLength={MAX_ROUND_BRIEF}
+                    value={r.notes ?? ''}
+                    placeholder="Notes for the leader only (optional)"
+                    onChange={(e) => updateRound(r.uid, { notes: e.target.value || undefined })}
+                  />
+                </div>
+              )
+            })}
+          </div>
+        )}
 
         <div className="team-options-row">
           <div className="team-option-group">

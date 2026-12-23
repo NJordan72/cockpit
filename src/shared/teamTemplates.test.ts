@@ -25,7 +25,8 @@ const FORM: TeamForm = {
     { id: 'lead', name: 'Lead', presetId: 'claude', role: 'leader', effort: 'xhigh' },
     { id: 'people', name: 'people', presetId: 'codex', role: 'worker', focus: 'Comedy' },
     { id: 'stunt', name: 'stunt', presetId: 'agy', role: 'worker', model: 'gemini-4-neon-high' }
-  ]
+  ],
+  rounds: []
 }
 
 const TEAM: Team = {
@@ -174,7 +175,30 @@ describe('templates', () => {
       members: [
         { id: 'a', name: 'a', presetId: 'claude', role: 'leader' },
         { id: 'b', name: 'b', presetId: 'codex', role: 'worker' }
-      ]
+      ],
+      rounds: []
     })
+  })
+
+  it('keeps rounds and late joiners, through a renamed handle and a removed agent', () => {
+    const form: TeamForm = {
+      ...FORM,
+      members: [
+        ...FORM.members.map((m) => (m.id === 'people' ? { ...m, id: 'The People' } : m)),
+        { id: 'fresh', name: 'fresh', presetId: 'claude', role: 'worker', joins: 'stranger' }
+      ],
+      rounds: [
+        { name: 'Alone', mode: 'sealed', who: ['The People', 'stunt'], brief: 'Ten ideas.' },
+        { name: 'Pick', mode: 'open', who: ['gone'], brief: 'Choose.', notes: 'Wait.', stop: true }
+      ]
+    }
+    const [saved] = put([], 'Rounds', form)
+    expect(saved?.members[3]?.joins).toBe('stranger')
+    expect(saved?.rounds).toEqual([
+      { name: 'Alone', mode: 'sealed', who: ['the-people', 'stunt'], brief: 'Ten ideas.' },
+      { name: 'Pick', mode: 'open', who: [], brief: 'Choose.', notes: 'Wait.', stop: true }
+    ])
+    expect(readTeamTemplates(JSON.parse(JSON.stringify([saved])))).toEqual(saved ? [saved] : [])
+    expect(sameTeamForm(form, { ...form, rounds: [] })).toBe(false)
   })
 })

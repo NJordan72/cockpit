@@ -3,11 +3,13 @@
 // when the dialog was closed. Pure, so it can be unit tested.
 import type { Preset } from './config'
 import { isEffort, validModel } from './quickCommands'
+import { readRounds, type TeamRound } from './teamRounds'
 import {
   defaultTeamMembers,
   deriveTeamTitle,
   detectHarness,
   isMemberId,
+  isTeamJoins,
   MAX_MEMBER_FOCUS,
   MAX_MEMBER_NAME,
   MAX_TEAM_GOAL,
@@ -40,6 +42,7 @@ export interface TeamForm {
   layoutMode: TeamLayoutMode
   yolo: boolean
   members: TeamMemberSpec[]
+  rounds: TeamRound[]
 }
 
 /** A team setup saved under a name, unique without regard to case. The goal may be empty. */
@@ -71,7 +74,8 @@ export function blankTeamForm(presets: readonly Preset[], cwd: string): TeamForm
     deliveryMode: 'auto',
     layoutMode: 'split',
     yolo: false,
-    members: defaultTeamMembers(presets)
+    members: defaultTeamMembers(presets),
+    rounds: []
   }
 }
 
@@ -86,7 +90,16 @@ export function sameTeamForm(a: TeamForm, b: TeamForm): boolean {
       f.deliveryMode,
       f.layoutMode,
       f.yolo,
-      f.members.map((m) => [m.id, m.presetId, m.role, m.focus ?? '', m.model ?? '', m.effort ?? ''])
+      f.members.map((m) => [
+        m.id,
+        m.presetId,
+        m.role,
+        m.focus ?? '',
+        m.model ?? '',
+        m.effort ?? '',
+        m.joins ?? ''
+      ]),
+      f.rounds.map((r) => [r.name, r.mode, r.who, r.brief, r.notes ?? '', r.stop === true])
     ])
   return key(a) === key(b)
 }
@@ -109,8 +122,10 @@ export function teamFormFrom(team: Team): TeamForm {
       role: m.role,
       ...(m.focus ? { focus: m.focus } : {}),
       ...(m.model ? { model: m.model } : {}),
-      ...(m.effort ? { effort: m.effort } : {})
-    }))
+      ...(m.effort ? { effort: m.effort } : {}),
+      ...(m.joins ? { joins: m.joins } : {})
+    })),
+    rounds: team.rounds ?? []
   }
 }
 
@@ -161,6 +176,7 @@ function readMemberSpec(v: unknown): TeamMemberSpec | null {
   const model = text(v.model)
   if (validModel(model)) spec.model = model
   if (isEffort(v.effort)) spec.effort = v.effort
+  if (isTeamJoins(v.joins)) spec.joins = v.joins
   return spec
 }
 
@@ -185,6 +201,7 @@ function readTeamTemplate(v: unknown): TeamTemplate | null {
     0
   )
   members.forEach((m, i) => (m.role = i === leader ? 'leader' : 'worker'))
+  delete members[leader]?.joins
 
   return {
     name,
@@ -195,7 +212,8 @@ function readTeamTemplate(v: unknown): TeamTemplate | null {
     deliveryMode: oneOf(TEAM_DELIVERY_MODES, v.deliveryMode, 'auto'),
     layoutMode: oneOf(TEAM_LAYOUT_MODES, v.layoutMode, layoutFor(members.length)),
     yolo: v.yolo === true,
-    members
+    members,
+    rounds: readRounds(v.rounds, members)
   }
 }
 
@@ -227,7 +245,11 @@ export function putTeamTemplate(
   const members = form.members.map((m) => ({ ...m, id: normalizeHandle(m.id, 'agent') }))
   const twice = members.find((m, i) => members.findIndex((o) => o.id === m.id) !== i)
   if (twice) return fail(`Duplicate agent handle "@${twice.id}"`)
-  const template = readTeamTemplate({ ...form, members, name })
+  const rounds = form.rounds.map((r) => ({
+    ...r,
+    who: r.who.map((id) => normalizeHandle(id, 'agent'))
+  }))
+  const template = readTeamTemplate({ ...form, members, rounds, name })
   if (!template) return fail(`A team needs at least ${String(MIN_TEAM_MEMBERS)} agents`)
 
   const at = templates.findIndex((t) => sameTemplateName(t.name, template.name))

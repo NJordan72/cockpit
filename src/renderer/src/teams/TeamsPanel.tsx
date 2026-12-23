@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { MenuItem } from '@shared/ipc'
+import { roundTitle } from '@shared/teamRounds'
 import {
   distinctHarnesses,
   formatMemberConfig,
@@ -21,7 +22,9 @@ interface Props {
 }
 
 function memberStatusLabel(m: TeamMemberView): string {
-  return m.status === 'offline' ? 'offline' : STATUS_LABEL[m.status]
+  if (m.status === 'offline') return 'offline'
+  if (m.standby) return 'sitting out'
+  return m.joins === 'stranger' ? `stranger · ${STATUS_LABEL[m.status]}` : STATUS_LABEL[m.status]
 }
 
 function memberDot(m: TeamMemberView): string {
@@ -88,7 +91,8 @@ export function TeamsPanel({
       {
         id: 'leader',
         label: 'Make team leader',
-        enabled: member.role !== 'leader' && team.status !== 'stopped'
+        enabled:
+          member.role !== 'leader' && member.joins !== 'stranger' && team.status !== 'stopped'
       },
       { id: 'instructions', label: 'Open instructions in editor' },
       { id: 'copy-cwd', label: 'Copy workspace path' }
@@ -228,6 +232,19 @@ export function TeamsPanel({
                     {team.messageCount} {team.messageCount === 1 ? 'msg' : 'msgs'}
                   </div>
                 </div>
+
+                {team.asking !== undefined && team.status !== 'stopped' ? (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    className="team-panel-asking"
+                    onClick={() => onOpenBoard(team, 'tab')}
+                  >
+                    Waiting for your answer
+                  </button>
+                ) : (
+                  roundTitle(team) && <div className="team-meta">{roundTitle(team)}</div>
+                )}
 
                 <p className="team-goal-preview" title={team.goal}>
                   {team.goal}

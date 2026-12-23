@@ -117,6 +117,8 @@ export const TEAM_SCRIPT = `#!/bin/sh
 #   cockpit-team [--team <id>] block [--reply <seq>] [message... | -]
 #   cockpit-team [--team <id>] steer <handle|all> [--reply <seq>] [message... | -]
 #   cockpit-team [--team <id>] nudge <handle>
+#   cockpit-team [--team <id>] ask [question... | -]
+#   cockpit-team [--team <id>] round [next | again | show] [note... | -]
 #   cockpit-team [--team <id>] complete [summary... | -]
 usage() {
   cat >&2 <<'EOF'
@@ -129,6 +131,9 @@ usage: cockpit-team [--team <id>] <command> [args]
   block [--reply N] [msg|-]                      Alert the leader to a blocker
   steer <handle|all> [--reply N] [msg|-]         Leader: steer a worker (or all)
   nudge <handle>                                 Leader: wake an idle teammate
+  ask [question|-]                               Leader: hold the team until the user answers
+  round                                          Show the round under way
+  round next|again|show [note|-]                 Leader: next round, another pass, or show sealed answers
   complete [summary|-]                           Leader: mark the goal complete
 EOF
   exit 2
@@ -347,6 +352,30 @@ case "$cmd" in
     [ $# -eq 1 ] || usage
     target=\${1#@}
     req -X POST "http://cockpit/v1/teams/$team/nudge/$target" || exit 1
+    ;;
+  ask)
+    need_team
+    question=$(read_body "$@") || {
+      echo "cockpit-team: say what the user should decide" >&2
+      exit 2
+    }
+    printf '%s' "$question" | req -X POST -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- "http://cockpit/v1/teams/$team/ask" || exit 1
+    ;;
+  round)
+    need_team
+    if [ $# -eq 0 ]; then
+      req "http://cockpit/v1/teams/$team/round" || exit 1
+      exit 0
+    fi
+    move=$1
+    shift
+    case "$move" in
+      next|again|show) ;;
+      *) usage ;;
+    esac
+    note=""
+    [ $# -eq 0 ] || note=$(read_body "$@")
+    printf '%s' "$note" | req -X POST -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- "http://cockpit/v1/teams/$team/round/$move" || exit 1
     ;;
   complete)
     need_team

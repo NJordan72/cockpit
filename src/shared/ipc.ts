@@ -32,7 +32,9 @@ import type {
 } from './tasks'
 import type {
   PaneTeamInfo,
+  RoundMove,
   TeamAction,
+  TeamAnswerRequest,
   TeamBoardPaneRequest,
   TeamCreateRequest,
   TeamCreateResult,
@@ -155,6 +157,8 @@ export const IPC = {
   teamsSetDelivery: 'teams:set-delivery',
   teamsNudge: 'teams:nudge',
   teamsAct: 'teams:act',
+  teamsAnswer: 'teams:answer',
+  teamsRound: 'teams:round',
   teamsReopen: 'teams:reopen',
   teamsOpenBoard: 'teams:open-board',
   teamsOpenMember: 'teams:open-member',
@@ -572,6 +576,10 @@ export interface CockpitApi {
     nudge(teamId: string, memberId: string): Promise<TeamResult>
     /** Pauses, resumes, completes, stops, or removes a team. */
     act(teamId: string, action: TeamAction, summary?: string): Promise<TeamResult>
+    /** Answers the leader's question, which lets the team go on. */
+    answer(req: TeamAnswerRequest): Promise<TeamResult>
+    /** Starts another round, or shows a sealed one's answers without waiting for the rest. */
+    round(teamId: string, move: RoundMove): Promise<TeamResult>
     /** Prepares a fresh pane launch to bring an offline member back into the team. */
     reopen(teamId: string, memberId: string): Promise<TeamReopenResult>
     /** Opens a team's shared message board pane in the terminal window. */
