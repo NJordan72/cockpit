@@ -3,9 +3,9 @@
 # version inside Electron, so tests run the main process code on the same
 # Node it ships with.
 [tools]
-bun = "1.4.5"
+bun = "1.5.0"
 node = "24.24.0"
 # Linters for the workflows and shell scripts, run by bun run verify.
 actionlint = "1.7.12"
 shellcheck = "0.12.0"
-zizmor = "1.33.1"
+zizmor = "1.34.0"
